@@ -1,5 +1,5 @@
 //! One local Wayland seat, with protocol-owned focus and bounded event storage.
-//! No key injection, SDL events, polling timer or background thread.
+//! No key injection, toolkit events, polling timer or background thread.
 const std = @import("std");
 const linux = std.os.linux;
 const Connection = @import("wayland-client").Connection;

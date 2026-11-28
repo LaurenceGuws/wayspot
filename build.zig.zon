@@ -6,8 +6,8 @@
     .dependencies = .{
         .wayland = .{ .path = "vendor/zig-wayland-native" },
         .wattle = .{
-            .url = "git+https://github.com/LaurenceGuws/wattle.git#c638c96dcff8497f2a4c79c606db802299ea43b2",
-            .hash = "wattle-0.1.0-LJ0dhC8T3wODONVcrdIPGap-bt9_OSs2A8Wi5PfQKOjf",
+            .url = "git+https://github.com/LaurenceGuws/wattle.git#066be72db300a734c5b0a9a45d787634b81f9143",
+            .hash = "wattle-0.1.0-LJ0dhAmZWgTDRMdYxQEVXLLR3_bGO_zDjPFKJru1Yh65",
         },
     },
     .paths = .{
@@ -21,6 +21,5 @@
         "src",
         "tools",
         "vendor/zig-wayland-native",
-        "vendor/stb",
     },
 }

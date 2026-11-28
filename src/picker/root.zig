@@ -301,10 +301,10 @@ fn textContinuation(byte: u8) bool {
 /// Runs one picker against a concrete operation owner.
 ///
 /// The operation type is compile-time concrete so plain tests need neither an
-/// erased interface nor an SDL link. It must provide init, create, startText,
+/// erased interface nor a renderer link. It must provide init, create, startText,
 /// read, draw, stopText, destroy, and quit. A text-stop failure takes
 /// precedence over the event-loop result because incomplete cleanup is the
-/// final process state; window destruction and SDL quit still run.
+/// final process state; window destruction and display release still run.
 /// History reads only on /notifications.
 pub fn run(
     // zig-audit: acknowledge anytype

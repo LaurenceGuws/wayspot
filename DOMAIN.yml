@@ -105,7 +105,7 @@ scope:
     control: same-UID session-scoped bounded seqpacket listener
     commands: [wayspot resident status, wayspot picker, wayspot picker dismiss, wayspot wallpaper rotate]
     lifecycle: one sequential owner; individually enabled capabilities; no derived picker state while hidden
-    graphical_lifetime: one native Wayland UI connection, independent surface leases; SDL CPU drawing only
+    graphical_lifetime: one native Wayland UI connection, independent surface leases; native Wattle picker/notification/wallpaper drawing; no SDL runtime or build dependency
     external_effects: bounded tray fetch worker; synchronous image and CLI/menu effects remain
     compatibility: standalone commands retained; competing owners refused
   process_lifecycle:

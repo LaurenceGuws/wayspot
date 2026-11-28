@@ -139,7 +139,7 @@ try:
             "shared_display_lifetimes": 1 if mixed or input_test else 3,
             "independent_roles": 1 if input_test else 2 if mixed else 6,
             "actual_glyphs_and_pixels": not input_test,
-            "sdl_video_initialized": False,
+            "renderer": "native-cpu",
             "scale": 1.75 if input_test else [1, 1.5, 1.75, 2] if mixed else 1,
             "logical_output": [1280, 720],
         }

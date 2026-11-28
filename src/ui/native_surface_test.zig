@@ -11,9 +11,8 @@ const wl = @import("wayland-protocols").wl;
 const zwlr = @import("wayland-protocols").zwlr;
 const wp = @import("wayland-protocols").wp;
 const present = @import("wayland-present");
-const wattle = @import("wattle");
-const sdl = wattle.sdl;
-const Painter = wattle.Painter;
+const render = @import("wattle_render");
+const Painter = @import("wattle_ui").Painter;
 const Input = native.Input;
 const zwp = @import("wayland-protocols").zwp;
 const xkb = @import("xkb_c");
@@ -1104,26 +1103,34 @@ test "IME rejects a preedit cursor in the middle of a UTF8 code point" {
     try testing.expectEqual(@as(u8, 0), f.display.surfaces);
 }
 
-// The opt-in integration test renders actual SDL CPU pixels, then witnesses
+// The opt-in integration test renders actual native CPU pixels, then witnesses
 // their composition through a private real Wayland compositor. No synthetic
-// SDL events, wall-clock-dependent sleeps, or product runtime replacement.
+// injected toolkit events, wall-clock-dependent sleeps, or product runtime replacement.
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
 const CpuPaint = struct {
     rgb: [3]u8,
     fn draw(self: CpuPaint, frame: native.Frame) !void {
-        try testing.expectEqual(@as(u32, 0), sdl.SDL_WasInit(sdl.SDL_INIT_VIDEO));
-        const surface = sdl.SDL_CreateSurfaceFrom(@intCast(frame.extent.width), @intCast(frame.extent.height), sdl.SDL_PIXELFORMAT_XRGB8888, frame.pixels.ptr, @intCast(frame.stride)) orelse return error.CpuSurface;
-        defer sdl.SDL_DestroySurface(surface);
-        const renderer = sdl.SDL_CreateSoftwareRenderer(surface) orelse return error.CpuRenderer;
-        defer sdl.SDL_DestroyRenderer(renderer);
+        const target = try render.Target.init(frame.pixels, .{
+            .width_px = frame.extent.width,
+            .height_px = frame.extent.height,
+            .stride_bytes = frame.stride,
+            .max_bytes = frame.pixels.len,
+        });
+        const renderer = try render.Renderer.init(testing.allocator, .{ .limits = .{
+            .max_textures = 192,
+            .max_texture_bytes = 16 * 1024 * 1024,
+            .max_total_texture_bytes = 16 * 1024 * 1024,
+        } });
+        defer renderer.deinit();
         const font_pixels = try native.scaledPixels(16, frame.scale_120);
-        var text = try Painter.init(testing.allocator, renderer, @intCast(font_pixels));
+        const text = try Painter.init(testing.allocator, renderer, .{ .font_size = @intCast(font_pixels) });
         defer text.deinit();
-        if (!sdl.SDL_SetRenderDrawColor(renderer, self.rgb[0], self.rgb[1], self.rgb[2], 255) or !sdl.SDL_RenderClear(renderer)) return error.CpuClear;
-        try text.draw("Wayspot native surface", .{ 235, 235, 240 }, @floatFromInt(try native.scaledPixels(20, frame.scale_120)), @floatFromInt(try native.scaledPixels(12, frame.scale_120)));
-        if (!sdl.SDL_FlushRenderer(renderer)) return error.CpuFlush;
-        try testing.expectEqual(@as(u32, 0), sdl.SDL_WasInit(sdl.SDL_INIT_VIDEO));
+        const drawing = try renderer.begin(target, null);
+        errdefer drawing.abort() catch |err| std.log.err("fixture frame abort: {t}", .{err});
+        try drawing.clear(.{ .red = self.rgb[0], .green = self.rgb[1], .blue = self.rgb[2] });
+        try text.draw(try drawing.canvas(), "Wayspot native surface", .{ .red = 235, .green = 235, .blue = 240 }, @floatFromInt(try native.scaledPixels(20, frame.scale_120)), @floatFromInt(try native.scaledPixels(12, frame.scale_120)));
+        try drawing.end();
     }
 };
 
@@ -1250,7 +1257,6 @@ test "private real native layers draw CPU pixels and retire independently" {
         try expectPixels(&env, black, black, false);
         try testing.expectEqual(@as(u8, 0), display.surfaces);
     }
-    try testing.expectEqual(@as(u32, 0), sdl.SDL_WasInit(sdl.SDL_INIT_VIDEO));
     std.debug.print("NATIVE_SURFACE_LIVE_PASS three shared display lifetimes, six roles, actual glyphs and pixels, independent retirement\n", .{});
 }
 
@@ -1411,7 +1417,6 @@ test "private mixed density layers keep their roles through real output scale ch
     try barrier(display);
     try expectOutputPixels(&env, "HEADLESS-2", 120, black, black, false);
     try testing.expectEqual(@as(u8, 0), display.surfaces);
-    try testing.expectEqual(@as(u32, 0), sdl.SDL_WasInit(sdl.SDL_INIT_VIDEO));
     std.debug.print("NATIVE_SCALE_LIVE_PASS mixed density, four live scale transitions, stable role identity, native raster pixels and independent retirement\n", .{});
 }
 
@@ -1550,7 +1555,6 @@ test "private actual Wayland keyboard and pointer reach the native fractional pi
     try actor.stdin.?.writeStreamingAll(testing.io, "exit\n");
     const term = try actor.wait(testing.io);
     try testing.expect(term == .exited and term.exited == 0);
-    try testing.expectEqual(@as(u32, 0), sdl.SDL_WasInit(sdl.SDL_INIT_VIDEO));
     std.debug.print("NATIVE_INPUT_LIVE_PASS local seat only, real XKB text and navigation, matched pointer press/release at 1.75x, retired focus\n", .{});
 }
 
@@ -1728,20 +1732,19 @@ test "actual shared display lease survives sibling retirement and rejects failed
     try testing.expect(owner.native == null and owner.nativeFd() == -1 and owner.native_users == 0);
 }
 
-test "SDL artifact exposes only CPU rendering and refuses video initialization" {
-    defer sdl.SDL_Quit();
-    try testing.expectEqual(@as(c_int, 0), sdl.SDL_GetNumVideoDrivers());
-    try testing.expectEqual(@as(c_int, 1), sdl.SDL_GetNumRenderDrivers());
-    try testing.expectEqualStrings("software", std.mem.span(sdl.SDL_GetRenderDriver(0)));
-    try testing.expect(!sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
-    try testing.expectEqual(@as(u32, 0), sdl.SDL_WasInit(sdl.SDL_INIT_VIDEO));
-    const canvas = sdl.SDL_CreateSurface(8, 8, sdl.SDL_PIXELFORMAT_XRGB8888) orelse return error.CpuCanvas;
-    defer sdl.SDL_DestroySurface(canvas);
-    const renderer = sdl.SDL_CreateSoftwareRenderer(canvas) orelse return error.CpuRenderer;
-    defer sdl.SDL_DestroyRenderer(renderer);
-    try testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 20, 30, 40, 255));
-    try testing.expect(sdl.SDL_RenderClear(renderer));
-    try testing.expect(sdl.SDL_FlushRenderer(renderer));
+test "selected native backend is CPU and draws exact pixels without a display" {
+    try testing.expectEqualSlices(render.Backend, &.{.cpu}, render.availableBackends());
+    const limits: render.Limits = .{ .max_textures = 1, .max_texture_bytes = 64, .max_total_texture_bytes = 64 };
+    try testing.expectError(error.BackendUnavailable, render.Renderer.init(testing.allocator, .{ .backend = .vulkan, .limits = limits }));
+    const renderer = try render.Renderer.init(testing.allocator, .{ .backend = .cpu, .limits = limits });
+    defer renderer.deinit();
+    var bytes: [8 * 8 * 4]u8 = undefined;
+    const target = try render.Target.init(&bytes, .{ .width_px = 8, .height_px = 8, .stride_bytes = 32, .max_bytes = bytes.len });
+    const drawing = try renderer.begin(target, null);
+    errdefer drawing.abort() catch |err| std.log.err("backend proof frame abort: {t}", .{err});
+    try drawing.clear(.{ .red = 20, .green = 30, .blue = 40 });
+    try drawing.end();
+    for (0..64) |i| try testing.expectEqual(@as(u32, 0x00141e28), std.mem.readInt(u32, bytes[i * 4 ..][0..4], endian));
 }
 
 test "native UI discovery wait has one deadline across interrupted poll" {

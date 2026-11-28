@@ -75,7 +75,6 @@ env = {
     "WAYLAND_DISPLAY": "wayland-0",
     "XDG_SESSION_DESKTOP": "Snowman",
     "XDG_CURRENT_DESKTOP": "Snowman",
-    "SDL_VIDEODRIVER": "wayland",
     "DBUS_SESSION_BUS_ADDRESS": bus_address,
     "LANG": "C.UTF-8",
     "GIO_USE_VFS": "local",
@@ -793,7 +792,7 @@ def new_attach(name, role, offset=0):
 
 def verify_window_finder(resident):
     # Real native Wayland clients and a private virtual seat0 device pair.
-    # No SDL event injection and no mutation of a physical seat.
+    # Native Wayland input only, no mutation of a physical seat.
     def resource(*args):
         return json.loads(run(cli, *args).stdout)["data"]
 
@@ -945,7 +944,7 @@ def verify_window_finder(resident):
     for name, window in windows().items():
         assert window["workspace_id"] == original[name]["workspace_id"]
     # Exercise the actual resident-to-helper-to-app launch while a banner
-    # still holds the shared SDL lease. This catches process-local graphics
+    # still holds the shared native display lease. This catches process-local graphics
     # policy escaping into a launched app, including a replaced inherited
     # value, rather than merely exercising the helper in a fresh process.
     marker = root / "picker-launch.json"

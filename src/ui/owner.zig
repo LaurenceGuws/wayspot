@@ -1,6 +1,5 @@
 //! Main-thread native display lifetime shared by the two graphical roles.
 const std = @import("std");
-const sdl = @import("wattle").sdl;
 const Self = @This();
 const shm = @import("native_surface.zig");
 
@@ -33,7 +32,7 @@ pub fn acquireNative(self: *Self, allocator: std.mem.Allocator, io: std.Io) !*sh
     return display;
 }
 
-/// Releases one acquired lease; the last release retires the connection and CPU rendering state.
+/// Releases one acquired lease; the last release retires the connection.
 pub fn releaseNative(self: *Self) void {
     const display = self.native orelse {
         std.debug.assert(false);
@@ -44,9 +43,6 @@ pub fn releaseNative(self: *Self) void {
     if (self.native_users != 0) return;
     self.native = null;
     display.destroy();
-    // All software renderers are now gone. Never run global SDL cleanup
-    // while a sibling role still owns CPU drawing resources.
-    sdl.SDL_Quit();
     std.log.info("native UI connection retired", .{});
 }
 

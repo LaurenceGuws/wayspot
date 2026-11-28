@@ -8,8 +8,10 @@ pub fn build(b: *std.Build) void {
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
-    const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize });
-    const ui = wattle.module("wattle");
+    const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize, .@"legacy-reference" = false });
+    const render = wattle.module("wattle_render");
+    const native_ui = wattle.module("wattle_ui");
+    const image = wattle.module("wattle_image");
     const headers = b.addWriteFiles();
     const dbus_header = headers.add("wayspot-dbus.h", "#include <dbus/dbus.h>\n");
     const dbus_translate = b.addTranslateC(.{
@@ -34,9 +36,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wayspot.addIncludePath(b.path("vendor/stb"));
-    wayspot.addCSourceFile(.{ .file = b.path("src/wallpaper/jpeg.c") });
     wayspot.linkSystemLibrary("dbus-1", .{});
+    const native_wayland = b.dependency("wayland", .{ .target = target, .optimize = optimize });
     const layer_xml = b.path("protocols/wlr-layer-shell-unstable-v1.xml");
     const layer_header = waylandHeader(
         b,
@@ -44,7 +45,14 @@ pub fn build(b: *std.Build) void {
         "wlr-layer-shell-unstable-v1",
     );
     const layer_code = waylandCode(b, layer_xml, "wlr-layer-shell-unstable-v1");
-    const viewport_header = waylandHeader(b, b.path("protocols/viewporter.xml"), "viewporter");
+    const viewport_xml = b.path("protocols/viewporter.xml");
+    const viewport_header = waylandHeader(b, viewport_xml, "viewporter");
+    const viewport_code = waylandCode(b, viewport_xml, "viewporter");
+    // Layer-shell's get_popup signature references xdg_popup_interface
+    // even though wallpaper never invokes that request. Use the exact
+    // same pinned xdg-shell XML as the native bindings, not SDL symbols.
+    const xdg_shell_xml = native_wayland.namedLazyPath("wayland-protocols").path(b, "stable/xdg-shell/xdg-shell.xml");
+    const xdg_shell_code = waylandCode(b, xdg_shell_xml, "xdg-shell");
     const wayland_protocol_module = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -55,6 +63,8 @@ pub fn build(b: *std.Build) void {
     wayland_protocol_module.addIncludePath(viewport_header.dirname());
     wayland_protocol_module.addIncludePath(b.path("src/wayland"));
     wayland_protocol_module.addCSourceFile(.{ .file = b.path("src/wayland/protocol.c") });
+    wayland_protocol_module.addCSourceFile(.{ .file = viewport_code });
+    wayland_protocol_module.addCSourceFile(.{ .file = xdg_shell_code });
     wayland_protocol_module.linkSystemLibrary("wayland-client", .{});
     const wayland_protocol = b.addLibrary(.{
         .name = "wayspot_wayland_protocol",
@@ -69,7 +79,9 @@ pub fn build(b: *std.Build) void {
     });
     wayland_translate.linkSystemLibrary("wayland-client", .{});
     const wayland_c = wayland_translate.createModule();
-    wayspot.addImport("wattle", ui);
+    wayspot.addImport("wattle_render", render);
+    wayspot.addImport("wattle_ui", native_ui);
+    wayspot.addImport("wattle_image", image);
     wayspot.addImport("dbus_c", dbus_c);
     wayspot.addImport("wayland_c", wayland_c);
     wayspot.addImport("time_c", time_c);
@@ -78,7 +90,7 @@ pub fn build(b: *std.Build) void {
         .name = "wayspot",
         .root_module = wayspot,
     });
-    executable.use_llvm = false;
+    executable.use_llvm = true;
     executable.use_lld = false;
     b.installArtifact(executable);
 
@@ -90,10 +102,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     }) });
-    source_tests.root_module.addIncludePath(b.path("vendor/stb"));
-    source_tests.root_module.addCSourceFile(.{ .file = b.path("src/wallpaper/jpeg.c") });
     source_tests.root_module.addImport("time_c", time_c);
-    source_tests.root_module.addImport("wattle", ui);
+    source_tests.root_module.addImport("wattle_render", render);
+    source_tests.root_module.addImport("wattle_ui", native_ui);
+    source_tests.root_module.addImport("wattle_image", image);
     source_tests.root_module.linkSystemLibrary("dbus-1", .{});
     source_tests.root_module.addImport("dbus_c", dbus_c);
     source_tests.root_module.addImport("wayland_c", wayland_c);
@@ -101,7 +113,6 @@ pub fn build(b: *std.Build) void {
     // Both graphical roles use the native surface owner.
     // Use the exact pinned native Wayland package already used by Snowman's
     // simulator. No second compositor-specific protocol implementation.
-    const native_wayland = b.dependency("wayland", .{ .target = target, .optimize = optimize });
     const native_protocols = @import("wayland").addProtocols(b, native_wayland, .{
         .target = target,
         .optimize = optimize,
@@ -130,7 +141,7 @@ pub fn build(b: *std.Build) void {
     wayspot.addImport("wayland-wire", native_wayland.module("protocol"));
     wayspot.addImport("xkb_c", xkb_translate.createModule());
     wayspot.linkSystemLibrary("xkbcommon", .{});
-    source_tests.use_llvm = false;
+    source_tests.use_llvm = true;
     source_tests.use_lld = false;
     const live_native = b.addSystemCommand(&.{"python3"});
     live_native.addFileArg(b.path("tools/native-surface-live.py"));
@@ -188,7 +199,7 @@ pub fn build(b: *std.Build) void {
     canary_module.addImport("dbus_c", dbus_c);
     canary_module.linkSystemLibrary("dbus-1", .{});
     const canary = b.addExecutable(.{ .name = "wayspot-tray-canary", .root_module = canary_module });
-    canary.use_llvm = false;
+    canary.use_llvm = true;
     canary.use_lld = false;
     b.step("tray-canary", "Build the disposable native tray canary")
         .dependOn(&b.addInstallArtifact(canary, .{}).step);
@@ -214,10 +225,9 @@ pub fn build(b: *std.Build) void {
     const run_wallpaper_catalog_tests = b.addRunArtifact(wallpaper_catalog_tests);
     const test_step = b.step("test", "Run Wayspot tests");
     test_step.dependOn(&b.addRunArtifact(source_tests).step);
-    // A dependency is a separate Zig test root. Keep all extracted UI
-    // tests in the consumer regression graph as well as Wattle's own gate.
-    const ui_tests = b.addTest(.{ .name = "wattle-tests", .root_module = ui, .use_llvm = false, .use_lld = false });
-    test_step.dependOn(&b.addRunArtifact(ui_tests).step);
+    // Keep the exact selected native UI, renderer, icon and image tests.
+    // Wattle's independent legacy comparison remains in its default graph.
+    test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     test_step.dependOn(&canary.step);
     test_step.dependOn(&run_wallpaper_catalog_tests.step);
     const run_bash_completion_test = b.addSystemCommand(&.{ "bash", "tools/bash_completion_test.bash" });

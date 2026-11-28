@@ -50,10 +50,14 @@ vendored sources where present, otherwise use an available upstream checkout or
 the upstream project itself. Do not encode one developer machine's filesystem
 layout into Wayspot's product or contributor contract.
 
-The pinned Wattle dependency owns the CPU-only SDL build, translated SDL
-binding, text presentation, Canvas and concrete UI widgets. Wattle preserves
-SDL, Howl Text and font provenance and license notices. Do not duplicate
-those sources or add a second SDL build in Wayspot. Native Wayland owns UI
+The pinned Wattle dependency owns native CPU drawing, bounded raster
+decoding, text presentation and concrete UI widgets. Wallpaper uses its
+native render/image modules; the notification banner and picker use its
+native render/UI modules. All product painting is native. Select the native-only Wattle
+distribution and its native test graph; the independent legacy reference
+remains Wattle-owned. Preserve STB, Howl Text and font provenance and
+license notices. Do not duplicate those sources or reintroduce SDL
+into Wayspot. Native Wayland owns UI
 presentation and input; application editing, tray, notifications and window
 focus remain product-owned. Protocol XML used by the resident lives under
 `protocols/`. Changes to Wattle must qualify the actual consumer before

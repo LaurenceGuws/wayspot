@@ -17,7 +17,7 @@ pub const Rejection = enum {
     dimensions_too_large,
 };
 
-/// Inspect returns the exact reason bytes must not reach SDL's PNG decoder.
+/// Inspect returns the exact reason bytes must not reach the shared PNG decoder.
 pub fn inspect(bytes: []const u8) ?Rejection {
     if (bytes.len > encoded_capacity) return .encoded_too_large;
     if (bytes.len < header_length or

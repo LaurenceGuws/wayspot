@@ -1,6 +1,8 @@
 //! Wallpaper catalogue, image validation, and hourly rotation policy.
 
 const std = @import("std");
+const codec = @import("wattle_image");
+const render = @import("wattle_render");
 
 /// Maximum simultaneously tracked wallpaper outputs.
 pub const monitor_capacity = 16;
@@ -9,7 +11,8 @@ pub const monitor_pixel_capacity = 33_177_600;
 /// Maximum physical pixels across one publication round.
 pub const round_pixel_capacity = 67_108_864;
 const image_path_capacity = 4095;
-const image_file_capacity = 64 * 1024 * 1024;
+/// Maximum encoded bytes retained for one selected wallpaper.
+pub const image_file_capacity = 64 * 1024 * 1024;
 const catalog_file_capacity = 16 * 1024;
 const catalog_entry_capacity = 32 * 1024;
 const catalog_path_capacity = 1024;
@@ -120,15 +123,18 @@ pub fn collectCatalog(source: anytype, allocator: std.mem.Allocator, root_path: 
     return catalog;
 }
 
-/// Owns a tightly pitched XRGB8888 pixel allocation.
-pub const Image = struct {
+/// Owns the decoder's original allocation, including its aligned prefix.
+pub const Image = codec.Image;
+
+/// Owns one product-prepared, tightly pitched monitor cover buffer.
+pub const Cover = struct {
     width: u32,
     height: u32,
     pitch: u32,
     pixels: []u32,
 
     /// Retires pixels with the allocator that supplied the image.
-    pub fn deinit(image: *Image, allocator: std.mem.Allocator) void {
+    pub fn deinit(image: *Cover, allocator: std.mem.Allocator) void {
         allocator.free(image.pixels);
         image.* = undefined;
     }
@@ -241,7 +247,7 @@ pub fn decodeImage(source: anytype, allocator: std.mem.Allocator, encoded: *cons
     if (encoded.bytes.len > image_file_capacity) return error.ImageFileTooLarge;
     const dimensions = if (encoded.format == .png) try inspectPng(encoded.bytes) else null;
     var image = try source.decode(allocator, encoded.format, encoded.bytes);
-    errdefer image.deinit(allocator);
+    errdefer image.deinit();
     try validateImage(&image);
     if (dimensions) |value| if (image.width != value.width or image.height != value.height) {
         return error.ImageDimensionsChanged;
@@ -263,13 +269,13 @@ pub fn coverImage(
     // reason: Native scaler and failure transcript share bounded allocation and crop policy.
     source: anytype,
     allocator: std.mem.Allocator,
-    image: *const Image,
+    image: render.PixelView,
     width: u32,
     height: u32,
-) !Image {
-    try validateImage(image);
+) !Cover {
+    try validateView(image);
     const count = try surfacePixelCount(width, height);
-    const crop = cropForExtents(image.width, image.height, width, height);
+    const crop = cropForExtents(image.extent.width, image.extent.height, width, height);
     const pixels = try allocator.alloc(u32, count);
     errdefer allocator.free(pixels);
     try source.scale(image, crop, width, height, pixels);
@@ -311,8 +317,27 @@ fn validateImagePath(path: []const u8) !void {
 
 fn validateImage(image: *const Image) !void {
     const count = try surfacePixelCount(image.width, image.height);
-    if (image.pitch != image.width * 4) return error.ImagePitchInvalid;
-    if (image.pixels.len != count) return error.ImagePixelsInvalid;
+    if (image.format != .xrgb8888) return error.ImageFormatInvalid;
+    if (image.pixels.len != count * 4) return error.ImagePixelsInvalid;
+}
+
+/// Borrow the normalized decoder output without transferring or copying it.
+pub fn imageView(image: *const Image) !render.PixelView {
+    try validateImage(image);
+    return render.PixelView.init(image.pixels, .{
+        .extent = .{ .width = image.width, .height = image.height },
+        .stride_bytes = @as(usize, image.width) * 4,
+        .max_bytes = image.pixels.len,
+        .format = .xrgb8888,
+    });
+}
+
+fn validateView(view: render.PixelView) !void {
+    const count = try surfacePixelCount(view.extent.width, view.extent.height);
+    if (view.format != .xrgb8888) return error.ImageFormatInvalid;
+    if (view.stride_bytes != @as(usize, view.extent.width) * 4) return error.ImagePitchInvalid;
+    if (view.pixels.len != count * 4) return error.ImagePixelsInvalid;
+    try view.validate();
 }
 
 /// Validates the shared image extent bounds and returns its exact pixel count.
@@ -425,19 +450,23 @@ const ImageTranscript = struct {
             },
             else => return error.ImageTranscriptMismatch,
         };
-        const pixels = try allocator.alloc(u32, try surfacePixelCount(dimensions.width, dimensions.height));
-        @memset(pixels, 0xff102030);
+        // Transcript-owned fixture: use one exact aligned allocation with
+        // the same deinit contract as a real decoded image.
+        const storage = try allocator.alignedAlloc(u8, .fromByteUnits(16), (try surfacePixelCount(dimensions.width, dimensions.height)) * 4);
+        for (0..storage.len / 4) |index| std.mem.writeInt(u32, storage[index * 4 ..][0..4], 0x00102030, @import("builtin").cpu.arch.endian());
         return .{
             .width = dimensions.width,
             .height = dimensions.height,
-            .pitch = dimensions.width * 4,
-            .pixels = pixels,
+            .format = .xrgb8888,
+            .pixels = storage,
+            .storage = storage,
+            .allocator = allocator,
         };
     }
 
     fn scale(
         transcript: *ImageTranscript,
-        _: *const Image,
+        _: render.PixelView,
         crop: Crop,
         width: u32,
         height: u32,
@@ -478,8 +507,8 @@ test "image task owns exact file decode and scale history" {
     };
     var transcript = ImageTranscript{ .steps = &steps };
     var image = try loadImage(&transcript, std.testing.allocator, "wallpaper.png");
-    defer image.deinit(std.testing.allocator);
-    var pixels = try coverImage(&transcript, std.testing.allocator, &image, 8, 6);
+    defer image.deinit();
+    var pixels = try coverImage(&transcript, std.testing.allocator, try imageView(&image), 8, 6);
     defer pixels.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 32), pixels.pitch);
     try std.testing.expectEqual(@as(u32, 0xff102030), pixels.pixels[47]);
@@ -865,12 +894,17 @@ test "decode dimension format convert and scale failures publish no pixels" {
     try transcript.done();
 
     var source_pixels: [12]u32 = @splat(0xff000000);
-    const image = Image{ .width = 4, .height = 3, .pitch = 16, .pixels = &source_pixels };
+    const image = try render.PixelView.init(std.mem.sliceAsBytes(&source_pixels), .{
+        .extent = .{ .width = 4, .height = 3 },
+        .stride_bytes = 16,
+        .max_bytes = 48,
+        .format = .xrgb8888,
+    });
     const scale_steps = [_]ImageStep{.{ .scale = false }};
     transcript = .{ .steps = &scale_steps };
     try std.testing.expectError(
         error.ImageScaleFailed,
-        coverImage(&transcript, std.testing.allocator, &image, 8, 6),
+        coverImage(&transcript, std.testing.allocator, image, 8, 6),
     );
     try transcript.done();
 
@@ -893,7 +927,7 @@ test "decode dimension format convert and scale failures publish no pixels" {
     transcript = .{ .steps = &.{} };
     try std.testing.expectError(
         error.OutOfMemory,
-        coverImage(&transcript, failing.allocator(), &image, 8, 6),
+        coverImage(&transcript, failing.allocator(), image, 8, 6),
     );
     try transcript.done();
 }

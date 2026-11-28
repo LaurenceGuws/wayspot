@@ -134,9 +134,12 @@ supported during that transition. Prefer specialization at real compositor
 boundaries such as window discovery and focus. Shared protocol behavior has
 no reason to specialize.
 
-Both standalone and resident invocation use native SHM. SDL remains the CPU
-rasterizer and image decoder, with video initialization disabled and no
-accelerated renderer or video driver exposed by the build. No backend
+Both standalone and resident invocation use native SHM. Wallpaper uses
+Wattle's native renderer and shared bounded decoder; the notification
+banner and picker use the native renderer and text painter. The picker
+prepares its bounded PNG and SNI ARGB icons with the shared native image
+and RGBA resize contracts. The product and its native integration
+fixtures link no SDL code. No backend
 fallback, EGL vendor override or compositor plugin is introduced. One
 on-demand visible-session connection
 owns at most one picker and one notification, with at most three buffers per
@@ -190,7 +193,7 @@ per frame. The 128-event queue reports overflow rather than dropping a
 transition. Retiring a surface discards its queued input and cancels its
 focus without altering a sibling. The private real-input gate delivers
 native key and pointer events to a 1.75x picker through Snowman's existing
-virtual-input fixture, without initializing SDL video. The cursor uses the
+virtual-input fixture, through the native Wayland input owner. The cursor uses the
 latest pointer enter serial with cursor-shape v1 when available; otherwise
 one immutable 48x48 ARGB SHM buffer represents a 24x24 logical arrow at 2x.
 It is not repainted or animated, and retirement never waits for its release.
@@ -210,16 +213,30 @@ publishes surrounding text and logical cursor geometry after matching serials.
 Snowman currently lacks the text-input manager, so this path has wire/editor
 proof, not end-to-end IME acceptance.
 
-The picker owns one CPU canvas at the current physical extent. SDL's
-software renderer and Howl Text glyph/icon caches remain stable across
-redraws, and the canvas is copied into an admitted SHM buffer after flushing
-CPU draws. The infrequently redrawn banner instead draws directly into the
-admitted buffer and retires its borrowed renderer and text resources before
-submission. DPI changes use native font density without changing logical
+The picker owns one tight XRGB staging canvas at the current physical
+extent. Its native renderer, density-specific text painter and retained
+glyph/icon textures remain stable across redraws. After ending the frame,
+copy validated disjoint rows into the admitted SHM buffer. Density changes
+retire the old textures, painter, renderer and canvas before rebuilding.
+The 192 glyph slots and at most 14 application plus 12 tray icon slots share
+a bounded renderer, with a 16 MiB individual texture limit and aggregate
+16 MiB plus 26 times 176x176 RGBA bytes. Icon sizes round 22 logical pixels
+by density, capped at 176 physical pixels. PNG admission keeps the existing
+encoded and decoded dimension limits, with 32 MiB decoder live allocation
+and 4096 chunk limits. Decode and resize scratch retire after upload.
+The first useful frame precedes deferred application icon loading and tray
+fetch. Missing or rejected images do not acquire a retained texture. The infrequently redrawn banner instead draws directly into the
+admitted buffer and retires its native renderer and text resources before
+submission. It owns one synchronous Wattle frame, a density-specific
+painter and at most 192 cached glyph entries during each paint, with a
+16 MiB aggregate texture payload cap. No font or texture owner persists
+between paints. Failed paints abort the frame and return the error; the
+presenter cancels that acquired buffer instead of submitting it.
+DPI changes use native font density without changing logical
 geometry; wrapped banner line heights are logical too. No buffer is written
 while the compositor owns it. Both roles share the on-demand native display;
-all CPU renderers retire before final SDL cleanup, so no mixed-video shutdown
-hook is needed. Newest notification content invalidates the existing role;
+each role retires its CPU resources before its lease, with no process-global
+renderer cleanup. Newest notification content invalidates the existing role;
 expiry is independent of configure, frame and release fences. A click-down
 may dismiss the currently submitted generation, not an undisplayed newer
 one. Banner failure does not terminate D-Bus service or extend the deadline.
@@ -273,11 +290,13 @@ input remains logical even at fractional scale.
 The banner now composes Wattle `Canvas` views by value. A child retains its
 requested parent-local origin and intersects its clip with every ancestor;
 it neither allocates nor owns another pixel buffer, renderer, surface or
-command list. A draw borrows the existing text painter, temporarily installs
-its inherited clip and restores the caller's clip even on drawing failure.
-The presenter still owns the logical transform and the admitted SHM frame.
-The same banner pixels are checked against independent absolute drawing at
-fractional densities. This is spatial composition, not a retained widget
+command list. A draw borrows the live native renderer frame and text
+painter, with the clip carried by the canvas value. The presenter still
+owns the admitted SHM frame; Wattle maps the fixed 420x120 logical layout
+into that physical extent. The native banner pixels are checked against
+independent absolute-region drawing at fractional densities, including
+odd stride and letterbox padding. Legacy SDL glyph placement and blend
+rounding are not a byte-exact visual oracle for native drawing. This is spatial composition, not a retained widget
 hierarchy or a commitment to any particular redraw/cache strategy. Introduce
 more primitives only when the picker or banner actually needs them.
 The picker toolbar now uses that same spatial contract for its clock and tray
@@ -310,15 +329,22 @@ text positions, preedit markers and scrollbar thumbs inside inherited
 integer child clips; malformed fractional coordinates are rejected before
 rasterization. Independent absolute-coordinate pixel tests cover these
 paths at six densities. Only the presenter clears the destination, owns
-SDL resources and commits the admitted SHM frame. `tray-live` exercises
+native rendering resources and commits the admitted SHM frame. `tray-live` exercises
 actual UI/Wayland/D-Bus behavior. No retained label copies, general event
 dispatcher or separate widget surfaces.
 
 The drawing primitives, text painter and concrete menu/search field now
 live in the independent Wattle source module. Wayspot pins its exact Git
-revision and package hash, uses its single CPU-only SDL ABI and runs its
-standalone tests in the product check graph. Presentation, native input,
-tray protocol, wallpaper, discovery and application actions stay here.
+revision and package hash, uses native render, UI and image modules for
+all product painting, and runs the selected native dependency test graph.
+Wattle's preserved reference build remains independent. Wayspot's own C
+wallpaper protocol shim links generated layer-shell, viewporter and
+xdg-shell definitions from the existing pinned protocol inputs. No renderer
+provides protocol symbols. Wallpaper decode borrows the original Wattle-owned normalized
+XRGB allocation, never another full decoded copy; cover buffers keep
+their product-owned immutable publication lifetime. Presentation, native
+input, tray protocol, wallpaper selection/rotation, discovery and
+application actions stay here.
 
 Retention is an independent presenter policy, not a requirement of the
 spatial composition API. A measured experiment against the actual picker
@@ -349,7 +375,7 @@ or create a general capability framework.
 
 The shared main-thread UI owner acquires one native connection on its first
 surface lease and releases it on the last. CPU drawing resources retire
-before final SDL cleanup. Every external application and CLI receives the
+before the corresponding lease is released. Every external application and CLI receives the
 original entrypoint environment. Picker input advances in bounded batches
 with a draw/finish action. Notification D-Bus intake, newest-only presentation,
 history and expiry share one sequential service owner; hidden notifications

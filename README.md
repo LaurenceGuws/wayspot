@@ -144,10 +144,12 @@ commands are installed by the product build.
 ### Application picker
 
 Build the native SHM graphical UI with `zig build`. Both standalone and
-resident picker/notification roles use this backend. SDL supplies only CPU
-surfaces, image decoding and the software renderer. The build disables its
-video subsystem and accelerated renderers, with no EGL specialization or
-runtime fallback. The resident-live fixture checks actual role pixels,
+resident picker/notification roles use this backend. The picker uses native
+Wattle drawing, text, and small retained PNG/ARGB icon textures on a staging
+canvas. Wallpaper uses native Wattle drawing and image decoding; notifications
+use native Wattle drawing and text directly in the admitted SHM buffer.
+The product selects the native-only Wattle graph, with no SDL link,
+EGL specialization or runtime fallback. The resident-live fixture checks actual role pixels,
 independent retirement, original application launch environment and window
 focus. An explicit baseline executable permits matched picker-only and
 full-resident comparisons.
@@ -167,7 +169,7 @@ On layer-shell-capable Wayland compositors (including Snowman), the picker is a
 centered **overlay surface** with exclusive keyboard focus while visible: no
 XDG toplevel, window decoration, or tile slot. It is summoned and dismissed,
 not dragged as a normal window. Native Wayland owns input and output scaling;
-SDL rasterizes the admitted CPU pixels. The first useful frame remains the
+Wattle rasterizes the admitted CPU pixels. The first useful frame remains the
 latency target.
 
 Applications are discovered directly from the current XDG application
@@ -273,6 +275,19 @@ Request an immediate rotation:
 wayspot wallpaper rotate
 ```
 
+Wallpaper accepts PNG and JPEG only. The shared Wattle decoder validates
+complete admitted files before returning its owned RGBA8 allocation.
+Wayspot composites it over black in place and borrows the resulting
+XRGB8888 pixels for centered linear cover scaling. The decoder limits
+include the existing 64 MiB encoded size, 16384-pixel side and 67108864
+pixel extent, plus 512 MiB simultaneous decoder allocations (including
+metadata and output) and 32768 structural chunks/markers. Unsupported
+or malformed images, including files outside these stricter codec
+subsets, are refused without replacing the published wallpaper.
+Native scaling uses pixel-centre sampling and round-half-up channels;
+PNG matte and interpolation rounding can differ from SDL by a channel
+level. No additional wallpaper extensions are enabled.
+
 Wallpaper discovery is fresh at process start. One Wayland connection owns
 one persistent background layer per current output. Its physical buffer size
 comes from committed `wl_output` mode/transform facts and the logical destination
@@ -327,12 +342,18 @@ release tag are stable.
 
 Wayspot is developed and tested with official Zig `0.17.0` on Arch Linux, also
 recorded in `.zigversion` and the Zig package manifest. The pinned
-[Wattle](https://github.com/LaurenceGuws/wattle) Zig module owns CPU drawing,
-SDL3 image decoding and software rendering, and the exact Howl Text and font
-snapshots. It builds SDL statically, using system FreeType and HarfBuzz for
-text. Wayspot keeps native Wayland surface/input ownership, libxkbcommon and
-D-Bus dependencies. `zig build test` runs both product and Wattle tests.
-No sibling checkout is required.
+[Wattle](https://github.com/LaurenceGuws/wattle) Zig dependency owns native
+CPU drawing, bounded raster decoding and the exact Howl Text and font
+snapshots. Wallpaper uses its native render and image modules.
+Notifications and picker use its native render and UI modules; the picker
+also uses the shared bounded image decoder and transparent resize. The
+Wattle dependency is explicitly native-only; its legacy comparison graph
+is not a Wayspot build or test dependency.
+System FreeType and HarfBuzz provide text support. Wayspot keeps native
+Wayland surface/input ownership, libxkbcommon and D-Bus dependencies.
+`zig build test` runs product and Wattle tests. No sibling checkout is
+required. The build uses LLVM for the Wayspot executable,
+source tests and tray canary.
 
 An opt-in [Zig 0.17.0 failed-spawn ownership patch](patches/zig-0.17.0/README.md)
 addresses a confirmed child/pipe leak in the pinned standard library.
@@ -345,8 +366,8 @@ Normal desktop build (`ReleaseSafe`):
 zig build
 ```
 
-The build exposes only SDL's software renderer and refuses video
-initialization. Wayland owns surfaces, scaling, input and presentation. All
+All product painting uses the native CPU renderer. Wayland owns surfaces,
+scaling, input and presentation. All
 external commands and application launches inherit the original session
 environment unchanged.
 

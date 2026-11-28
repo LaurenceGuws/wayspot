@@ -2,20 +2,11 @@
 
 const std = @import("std");
 const wallpaper = @import("root.zig");
-const sdl = @import("wattle").sdl;
+const render = @import("wattle_render");
+const codec = @import("wattle_image");
 const wl = @import("wayland_c");
 const outputs = @import("outputs.zig");
 const Stop = @import("../stop.zig");
-
-extern fn wayspot_jpeg_decode(
-    bytes: [*]const u8,
-    length: usize,
-    side_limit: u32,
-    pixel_limit: u64,
-    width: *u32,
-    height: *u32,
-) callconv(.c) ?[*]u8;
-extern fn wayspot_jpeg_free(pixels: [*]u8) callconv(.c) void;
 
 /// Discovers one fresh bounded catalogue from the configured directory.
 pub fn discoverCatalog(io: std.Io, allocator: std.mem.Allocator, root_path: []const u8) !wallpaper.Catalog {
@@ -220,66 +211,49 @@ const Source = struct {
         format: wallpaper.ImageFormat,
         bytes: []const u8,
     ) !wallpaper.Image {
-        if (format == .jpeg) return decodeJpeg(allocator, bytes);
-        const stream = sdl.SDL_IOFromConstMem(bytes.ptr, bytes.len) orelse return error.ImageStreamFailed;
-        const decoded = sdl.SDL_LoadPNG_IO(stream, true) orelse return error.ImageDecodeFailed;
-        defer sdl.SDL_DestroySurface(decoded);
-        const width = try surfaceSide(decoded.*.w);
-        const height = try surfaceSide(decoded.*.h);
-        if (@as(u64, width) * height > wallpaper.image_pixel_capacity) return error.ImageDimensionsTooLarge;
-        const pixels = try allocator.alloc(u32, @as(usize, width) * height);
-        errdefer allocator.free(pixels);
-        @memset(pixels, 0xff000000);
-        const normalized = sdl.SDL_CreateSurfaceFrom(
-            @intCast(width),
-            @intCast(height),
-            sdl.SDL_PIXELFORMAT_XRGB8888,
-            pixels.ptr,
-            @intCast(width * 4),
-        ) orelse return error.ImageSurfaceFailed;
-        defer sdl.SDL_DestroySurface(normalized);
-        try xrgbSurface(normalized, width, height);
-        if (!sdl.SDL_BlitSurface(decoded, null, normalized, null)) return error.ImageConvertFailed;
-        return .{
-            .width = width,
-            .height = height,
-            .pitch = width * 4,
-            .pixels = pixels,
+        // Preserve the PNG/JPEG product format policy. The cap includes
+        // every live decoder allocation and its metadata, not encoded bytes.
+        var image = codec.decode(allocator, switch (format) {
+            .png => .png,
+            .jpeg => .jpeg,
+        }, bytes, .{
+            .max_encoded_bytes = wallpaper.image_file_capacity,
+            .max_side = wallpaper.image_side_capacity,
+            .max_pixels = wallpaper.image_pixel_capacity,
+            .max_output_bytes = wallpaper.image_pixel_capacity * 4,
+            .max_allocated_bytes = 512 * 1024 * 1024,
+            .max_chunks = 32768,
+        }) catch |err| switch (err) {
+            error.InvalidImage, error.UnsupportedFormat => return error.ImageDecodeFailed,
+            else => return err,
         };
+        errdefer image.deinit();
+        try image.compositeXrgb(.{ .red = 0, .green = 0, .blue = 0 });
+        return image;
     }
 
     /// Scales a validated crop into caller-owned destination pixels.
     pub fn scale(
         _: *Source,
-        image: *const wallpaper.Image,
+        image: render.PixelView,
         crop: wallpaper.Crop,
         width: u32,
         height: u32,
         output: []u32,
     ) !void {
-        const source = sdl.SDL_CreateSurfaceFrom(
-            @intCast(image.width),
-            @intCast(image.height),
-            sdl.SDL_PIXELFORMAT_XRGB8888,
-            image.pixels.ptr,
-            @intCast(image.pitch),
-        ) orelse return error.ImageSurfaceFailed;
-        defer sdl.SDL_DestroySurface(source);
-        const target = sdl.SDL_CreateSurfaceFrom(
-            @intCast(width),
-            @intCast(height),
-            sdl.SDL_PIXELFORMAT_XRGB8888,
-            output.ptr,
-            @intCast(width * 4),
-        ) orelse return error.ImageSurfaceFailed;
-        defer sdl.SDL_DestroySurface(target);
-        try xrgbSurface(source, image.width, image.height);
-        try xrgbSurface(target, width, height);
-        const source_rect = rect(crop.x, crop.y, crop.width, crop.height);
-        const target_rect = rect(0, 0, width, height);
-        if (!sdl.SDL_BlitSurfaceScaled(source, &source_rect, target, &target_rect, sdl.SDL_SCALEMODE_LINEAR)) {
-            return error.ImageScaleFailed;
-        }
+        const bytes = std.mem.sliceAsBytes(output);
+        const target = try render.Target.init(bytes, .{
+            .width_px = width,
+            .height_px = height,
+            .stride_bytes = @as(usize, width) * 4,
+            .max_bytes = bytes.len,
+        });
+        const canvas = try render.Canvas.root(target);
+        try canvas.drawImage(image, .{
+            .source = .{ .x = @intCast(crop.x), .y = @intCast(crop.y), .width = crop.width, .height = crop.height },
+            .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(width), .height = @floatFromInt(height) },
+            .filter = .linear,
+        });
     }
 };
 
@@ -508,47 +482,6 @@ pub fn sessionIdentifier(runtime: []const u8, display: []const u8) ![32]u8 {
     return std.fmt.bytesToHex(digest[0..16], .lower);
 }
 
-fn surfaceSide(value: c_int) !u32 {
-    if (value <= 0) return error.ImageDimensionsZero;
-    if (value > wallpaper.image_side_capacity) return error.ImageDimensionsTooLarge;
-    return @intCast(value);
-}
-
-fn decodeJpeg(allocator: std.mem.Allocator, bytes: []const u8) !wallpaper.Image {
-    var width: u32 = 0;
-    var height: u32 = 0;
-    const decoded = wayspot_jpeg_decode(
-        bytes.ptr,
-        bytes.len,
-        wallpaper.image_side_capacity,
-        wallpaper.image_pixel_capacity,
-        &width,
-        &height,
-    ) orelse return error.ImageDecodeFailed;
-    defer wayspot_jpeg_free(decoded);
-    const count = try wallpaper.surfacePixelCount(width, height);
-    const pixels = try allocator.alloc(u32, count);
-    errdefer allocator.free(pixels);
-    const rgba = decoded[0 .. count * 4];
-    for (pixels, 0..) |*pixel, index| {
-        const source = rgba[index * 4 ..][0..4];
-        pixel.* = 0xff000000 | @as(u32, source[0]) << 16 | @as(u32, source[1]) << 8 | source[2];
-    }
-    return .{ .width = width, .height = height, .pitch = width * 4, .pixels = pixels };
-}
-
-fn xrgbSurface(surface: *sdl.SDL_Surface, width: u32, height: u32) !void {
-    if (surface.*.format != sdl.SDL_PIXELFORMAT_XRGB8888 or surface.*.w != width or
-        surface.*.h != height or surface.*.pitch != width * 4 or surface.*.pixels == null)
-    {
-        return error.ImageFormatInvalid;
-    }
-}
-
-fn rect(x: u32, y: u32, width: u32, height: u32) sdl.SDL_Rect {
-    return .{ .x = @intCast(x), .y = @intCast(y), .w = @intCast(width), .h = @intCast(height) };
-}
-
 test "rotation socket identity is stable per Wayland display and rejects malformed context" {
     const one = try sessionIdentifier("/run/user/1000", "wayland-0");
     const same = try sessionIdentifier("/run/user/1000", "wayland-0");
@@ -569,14 +502,57 @@ test "source PNG decode and linear cover scaling" {
     var source = Source{ .io = std.testing.io };
     const encoded: wallpaper.EncodedImage = .{ .format = .png, .bytes = png };
     var image = try wallpaper.decodeImage(&source, std.testing.allocator, &encoded);
-    defer image.deinit(std.testing.allocator);
+    defer image.deinit();
     try std.testing.expectEqual(@as(u32, 1), image.width);
     try std.testing.expectEqual(@as(u32, 1), image.height);
-    try std.testing.expectEqual(@as(u32, 0xff800000), image.pixels[0]);
-    var pixels = try wallpaper.coverImage(&source, std.testing.allocator, &image, 3, 2);
+    try std.testing.expectEqual(@as(u32, 0x00800000), std.mem.readInt(u32, image.pixels[0..4], @import("builtin").cpu.arch.endian()));
+    const view = try wallpaper.imageView(&image);
+    try std.testing.expect(view.pixels.ptr == image.pixels.ptr);
+    var pixels = try wallpaper.coverImage(&source, std.testing.allocator, view, 3, 2);
     defer pixels.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 12), pixels.pitch);
-    for (pixels.pixels) |pixel| try std.testing.expectEqual(@as(u32, 0xff800000), pixel);
+    for (pixels.pixels) |pixel| try std.testing.expectEqual(@as(u32, 0x00800000), pixel);
+}
+
+test "native wallpaper cover preserves centered crop and pixel-centre scaling" {
+    var source = Source{ .io = std.testing.io };
+    // A wider source must discard exactly its two outside columns.
+    const words = [_]u32{
+        0x00ff0000, 0x00102030, 0x00405060, 0x00708090, 0x0000ff00,
+        0x00ff0000, 0x00010203, 0x00040506, 0x00070809, 0x0000ff00,
+        0x00ff0000, 0x00a0b0c0, 0x00d0e0f0, 0x00abcdef, 0x0000ff00,
+    };
+    const view = try render.PixelView.init(std.mem.sliceAsBytes(&words), .{
+        .extent = .{ .width = 5, .height = 3 },
+        .stride_bytes = 20,
+        .max_bytes = @sizeOf(@TypeOf(words)),
+        .format = .xrgb8888,
+    });
+    var cropped = try wallpaper.coverImage(&source, std.testing.allocator, view, 3, 3);
+    defer cropped.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u32, &.{
+        0x00102030, 0x00405060, 0x00708090,
+        0x00010203, 0x00040506, 0x00070809,
+        0x00a0b0c0, 0x00d0e0f0, 0x00abcdef,
+    }, cropped.pixels);
+    // A 2x2 linear ramp, doubled at pixel centres. Each channel follows
+    // exact quarter taps, clamped to the source rectangle edges.
+    const ramp = [_]u32{ 0x00000000, 0x00400000, 0x00008000, 0x00408000 };
+    const small = try render.PixelView.init(std.mem.sliceAsBytes(&ramp), .{
+        .extent = .{ .width = 2, .height = 2 },
+        .stride_bytes = 8,
+        .max_bytes = @sizeOf(@TypeOf(ramp)),
+        .format = .xrgb8888,
+    });
+    var scaled = try wallpaper.coverImage(&source, std.testing.allocator, small, 4, 4);
+    defer scaled.deinit(std.testing.allocator);
+    const red = [_]u32{ 0, 16, 48, 64 };
+    const green = [_]u32{ 0, 32, 96, 128 };
+    for (green, 0..) |g, y| {
+        for (red, 0..) |rr, x| {
+            try std.testing.expectEqual(rr << 16 | g << 8, scaled.pixels[y * 4 + x]);
+        }
+    }
 }
 
 test "source malformed PNG publishes no image" {
@@ -609,10 +585,10 @@ test "source JPEG memory boundary decodes and frees one bounded image" {
     var source = Source{ .io = std.testing.io };
     const image_bytes: wallpaper.EncodedImage = .{ .format = .jpeg, .bytes = &bytes };
     var image = try wallpaper.decodeImage(&source, std.testing.allocator, &image_bytes);
-    defer image.deinit(std.testing.allocator);
+    defer image.deinit();
     try std.testing.expectEqual(@as(u32, 1), image.width);
     try std.testing.expectEqual(@as(u32, 1), image.height);
-    try std.testing.expectEqual(@as(usize, 1), image.pixels.len);
+    try std.testing.expectEqual(@as(usize, 4), image.pixels.len);
 }
 
 test "abstract rotation endpoint is exact single-instance kernel state" {
@@ -726,10 +702,10 @@ fn fuzzImage(format: wallpaper.ImageFormat, smith: *std.testing.Smith) !void {
     const encoded: wallpaper.EncodedImage = .{ .format = format, .bytes = input };
     if (wallpaper.decodeImage(&source, std.testing.allocator, &encoded)) |value| {
         var image = value;
-        defer image.deinit(std.testing.allocator);
+        defer image.deinit();
         try std.testing.expect(image.width > 0 and image.width <= wallpaper.image_side_capacity);
         try std.testing.expect(image.height > 0 and image.height <= wallpaper.image_side_capacity);
-        try std.testing.expectEqual(@as(usize, image.width) * image.height, image.pixels.len);
+        try std.testing.expectEqual(@as(usize, image.width) * image.height * 4, image.pixels.len);
     } else |_| {}
 }
 
@@ -965,7 +941,7 @@ const Display = struct {
     }
 
     fn publish(self: *Display, source: *Source, allocator: std.mem.Allocator, image: *const wallpaper.Image, pending: Plan, stop_fd: std.posix.fd_t) !void {
-        try publishBuffers(*wl.wl_buffer, self, source, allocator, image, pending, stop_fd);
+        try publishBuffers(*wl.wl_buffer, self, source, allocator, try wallpaper.imageView(image), pending, stop_fd);
         try flush(source, self.connection.?, stop_fd);
         if (pending.count != 0) std.log.info("wallpaper published {d} output surfaces", .{self.publishedCount()});
     }
@@ -996,7 +972,7 @@ const Display = struct {
         return n;
     }
 
-    fn createBuffer(self: *Display, io: std.Io, pixels: *const wallpaper.Image) !*wl.wl_buffer {
+    fn createBuffer(self: *Display, io: std.Io, pixels: *const wallpaper.Cover) !*wl.wl_buffer {
         const length = pixels.pixels.len * @sizeOf(u32);
         const fd = try createBacking(io, std.mem.sliceAsBytes(pixels.pixels));
         defer closeFd(fd);
@@ -1042,7 +1018,7 @@ fn publishBuffers(
     destination: anytype,
     source: *Source,
     allocator: std.mem.Allocator,
-    image: *const wallpaper.Image,
+    image: render.PixelView,
     plan: Display.Plan,
     stop_fd: std.posix.fd_t,
 ) !void {
@@ -1335,7 +1311,7 @@ pub const Service = struct {
         errdefer catalog.deinit();
         var source: Source = .{ .io = init_process.io };
         var first = try wallpaper.choose(&source, init_process.gpa, &catalog);
-        first.image.deinit(init_process.gpa);
+        first.image.deinit();
         catalog.published = first.index;
         return .{ .allocator = init_process.gpa, .source = source, .catalog = catalog, .selected = first.encoded };
     }
@@ -1483,7 +1459,7 @@ pub const Service = struct {
                     const result = result: {
                         var image = wallpaper.decodeImage(source, allocator, selected) catch |err|
                             break :result err;
-                        defer image.deinit(allocator);
+                        defer image.deinit();
                         break :result display.publish(source, allocator, &image, pending, stop_fd);
                     };
                     result catch |err| switch (err) {
@@ -1579,7 +1555,7 @@ fn rotate(display: *Display, source: *Source, allocator: std.mem.Allocator, cata
     try checkStop(source.io, stop_fd);
     const pending = try display.plan(true);
     var candidate = try wallpaper.choose(source, allocator, catalog);
-    defer candidate.image.deinit(allocator);
+    defer candidate.image.deinit();
     errdefer candidate.encoded.deinit(allocator);
     try display.publish(source, allocator, &candidate.image, pending, stop_fd);
     selected.deinit(allocator);
@@ -1678,7 +1654,7 @@ test "all buffer preparation precedes every commit and failures discard only can
         invalid: bool = false,
         retired: [3]bool = @splat(false),
 
-        fn createBuffer(self: *@This(), _: std.Io, _: *const wallpaper.Image) !usize {
+        fn createBuffer(self: *@This(), _: std.Io, _: *const wallpaper.Cover) !usize {
             if (self.fail_at == self.created) return error.SurfaceBufferFailed;
             self.created += 1;
             if (self.stop_after == self.created)
@@ -1700,7 +1676,12 @@ test "all buffer preparation precedes every commit and failures discard only can
     };
     var source: Source = .{ .io = std.testing.io };
     var pixel = [_]u32{0xff203040};
-    const image: wallpaper.Image = .{ .width = 1, .height = 1, .pitch = 4, .pixels = &pixel };
+    const image = try render.PixelView.init(std.mem.sliceAsBytes(&pixel), .{
+        .extent = .{ .width = 1, .height = 1 },
+        .stride_bytes = 4,
+        .max_bytes = 4,
+        .format = .xrgb8888,
+    });
     const geometry: outputs.Geometry = .{ .pixels = .{ .width = 2, .height = 2 }, .logical = .{ .width = 2, .height = 2 } };
     var plan: Display.Plan = .{ .count = 3 };
     plan.targets[0] = geometry;
@@ -1708,14 +1689,14 @@ test "all buffer preparation precedes every commit and failures discard only can
     plan.targets[5] = geometry;
     for (0..3) |failure| {
         var target: Target = .{ .fail_at = failure };
-        try std.testing.expectError(error.SurfaceBufferFailed, publishBuffers(usize, &target, &source, std.testing.allocator, &image, plan, -1));
+        try std.testing.expectError(error.SurfaceBufferFailed, publishBuffers(usize, &target, &source, std.testing.allocator, image, plan, -1));
         try std.testing.expectEqual(failure, target.created);
         try std.testing.expectEqual(failure, target.discarded);
         try std.testing.expectEqual(@as(usize, 0), target.committed);
         try std.testing.expect(!target.invalid);
         target = .{};
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = failure });
-        try std.testing.expectError(error.OutOfMemory, publishBuffers(usize, &target, &source, failing.allocator(), &image, plan, -1));
+        try std.testing.expectError(error.OutOfMemory, publishBuffers(usize, &target, &source, failing.allocator(), image, plan, -1));
         try std.testing.expectEqual(failure, target.discarded);
         try std.testing.expectEqual(@as(usize, 0), target.committed);
         try std.testing.expect(!target.invalid);
@@ -1735,7 +1716,7 @@ test "all buffer preparation precedes every commit and failures discard only can
         };
         try std.testing.expectError(
             error.Stopped,
-            publishBuffers(usize, &target, &source, std.testing.allocator, &image, plan, fds[0]),
+            publishBuffers(usize, &target, &source, std.testing.allocator, image, plan, fds[0]),
         );
         try std.testing.expectEqual(prepared, target.created);
         try std.testing.expectEqual(prepared, target.discarded);
@@ -1744,7 +1725,7 @@ test "all buffer preparation precedes every commit and failures discard only can
         for (target.retired[0..prepared]) |retired| try std.testing.expect(retired);
     }
     var success: Target = .{};
-    try publishBuffers(usize, &success, &source, std.testing.allocator, &image, plan, -1);
+    try publishBuffers(usize, &success, &source, std.testing.allocator, image, plan, -1);
     try std.testing.expectEqual(@as(usize, 3), success.committed);
     try std.testing.expectEqual(@as(usize, 0), success.discarded);
     try std.testing.expect(!success.invalid);

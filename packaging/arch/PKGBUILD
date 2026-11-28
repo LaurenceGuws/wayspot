@@ -12,18 +12,15 @@ makedepends=('git')
 provides=('wayspot')
 conflicts=('wayspot')
 
-_wattle_commit='c638c96dcff8497f2a4c79c606db802299ea43b2'
-_sdl_linux_deps_commit='fd349940b9dbaa0f221703b05df826d745d7ce2a'
+_wattle_commit='066be72db300a734c5b0a9a45d787634b81f9143'
 _zig_version='0.17.0'
 
 source=(
   'wayspot::git+https://github.com/LaurenceGuws/wayspot.git'
   "wattle::git+https://github.com/LaurenceGuws/wattle.git#commit=${_wattle_commit}"
-  "sdl_linux_deps::git+https://github.com/castholm/SDL_linux_deps.git#commit=${_sdl_linux_deps_commit}"
   "zig-x86_64-linux-${_zig_version}.tar.xz::https://ziglang.org/download/${_zig_version}/zig-x86_64-linux-${_zig_version}.tar.xz"
 )
 sha256sums=(
-  'SKIP'
   'SKIP'
   'SKIP'
   '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'
@@ -43,13 +40,6 @@ prepare() {
   grep -Fq "git+https://github.com/LaurenceGuws/wattle.git#${_wattle_commit}" build.zig.zon || return 1
   sed -i '/^        \.wattle = \.{/,/^        },/c\        .wattle = .{ .path = "../wattle" },' build.zig.zon
   grep -Fq '        .wattle = .{ .path = "../wattle" },' build.zig.zon || return 1
-
-  local sdl_manifest="$srcdir/wattle/vendor/sdl/build.zig.zon"
-  grep -q '^        \.sdl_linux_deps = \.{' "$sdl_manifest" || return 1
-  sed -i \
-    '/^        \.sdl_linux_deps = \.{/,/^        },/c\        .sdl_linux_deps = .{ .path = "../../../sdl_linux_deps", .lazy = true },' \
-    "$sdl_manifest"
-  grep -Fq '        .sdl_linux_deps = .{ .path = "../../../sdl_linux_deps", .lazy = true },' "$sdl_manifest" || return 1
 }
 
 build() {
@@ -74,8 +64,10 @@ package() {
     "$pkgdir/usr/share/bash-completion/completions/wayspot"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/wayspot/LICENSE"
   install -Dm644 "$srcdir/wattle/LICENSE" "$pkgdir/usr/share/licenses/wayspot/Wattle-LICENSE"
-  install -Dm644 "$srcdir/wattle/assets/fonts/LICENSE" "$pkgdir/usr/share/licenses/wayspot/NotoSans-LICENSE"
-  install -Dm644 "$srcdir/wattle/vendor/sdl/LICENSE.txt" "$pkgdir/usr/share/licenses/wayspot/SDL-LICENSE"
+  install -Dm644 "$srcdir/wattle/wattle-ui/assets/fonts/LICENSE" "$pkgdir/usr/share/licenses/wayspot/NotoSans-LICENSE"
+  install -Dm644 "$srcdir/wattle/wattle-image/vendor/stb/LICENSE" "$pkgdir/usr/share/licenses/wayspot/STB-LICENSE"
+  install -Dm644 vendor/zig-wayland-native/LICENSES/MIT.txt "$pkgdir/usr/share/licenses/wayspot/zig-wayland-native-LICENSE"
+  install -Dm644 protocols/NOTICE.txt "$pkgdir/usr/share/licenses/wayspot/wayland-protocols-NOTICE"
   for notice in "$srcdir/wattle/vendor/howl-text/LICENSES/"*.txt; do
     install -Dm644 "$notice" "$pkgdir/usr/share/licenses/wayspot/howl-text/$(basename "$notice")"
   done

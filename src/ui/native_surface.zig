@@ -1,5 +1,5 @@
 //! Native Wayland layer lifetimes and release-fenced CPU presentation.
-//! No SDL video, toolkit, compositor CLI, timer or thread belongs here.
+//! No renderer, toolkit, compositor CLI, timer or thread belongs here.
 //! One visible-session connection can own a picker and a banner. The caller
 //! drives its fd, paints only when admitted, and retires it when both close.
 const std = @import("std");
@@ -274,7 +274,7 @@ pub const Display = struct {
 };
 
 /// The only writable borrow of a SHM buffer. The callback may not dispatch
-/// Wayland, retain pixels or return an SDL renderer that still references them.
+/// Wayland, retain pixels or return a live renderer borrow of them.
 pub const Frame = struct {
     /// Logical geometry stays fixed as pixel density changes.
     logical_extent: Extent,

@@ -116,7 +116,7 @@ const Transcript = struct {
             .init => |result| result,
             else => return transcript.reject(),
         };
-        if (result == .fail) return error.SdlInitFailed;
+        if (result == .fail) return error.SimInitFailed;
     }
 
     /// Consumes exactly one surface acquisition result.
@@ -125,7 +125,7 @@ const Transcript = struct {
             .create => |result| result,
             else => return transcript.reject(),
         };
-        if (result == .fail) return error.SdlCreateFailed;
+        if (result == .fail) return error.SimCreateFailed;
     }
 
     /// Consumes exactly one text-input activation result.
@@ -134,7 +134,7 @@ const Transcript = struct {
             .start_text => |result| result,
             else => return transcript.reject(),
         };
-        if (result == .fail) return error.SdlStartTextFailed;
+        if (result == .fail) return error.SimStartTextFailed;
     }
 
     /// Consumes the next bounded event batch or expected read error.
@@ -148,7 +148,7 @@ const Transcript = struct {
                     return events;
                 },
                 .events => |events| events,
-                .fail => return error.SdlWaitFailed,
+                .fail => return error.SimWaitFailed,
             },
             else => return transcript.reject(),
         };
@@ -193,7 +193,7 @@ const Transcript = struct {
         if (frame.window_error) |reason| {
             if (!std.mem.eql(u8, reason, expected.window_error.?)) return transcript.reject();
         }
-        if (expected.result == .fail) return error.SdlDrawFailed;
+        if (expected.result == .fail) return error.SimDrawFailed;
     }
 
     fn expectTables(transcript: *Transcript, frame: *const picker.Frame, tables: []const picker.Table) !void {
@@ -328,7 +328,7 @@ const Transcript = struct {
             .stop_text => |result| result,
             else => return transcript.reject(),
         };
-        if (result == .fail) return error.SdlStopTextFailed;
+        if (result == .fail) return error.SimStopTextFailed;
     }
 
     /// Records surface retirement even if an earlier operation failed.
@@ -697,15 +697,15 @@ test "one pending event burst produces one final draw" {
 }
 
 test "each startup failure cleans only completed acquisitions" {
-    try std.testing.expectError(error.SdlInitFailed, simulate(&.{
+    try std.testing.expectError(error.SimInitFailed, simulate(&.{
         .{ .init = .fail },
     }));
-    try std.testing.expectError(error.SdlCreateFailed, simulate(&.{
+    try std.testing.expectError(error.SimCreateFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .fail },
         .quit,
     }));
-    try std.testing.expectError(error.SdlStartTextFailed, simulate(&.{
+    try std.testing.expectError(error.SimStartTextFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
         .{ .start_text = .fail },
@@ -715,7 +715,7 @@ test "each startup failure cleans only completed acquisitions" {
 }
 
 test "wait and draw failures clean text surface and display" {
-    try std.testing.expectError(error.SdlWaitFailed, simulate(&.{
+    try std.testing.expectError(error.SimWaitFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
         .{ .start_text = .ok },
@@ -725,7 +725,7 @@ test "wait and draw failures clean text surface and display" {
         .destroy,
         .quit,
     }));
-    try std.testing.expectError(error.SdlDrawFailed, simulate(&.{
+    try std.testing.expectError(error.SimDrawFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
         .{ .start_text = .ok },
@@ -1028,7 +1028,7 @@ fn testApp(name: []const u8) apps.App {
 }
 
 test "text stop failure still destroys the surface and releases the display" {
-    try std.testing.expectError(error.SdlStopTextFailed, simulate(&.{
+    try std.testing.expectError(error.SimStopTextFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
         .{ .start_text = .ok },
@@ -1074,17 +1074,17 @@ fn fuzzHistory(_: void, smith: *std.testing.Smith) !void {
     var steps: [16]Step = undefined;
     var count: usize = 0;
     append(&steps, &count, .{ .init = if (fail_at == 0) .fail else .ok });
-    if (fail_at == 0) return expectFailure(error.SdlInitFailed, steps[0..count]);
+    if (fail_at == 0) return expectFailure(error.SimInitFailed, steps[0..count]);
     append(&steps, &count, .{ .create = if (fail_at == 1) .fail else .ok });
     if (fail_at == 1) {
         append(&steps, &count, .quit);
-        return expectFailure(error.SdlCreateFailed, steps[0..count]);
+        return expectFailure(error.SimCreateFailed, steps[0..count]);
     }
     append(&steps, &count, .{ .start_text = if (fail_at == 2) .fail else .ok });
     if (fail_at == 2) {
         append(&steps, &count, .destroy);
         append(&steps, &count, .quit);
-        return expectFailure(error.SdlStartTextFailed, steps[0..count]);
+        return expectFailure(error.SimStartTextFailed, steps[0..count]);
     }
     append(&steps, &count, .{ .draw = .{
         .query = "",
@@ -1092,12 +1092,12 @@ fn fuzzHistory(_: void, smith: *std.testing.Smith) !void {
     } });
     if (fail_at == 3) {
         appendCleanup(&steps, &count);
-        return expectFailure(error.SdlDrawFailed, steps[0..count]);
+        return expectFailure(error.SimDrawFailed, steps[0..count]);
     }
     append(&steps, &count, .{ .wait = if (fail_at == 4) .fail else .{ .event = .{ .text = text } } });
     if (fail_at == 4) {
         appendCleanup(&steps, &count);
-        return expectFailure(error.SdlWaitFailed, steps[0..count]);
+        return expectFailure(error.SimWaitFailed, steps[0..count]);
     }
     if (!std.unicode.utf8ValidateSlice(input)) {
         appendCleanup(&steps, &count);
@@ -1109,7 +1109,7 @@ fn fuzzHistory(_: void, smith: *std.testing.Smith) !void {
         append(&steps, &count, .{ .stop_text = .fail });
         append(&steps, &count, .destroy);
         append(&steps, &count, .quit);
-        return expectFailure(error.SdlStopTextFailed, steps[0..count]);
+        return expectFailure(error.SimStopTextFailed, steps[0..count]);
     }
     appendCleanup(&steps, &count);
     try simulate(steps[0..count]);
@@ -1128,13 +1128,13 @@ fn appendCleanup(steps: []Step, count: *usize) void {
 }
 
 const GeneratedFailure = error{
-    SdlInitFailed,
-    SdlCreateFailed,
-    SdlStartTextFailed,
-    SdlDrawFailed,
-    SdlWaitFailed,
+    SimInitFailed,
+    SimCreateFailed,
+    SimStartTextFailed,
+    SimDrawFailed,
+    SimWaitFailed,
     InvalidText,
-    SdlStopTextFailed,
+    SimStopTextFailed,
 };
 
 fn expectFailure(expected: GeneratedFailure, steps: []const Step) !void {

@@ -1,4 +1,4 @@
-//! Native layer-shell picker; SDL supplies CPU drawing only.
+//! Native layer-shell picker with retained Wattle CPU drawing resources.
 
 const std = @import("std");
 const apps = @import("../apps/catalog.zig");
@@ -8,13 +8,18 @@ const image = @import("image.zig");
 const navigator = @import("navigator.zig");
 const picker = @import("root.zig");
 const pixels = @import("geometry.zig");
-const wattle = @import("wattle");
-const Canvas = wattle.Canvas;
+const render = @import("wattle_render");
+const wattle = @import("wattle_ui");
+const codec = @import("wattle_image");
+const Canvas = render.Canvas;
 const Menu = wattle.Menu;
 const UiOwner = @import("../ui/owner.zig");
 const tray = @import("../tray/host.zig");
 const tray_menu = @import("../tray/menu.zig");
-const sdl = wattle.sdl;
+// SNI activation uses button numbers 1/2/3.
+const button_left: u8 = 1;
+const button_middle: u8 = 2;
+const button_right: u8 = 3;
 const time = @import("time_c");
 const shm = @import("../ui/native_surface.zig");
 const Input = shm.Input;
@@ -23,6 +28,18 @@ const xkb = @import("xkb_c");
 /// Native owns one layer and its CPU canvas for the picker lifetime.
 pub const Native = struct {
     const font_size = 16;
+    const max_icon_side = 8 * pixels.icon_size;
+    const max_icon_bytes = max_icon_side * max_icon_side * 4;
+    const glyph_bytes = 16 * 1024 * 1024;
+    const icon_slots = picker.visible_row_capacity + tray.capacity;
+
+    fn createRenderer(allocator: std.mem.Allocator) !*render.Renderer {
+        return render.Renderer.init(allocator, .{ .limits = .{
+            .max_textures = wattle.glyph_cache_capacity + icon_slots,
+            .max_texture_bytes = glyph_bytes,
+            .max_total_texture_bytes = glyph_bytes + icon_slots * max_icon_bytes,
+        } });
+    }
 
     const Icon = struct {
         const Rejection = enum {
@@ -30,12 +47,13 @@ pub const Native = struct {
             malformed_png,
             encoded_too_large,
             dimensions_too_large,
+            decoder_budget,
         };
 
         const Texture = union(enum) {
             missing,
             rejected: Rejection,
-            loaded: *sdl.SDL_Texture,
+            loaded: render.Texture,
         };
 
         app_index: u16,
@@ -45,7 +63,7 @@ pub const Native = struct {
     ui_owner: *UiOwner,
     native_display: ?*shm.Display = null,
     native_surface: ?*shm.Surface = null,
-    canvas: ?*sdl.SDL_Surface = null,
+    canvas: ?render.Target = null,
     canvas_scale: f32 = 1,
     first_attach: bool = false,
     stop_fd: std.posix.fd_t = -1,
@@ -53,8 +71,8 @@ pub const Native = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     home: []const u8,
-    renderer: ?*sdl.SDL_Renderer = null,
-    text: ?wattle.Painter = null,
+    renderer: ?*render.Renderer = null,
+    text: ?*wattle.Painter = null,
     icons: [picker.visible_row_capacity]Icon = undefined,
     icon_count: usize = 0,
     pending_icons: bool = false,
@@ -70,7 +88,7 @@ pub const Native = struct {
     tray_next_refresh: u64 = 0,
     tray_worker_snapshot: ?tray.Snapshot = null,
     tray_snapshot: tray.Snapshot = .{},
-    tray_textures: [tray.capacity]?*sdl.SDL_Texture = @splat(null),
+    tray_textures: [tray.capacity]?render.Texture = @splat(null),
     menu: ?OpenMenu = null,
     pressed_row: ?usize = null,
 
@@ -161,7 +179,7 @@ pub const Native = struct {
             native.pressed_row = null;
             if (native.menu) |*menu| {
                 if (menu.widget.at(x, y)) |index| {
-                    if (button == sdl.SDL_BUTTON_LEFT)
+                    if (button == button_left)
                         break :blk native.clickMenu(index);
                 }
                 native.menu = null;
@@ -170,7 +188,7 @@ pub const Native = struct {
             if (pixels.trayAt(x, y, native.tray_snapshot.count)) |index| {
                 break :blk native.openTray(index, button, x, y);
             }
-            if (button == sdl.SDL_BUTTON_LEFT) {
+            if (button == button_left) {
                 native.pressed_row = pixels.results.at(x, y);
                 if (native.pressed_row) |row| break :blk .{ .hover = row };
             }
@@ -182,7 +200,7 @@ pub const Native = struct {
             // Retire the originating Wayland button grab before asking a
             // different window to receive focus. Only a matching row
             // release selects; tray/menu actions retain their own path.
-            if (button != sdl.SDL_BUTTON_LEFT) break :blk .ignored;
+            if (button != button_left) break :blk .ignored;
             const pressed = native.pressed_row;
             native.pressed_row = null;
             if (pressed == null or native.menu != null or pixels.results.at(x, y) != pressed) break :blk .ignored;
@@ -208,14 +226,11 @@ pub const Native = struct {
         }
     }
 
-    fn drawContents(native: *Native, frame: *const picker.Frame) !void {
-        const renderer = native.renderer orelse return error.NativeCanvasRenderer;
+    fn drawContents(native: *Native, root: Canvas, frame: *const picker.Frame) !void {
         native.evict(frame);
-        if (!sdl.SDL_SetRenderDrawColor(renderer, 18, 18, 24, 255)) return error.SdlDrawFailed;
-        if (!sdl.SDL_RenderClear(renderer)) return error.SdlDrawFailed;
 
         var clock_bytes: [32]u8 = undefined;
-        try native.drawToolbar(localClock(&clock_bytes) catch "--:--");
+        try native.drawToolbar(root, localClock(&clock_bytes) catch "--:--");
 
         var failure_text: [160]u8 = undefined;
         const query: []const u8 = if (frame.table == .windows and frame.window_error != null and
@@ -223,7 +238,7 @@ pub const Native = struct {
             std.fmt.bufPrint(&failure_text, "{s}: {s}  ·  Tab: applications", .{
                 @as([]const u8, "Windows unavailable"),
                 frame.window_error.?,
-            }) catch return error.SdlDrawFailed
+            }) catch return error.PickerTextFormatFailed
         else if (frame.query.len == 0) switch (frame.table) {
             .root => "Choose a mode",
             .apps => "Search applications   ·   Tab: windows",
@@ -234,8 +249,7 @@ pub const Native = struct {
             },
             .notifications => "Notification history",
         } else frame.query;
-        const root = try Canvas.root(renderer, pixels.window_width, pixels.window_height);
-        const painter = if (native.text) |*owned| owned else return error.TextNotInitialized;
+        const painter = native.text orelse return error.TextNotInitialized;
         try pixels.query.draw(root, painter, .{ .committed = frame.query, .display = query, .preedit = frame.preedit, .cursor = frame.preedit_cursor });
         const results = try root.child(pixels.results.bounds);
         for (frame.rowSlice(), 0..) |row, index| {
@@ -243,7 +257,7 @@ pub const Native = struct {
             try native.drawRow(cell, row, index == frame.selected_row);
         }
         try drawScrollbar(root, frame);
-        try native.drawMenu();
+        try native.drawMenu(root);
     }
 
     fn afterDraw(native: *Native, frame: *const picker.Frame) !void {
@@ -265,33 +279,33 @@ pub const Native = struct {
     // Row semantics (application lookup, title and workspace metadata,
     // history fields) remain here. Only spatial composition is shared.
     fn drawRow(native: *Native, cell: Canvas, row: picker.Row, selected: bool) !void {
-        const painter = if (native.text) |*owned| owned else return error.TextNotInitialized;
-        const color: [3]u8 = if (selected) .{ 130, 190, 255 } else .{ 210, 210, 215 };
-        try cell.fill(if (selected) .{ 48, 55, 72 } else .{ 24, 24, 30 });
+        const painter = native.text orelse return error.TextNotInitialized;
+        const color: render.Rgb = if (selected) .{ .red = 130, .green = 190, .blue = 255 } else .{ .red = 210, .green = 210, .blue = 215 };
+        try cell.fill(if (selected) .{ .red = 48, .green = 55, .blue = 72 } else .{ .red = 24, .green = 24, .blue = 30 });
         switch (row) {
-            .table => |table| try cell.text(painter, picker.tableName(table), color, 12, 5),
+            .table => |table| try painter.draw(cell, picker.tableName(table), color, 12, 5),
             .app => |app_index| {
                 const app = try native.application(app_index);
                 try native.drawAppIcon(cell, app_index);
-                try cell.text(painter, app.name, color, 36, 5);
+                try painter.draw(cell, app.name, color, 36, 5);
             },
             .window => |window_row| {
                 if (window_row.app_index) |app_index| try native.drawAppIcon(cell, app_index);
-                const title = try cell.child(.{ .x = 36, .w = 510, .h = cell.bounds.h });
-                try title.text(painter, try native.windowTitle(window_row), color, 0, 5);
-                const secondary: [3]u8 = if (selected) .{ 185, 200, 220 } else .{ 145, 150, 160 };
+                const title = try cell.child(.{ .x = 36, .y = 0, .width = 510, .height = cell.bounds.height });
+                try painter.draw(title, try native.windowTitle(window_row), color, 0, 5);
+                const secondary: render.Rgb = if (selected) .{ .red = 185, .green = 200, .blue = 220 } else .{ .red = 145, .green = 150, .blue = 160 };
                 var meta_buffer: [128]u8 = undefined;
-                const metadata = try cell.child(.{ .x = 562, .w = 126, .h = cell.bounds.h });
-                try metadata.text(painter, try formatWindowMetadata(window_row, &meta_buffer), secondary, 0, 5);
+                const metadata = try cell.child(.{ .x = 562, .y = 0, .width = 126, .height = cell.bounds.height });
+                try painter.draw(metadata, try formatWindowMetadata(window_row, &meta_buffer), secondary, 0, 5);
             },
             .notification => |record| {
-                const secondary: [3]u8 = if (selected) .{ 180, 190, 205 } else .{ 135, 140, 150 };
+                const secondary: render.Rgb = if (selected) .{ .red = 180, .green = 190, .blue = 205 } else .{ .red = 135, .green = 140, .blue = 150 };
                 const fields = [_][]const u8{ record.app_name, record.summary, record.body };
                 const x = [_]i32{ 6, 162, 422 };
-                const width = [_]i32{ 150, 250, 270 };
+                const width = [_]u32{ 150, 250, 270 };
                 for (fields, x, width, 0..) |text, left, field_width, field| {
-                    const column = try cell.child(.{ .x = left, .w = field_width, .h = cell.bounds.h });
-                    try column.text(painter, displayText(text), if (field == 1) color else secondary, 0, 5);
+                    const column = try cell.child(.{ .x = left, .y = 0, .width = field_width, .height = cell.bounds.height });
+                    try painter.draw(column, displayText(text), if (field == 1) color else secondary, 0, 5);
                 }
             },
         }
@@ -513,9 +527,9 @@ pub const Native = struct {
             .button => |button| blk: {
                 const at = native.coordinates(button.at);
                 const code: u8 = switch (button.code) {
-                    272 => sdl.SDL_BUTTON_LEFT,
-                    273 => sdl.SDL_BUTTON_RIGHT,
-                    274 => sdl.SDL_BUTTON_MIDDLE,
+                    272 => button_left,
+                    273 => button_right,
+                    274 => button_middle,
                     else => break :blk .ignored,
                 };
                 break :blk if (button.pressed) native.buttonDown(code, at.x, at.y) else native.buttonUp(code, at.x, at.y);
@@ -528,64 +542,73 @@ pub const Native = struct {
         native.destroyTrayTextures();
         native.clearIcons();
         native.clearText();
-        if (native.renderer) |renderer| sdl.SDL_DestroyRenderer(renderer);
-        if (native.canvas) |canvas| sdl.SDL_DestroySurface(canvas);
+        if (native.renderer) |renderer| renderer.deinit();
+        if (native.canvas) |canvas| native.allocator.free(canvas.pixels);
         native.renderer = null;
         native.canvas = null;
     }
 
     const PaintContext = struct { view: *Native, frame: *const picker.Frame };
 
-    fn paintShm(context: PaintContext, frame: shm.Frame) !void {
-        const native = context.view;
-        const scale: f32 = @min(@as(f32, @floatFromInt(frame.extent.width)) / pixels.window_width, @as(f32, @floatFromInt(frame.extent.height)) / pixels.window_height);
-        if (native.canvas == null or native.canvas.?.*.w != frame.extent.width or native.canvas.?.*.h != frame.extent.height) {
-            native.dropCanvas();
-            native.canvas = sdl.SDL_CreateSurface(@intCast(frame.extent.width), @intCast(frame.extent.height), sdl.SDL_PIXELFORMAT_XRGB8888) orelse return error.NativeCanvasCreate;
-            errdefer native.dropCanvas();
-            native.renderer = sdl.SDL_CreateSoftwareRenderer(native.canvas.?) orelse return error.NativeCanvasRenderer;
-            if (!sdl.SDL_SetRenderLogicalPresentation(native.renderer.?, pixels.window_width, pixels.window_height, sdl.SDL_LOGICAL_PRESENTATION_LETTERBOX)) return error.SdlLogicalPresentationFailed;
-            native.text = try wattle.Painter.initScaled(native.allocator, native.renderer.?, font_size, scale);
-            native.canvas_scale = scale;
-            native.createTrayTextures();
+    fn ensureCanvas(native: *Native, extent: shm.Extent) !void {
+        try extent.validate();
+        if (native.canvas) |canvas| {
+            if (canvas.width_px == extent.width and canvas.height_px == extent.height) return;
         }
-        if (sdl.SDL_WasInit(sdl.SDL_INIT_VIDEO) != 0) return error.NativePickerUnexpectedVideo;
-        try native.drawContents(context.frame);
-        const display = native.native_display.?;
-        if (display.input.ime_manager != null) {
-            const caret = try pixels.query.caret(&native.text.?, context.frame.query);
-            try display.input.setImeContext(&display.conn, context.frame.query, imeCursorRect(frame.logical_extent, caret), context.frame.query_from_ime);
-        }
-        if (!sdl.SDL_FlushRenderer(native.renderer.?)) return error.NativeCanvasFlush;
-        try copyCanvas(native.canvas.?, frame);
+        native.dropCanvas();
+        const stride = @as(usize, extent.width) * 4;
+        const storage = try native.allocator.alloc(u8, stride * extent.height);
+        native.canvas = render.Target.init(storage, .{ .width_px = extent.width, .height_px = extent.height, .stride_bytes = stride, .max_bytes = storage.len }) catch |err| {
+            native.allocator.free(storage);
+            return err;
+        };
+        errdefer native.dropCanvas();
+        native.renderer = try createRenderer(native.allocator);
+        const scale: f32 = @min(@as(f32, @floatFromInt(extent.width)) / pixels.window_width, @as(f32, @floatFromInt(extent.height)) / pixels.window_height);
+        native.text = try wattle.Painter.init(native.allocator, native.renderer.?, .{ .font_size = font_size, .scale = scale });
+        native.canvas_scale = scale;
+        native.createTrayTextures();
     }
 
-    fn copyCanvas(canvas: *sdl.SDL_Surface, frame: shm.Frame) !void {
+    fn paintShm(context: PaintContext, frame: shm.Frame) !void {
+        const native = context.view;
+        try native.ensureCanvas(frame.extent);
+        const target = native.canvas.?;
+        const viewport = try render.Viewport.fit(target, .{ .width = pixels.window_width, .height = pixels.window_height });
+        {
+            const drawing = try native.renderer.?.begin(target, viewport);
+            errdefer drawing.abort() catch |err| std.log.err("picker frame retirement failed: {t}", .{err});
+            try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
+            try native.drawContents(try drawing.canvas(), context.frame);
+            try drawing.end();
+        }
+        const display = native.native_display.?;
+        if (display.input.ime_manager != null) {
+            const caret = try pixels.query.caret(native.text.?, context.frame.query);
+            try display.input.setImeContext(&display.conn, context.frame.query, imeCursorRect(frame.logical_extent, caret), context.frame.query_from_ime);
+        }
+        try copyCanvas(target, frame);
+    }
+
+    fn copyCanvas(canvas: render.Target, frame: shm.Frame) !void {
+        try canvas.validate();
         try frame.extent.validate();
-        if (canvas.*.w != frame.extent.width or canvas.*.h != frame.extent.height)
-            return error.NativeCanvasExtent;
-        const pitch = std.math.cast(usize, canvas.*.pitch) orelse return error.NativeCanvasStride;
+        if (canvas.width_px != frame.extent.width or canvas.height_px != frame.extent.height) return error.NativeCanvasExtent;
         const row_bytes = @as(usize, frame.extent.width) * 4;
-        if (pitch < row_bytes or frame.stride < row_bytes) return error.NativeCanvasStride;
+        if (frame.stride < row_bytes) return error.NativeCanvasStride;
         const rows = @as(usize, frame.extent.height);
-        const source_len = try std.math.mul(usize, pitch, rows);
         const target_len = try std.math.mul(usize, frame.stride, rows);
         if (frame.pixels.len < target_len) return error.NativeCanvasStride;
-        // zig-audit: acknowledge ptr_cast
-        // reason: SDL owns the positive-pitch pixel allocation for this software surface.
-        const source: [*]const u8 = @ptrCast(canvas.*.pixels orelse return error.NativeCanvasPixels);
-        const bytes = source[0..source_len];
-        for (0..rows) |y| {
-            @memcpy(frame.pixels[y * frame.stride ..][0..row_bytes], bytes[y * pitch ..][0..row_bytes]);
-        }
+        if (render.spansOverlap(canvas.pixels, frame.pixels)) return error.AliasedStorage;
+        for (0..rows) |y| @memcpy(frame.pixels[y * frame.stride ..][0..row_bytes], canvas.pixels[y * canvas.stride_bytes ..][0..row_bytes]);
     }
 
     fn drawAppIcon(native: *Native, cell: Canvas, app_index: u16) !void {
         if (native.icon(app_index)) |item| switch (item.texture) {
             .missing, .rejected => {},
             .loaded => |texture| {
-                const icon_region = try cell.child(.{ .x = 6, .y = 3, .w = pixels.icon_size, .h = pixels.icon_size });
-                try icon_region.texture(texture);
+                const icon_region = try cell.child(.{ .x = 6, .y = 3, .width = pixels.icon_size, .height = pixels.icon_size });
+                try icon_region.drawTexture(texture, .{ .destination = .{ .x = 0, .y = 0, .width = pixels.icon_size, .height = pixels.icon_size }, .filter = .linear });
             },
         };
     }
@@ -614,13 +637,13 @@ pub const Native = struct {
     fn clearIcons(native: *Native) void {
         while (native.icon_count > 0) {
             native.icon_count -= 1;
-            destroyIcon(native.icons[native.icon_count]);
+            native.destroyIcon(native.icons[native.icon_count]);
         }
         native.pending_icons = false;
     }
 
     fn clearText(native: *Native) void {
-        if (native.text) |*painter| painter.deinit();
+        if (native.text) |painter| painter.deinit();
         native.text = null;
     }
 
@@ -641,7 +664,10 @@ pub const Native = struct {
 
     fn createTrayTextures(native: *Native) void {
         for (native.tray_snapshot.entries[0..native.tray_snapshot.count], 0..) |*entry, index| {
-            native.tray_textures[index] = native.makeTrayTexture(entry) catch null;
+            native.tray_textures[index] = native.makeTrayTexture(entry) catch |err| blk: {
+                std.log.warn("tray icon preparation failed: {t}", .{err});
+                break :blk null;
+            };
         }
     }
 
@@ -694,7 +720,7 @@ pub const Native = struct {
 
     fn destroyTrayTextures(native: *Native) void {
         for (&native.tray_textures) |*value| {
-            if (value.*) |texture| sdl.SDL_DestroyTexture(texture);
+            if (value.*) |texture| native.destroyTexture(texture);
             value.* = null;
         }
     }
@@ -705,56 +731,105 @@ pub const Native = struct {
         native.tray_snapshot.deinit(std.heap.page_allocator);
     }
 
-    fn makeTrayTexture(native: *Native, entry: *const tray.Entry) !?*sdl.SDL_Texture {
-        if (entry.pixels) |raw| {
-            const surface = sdl.SDL_CreateSurfaceFrom(entry.width, entry.height, sdl.SDL_PIXELFORMAT_ARGB8888, raw.ptr, @as(c_int, entry.width) * 4) orelse
-                return error.TraySurfaceFailed;
-            defer sdl.SDL_DestroySurface(surface);
-            const texture = sdl.SDL_CreateTextureFromSurface(native.renderer, surface) orelse
-                return error.TrayTextureFailed;
-            if (!sdl.SDL_SetTextureBlendMode(texture, sdl.SDL_BLENDMODE_BLEND)) {
-                sdl.SDL_DestroyTexture(texture);
-                return error.TrayBlendFailed;
-            }
-            return texture;
+    fn destroyTexture(native: *Native, texture: render.Texture) void {
+        // zig-audit: acknowledge catch_unreachable
+        // reason: Only this owner creates or retires its unique icon handles, before renderer retirement.
+        native.renderer.?.destroyTexture(texture) catch unreachable;
+    }
+
+    fn destroyIcon(native: *Native, icon_value: Icon) void {
+        switch (icon_value.texture) {
+            .missing, .rejected => {},
+            .loaded => |texture| native.destroyTexture(texture),
         }
-        // A named icon is already an external XDG fact: resolve it fresh like
-        // application icons, without a persistent icon-theme index.
+    }
+
+    fn prepareIcon(native: *Native, source: render.PixelView) !render.Texture {
+        // Bound retained resources by the actual physical icon size, not
+        // by the decoded PNG dimensions. No hidden global image cache.
+        const side: u32 = @max(1, @as(u32, @intFromFloat(@round(pixels.icon_size * native.canvas_scale))));
+        if (side > max_icon_side) return error.IconScaleTooLarge;
+        const bytes = try native.allocator.alloc(u8, @as(usize, side) * side * 4);
+        defer native.allocator.free(bytes);
+        const extent: render.Extent = .{ .width = side, .height = side };
+        try render.resizeRgba(source, bytes, extent, side * 4, bytes.len);
+        return native.renderer.?.createTexture(try render.PixelView.init(bytes, .{ .extent = extent, .stride_bytes = side * 4, .max_bytes = bytes.len, .format = .rgba8 }));
+    }
+
+    fn preparePng(native: *Native, bytes: []const u8) !render.Texture {
+        var decoded = try codec.decode(native.allocator, .png, bytes, .{
+            .max_encoded_bytes = image.encoded_capacity,
+            .max_side = image.side_capacity,
+            .max_pixels = image.side_capacity * image.side_capacity,
+            .max_output_bytes = image.side_capacity * image.side_capacity * 4,
+            .max_allocated_bytes = 32 * 1024 * 1024,
+            .max_chunks = 4096,
+        });
+        defer decoded.deinit();
+        return native.prepareIcon(try render.PixelView.init(decoded.pixels, .{
+            .extent = .{ .width = decoded.width, .height = decoded.height },
+            .stride_bytes = decoded.width * 4,
+            .max_bytes = decoded.pixels.len,
+            .format = .rgba8,
+        }));
+    }
+
+    fn makeTrayTexture(native: *Native, entry: *const tray.Entry) !?render.Texture {
+        if (entry.pixels) |raw| {
+            // The host owns native numeric ARGB words, not RGBA byte
+            // order. Preserve straight alpha without mutating its snapshot.
+            if (entry.width == 0 or entry.height == 0 or entry.width > 128 or entry.height > 128 or raw.len != @as(usize, entry.width) * entry.height) return error.InvalidTrayPixels;
+            const rgba = try native.allocator.alloc(u8, raw.len * 4);
+            defer native.allocator.free(rgba);
+            for (raw, 0..) |word, index| {
+                rgba[index * 4 ..][0..4].* = .{ @truncate(word >> 16), @truncate(word >> 8), @truncate(word), @truncate(word >> 24) };
+            }
+            return try native.prepareIcon(try render.PixelView.init(rgba, .{
+                .extent = .{ .width = entry.width, .height = entry.height },
+                .stride_bytes = @as(usize, entry.width) * 4,
+                .max_bytes = rgba.len,
+                .format = .rgba8,
+            }));
+        }
+        // A named icon is an external XDG fact, resolved fresh as before.
         if (entry.iconText().len == 0) return null;
         var candidates: icon_path.Paths = .{ .home = native.home, .icon = entry.iconText() };
-        while (candidates.next() catch return null) |filename| {
-            const bytes = image.readRegular(native.io, native.allocator, filename, 128 * 1024 - 1) catch continue;
+        while (try candidates.next()) |filename| {
+            const bytes = image.readRegular(native.io, native.allocator, filename, 128 * 1024 - 1) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
             defer native.allocator.free(bytes);
             if (image.inspect(bytes) != null) continue;
-            const stream = sdl.SDL_IOFromConstMem(bytes.ptr, bytes.len) orelse continue;
-            const surface = sdl.SDL_LoadPNG_IO(stream, true) orelse continue;
-            defer sdl.SDL_DestroySurface(surface);
-            return sdl.SDL_CreateTextureFromSurface(native.renderer, surface);
+            const texture = native.preparePng(bytes) catch |err| switch (err) {
+                error.InvalidImage, error.UnsupportedFormat, error.LimitExceeded => continue,
+                else => return err,
+            };
+            return texture;
         }
         return null;
     }
 
     /// The clock and tray borrow one toolbar-local drawing region. Their
     /// data, resource lifetimes and input actions still belong to the picker.
-    fn drawToolbar(native: *Native, label: []const u8) !void {
-        const root = try Canvas.root(native.renderer.?, pixels.window_width, pixels.window_height);
+    fn drawToolbar(native: *Native, root: Canvas, label: []const u8) !void {
         const bar = try root.child(pixels.toolbar);
-        try bar.fill(.{ 29, 33, 43 });
-        const painter = if (native.text) |*owned| owned else return error.TextNotInitialized;
+        try bar.fill(.{ .red = 29, .green = 33, .blue = 43 });
+        const painter = native.text orelse return error.TextNotInitialized;
         const clock_region = try bar.child(pixels.clock_clip);
-        try clock_region.text(painter, label, .{ 164, 178, 198 }, 11, 3);
+        try painter.draw(clock_region, label, .{ .red = 164, .green = 178, .blue = 198 }, 11, 3);
         for (native.tray_snapshot.entries[0..native.tray_snapshot.count], 0..) |*entry, index| {
             const cell = try bar.child(pixels.traySlot(index));
             if (native.tray_textures[index]) |image_texture| {
-                const icon_region = try cell.child(.{ .x = 2, .y = 2, .w = cell.bounds.w - 4, .h = cell.bounds.h - 4 });
-                try icon_region.texture(image_texture);
+                const icon_region = try cell.child(.{ .x = 2, .y = 2, .width = cell.bounds.width - 4, .height = cell.bounds.height - 4 });
+                try icon_region.drawTexture(image_texture, .{ .destination = .{ .x = 0, .y = 0, .width = @floatFromInt(icon_region.bounds.width), .height = @floatFromInt(icon_region.bounds.height) }, .filter = .linear });
             } else {
                 // Missing icons remain clickable, identified by their actual
                 // application title, not a fabricated placeholder service.
-                try cell.fill(.{ 48, 55, 70 });
+                try cell.fill(.{ .red = 48, .green = 55, .blue = 70 });
                 const title = entry.titleText();
                 if (title.len > 0 and title[0] >= 'A' and title[0] <= 'z')
-                    try cell.text(painter, title[0..1], .{ 220, 230, 245 }, 7, 3);
+                    try painter.draw(cell, title[0..1], .{ .red = 220, .green = 230, .blue = 245 }, 7, 3);
             }
         }
     }
@@ -777,7 +852,9 @@ pub const Native = struct {
             return .{
                 .item = item,
                 .data = data,
-                .widget = Menu.init(.{ .x = 398, .y = 42, .w = 306, .h = 27 * @as(i32, @intCast(data.count)) }, 27),
+                // zig-audit: acknowledge catch_unreachable
+                // reason: Fixed positive width/pitch, count bounded by tray_menu.capacity.
+                .widget = Menu.init(.{ .x = 398, .y = 42, .width = 306, .height = 27 * @as(u32, @intCast(data.count)) }, 27) catch unreachable,
             };
         }
     };
@@ -786,7 +863,7 @@ pub const Native = struct {
     /// call the SNI item's own ContextMenu/Activate method.
     fn openTray(native: *Native, index: usize, button: u8, x: f32, y: f32) picker.Event {
         const item = &native.tray_snapshot.entries[index];
-        if ((button == sdl.SDL_BUTTON_RIGHT or item.item_is_menu) and item.menu_len > 0) {
+        if ((button == button_right or item.item_is_menu) and item.menu_len > 0) {
             if (tray_menu.fetch(item.serviceName(), item.menuPath(), 0) catch null) |menu| {
                 native.menu = OpenMenu.init(index, menu);
                 return .redraw;
@@ -820,11 +897,10 @@ pub const Native = struct {
         return .redraw;
     }
 
-    fn drawMenu(native: *Native) !void {
+    fn drawMenu(native: *Native, root: Canvas) !void {
         const menu = if (native.menu) |*value| value else return;
-        const root = try Canvas.root(native.renderer.?, pixels.window_width, pixels.window_height);
         const panel = try root.child(menu.widget.layout.bounds);
-        const painter = if (native.text) |*owned| owned else return error.TextNotInitialized;
+        const painter = native.text orelse return error.TextNotInitialized;
         for (menu.data.rows[0..menu.data.count], 0..) |*row, index| {
             try menu.widget.drawRow(panel, painter, index, .{ .label = row.text(), .enabled = row.enabled, .submenu = row.submenu });
         }
@@ -850,7 +926,7 @@ pub const Native = struct {
             if (visible) {
                 index += 1;
             } else {
-                destroyIcon(native.icons[index]);
+                native.destroyIcon(native.icons[index]);
                 native.icon_count -= 1;
                 native.icons[index] = native.icons[native.icon_count];
             }
@@ -896,26 +972,16 @@ pub const Native = struct {
                 };
                 continue;
             }
-            const stream = sdl.SDL_IOFromConstMem(bytes.ptr, bytes.len) orelse return error.SdlIconStreamFailed;
-            const surface = sdl.SDL_LoadPNG_IO(stream, true) orelse {
-                rejected = .malformed_png;
-                continue;
-            };
-            defer sdl.SDL_DestroySurface(surface);
-            if (surface.*.w > image.side_capacity or surface.*.h > image.side_capacity) {
-                return error.SdlIconDimensionsChanged;
-            }
-            const scaled = sdl.SDL_ScaleSurface(
-                surface,
-                @intFromFloat(@round(pixels.icon_size * native.canvas_scale)),
-                @intFromFloat(@round(pixels.icon_size * native.canvas_scale)),
-                sdl.SDL_SCALEMODE_LINEAR,
-            ) orelse {
-                return error.SdlIconScaleFailed;
-            };
-            defer sdl.SDL_DestroySurface(scaled);
-            const created = sdl.SDL_CreateTextureFromSurface(native.renderer, scaled) orelse {
-                return error.SdlIconTextureFailed;
+            const created = native.preparePng(bytes) catch |err| switch (err) {
+                error.InvalidImage, error.UnsupportedFormat => {
+                    rejected = .malformed_png;
+                    continue;
+                },
+                error.LimitExceeded => {
+                    rejected = .decoder_budget;
+                    continue;
+                },
+                else => return err,
             };
             native.remember(app_index, .{ .loaded = created });
             return;
@@ -983,7 +1049,7 @@ fn localClock(bytes: *[32]u8) ![]const u8 {
     }, bytes);
 }
 
-test "picker clock reads local time without any Wayland or SDL window" {
+test "picker clock reads local time without any Wayland connection" {
     var bytes: [32]u8 = undefined;
     const label = try localClock(&bytes);
     try std.testing.expect(label.len > 8 and label.len <= bytes.len);
@@ -991,32 +1057,25 @@ test "picker clock reads local time without any Wayland or SDL window" {
     try std.testing.expectEqual(@as(i32, 1_000), clock.nextMinuteMilliseconds(119));
 }
 
-fn destroyIcon(icon: Native.Icon) void {
-    switch (icon.texture) {
-        .missing, .rejected => {},
-        .loaded => |texture| sdl.SDL_DestroyTexture(texture),
-    }
-}
-
 /// Map UI geometry into the configured surface's logical coordinate space.
 /// Buffer density is deliberately absent from this protocol conversion.
-fn imeCursorRect(extent: shm.Extent, caret: wattle.FloatRect) [4]i32 {
+fn imeCursorRect(extent: shm.Extent, caret: render.FractionalRect) [4]i32 {
     const width: f64 = @floatFromInt(extent.width);
     const height: f64 = @floatFromInt(extent.height);
     const scale = @min(width / pixels.window_width, height / pixels.window_height);
     return .{
         @intFromFloat((width - pixels.window_width * scale) / 2 + @as(f64, caret.x) * scale),
         @intFromFloat((height - pixels.window_height * scale) / 2 + @as(f64, caret.y) * scale),
-        @intFromFloat(@max(1, @as(f64, caret.w) * scale)),
-        @intFromFloat(@max(1, @as(f64, caret.h) * scale)),
+        @intFromFloat(@max(1, @as(f64, caret.width) * scale)),
+        @intFromFloat(@max(1, @as(f64, caret.height) * scale)),
     };
 }
 
 fn drawScrollbar(root: Canvas, frame: *const picker.Frame) !void {
     const thumb = pixels.scrollbar(frame.first, frame.row_count, frame.total_count) orelse return;
     const track = try root.child(pixels.scrollbar_track);
-    try track.fill(.{ 38, 44, 52 });
-    try track.fillRect(thumb, .{ 104, 118, 136 });
+    try track.fill(.{ .red = 38, .green = 44, .blue = 52 });
+    try track.fillFractionalRect(thumb, .{ .red = 104, .green = 118, .blue = 136 });
 }
 
 fn formatWindowMetadata(row: picker.WindowRow, output: []u8) ![]const u8 {
@@ -1197,14 +1256,29 @@ fn testApp(name: []const u8) apps.App {
     };
 }
 
+fn testTarget(frame: shm.Frame) !render.Target {
+    return render.Target.init(frame.pixels, .{ .width_px = frame.extent.width, .height_px = frame.extent.height, .stride_bytes = frame.stride, .max_bytes = frame.pixels.len });
+}
+
+fn testFrame(renderer: *render.Renderer, target: render.Target) !render.Frame {
+    // Independent absolute viewport fit, including nonmatching aspect.
+    const width = @min(target.width_px, target.height_px * pixels.window_width / pixels.window_height);
+    const height = @min(target.height_px, target.width_px * pixels.window_height / pixels.window_width);
+    return renderer.begin(target, .{
+        .logical = .{ .width = pixels.window_width, .height = pixels.window_height },
+        .physical = .{ .x = @intCast((target.width_px - width) / 2), .y = @intCast((target.height_px - height) / 2), .width = width, .height = height },
+    });
+}
+
 test "tray menu overlays only its bounded picker rectangle and remains navigable" {
-    const surface = sdl.SDL_CreateSurface(pixels.window_width, pixels.window_height, sdl.SDL_PIXELFORMAT_RGBA32) orelse return error.SdlTestSurfaceFailed;
-    defer sdl.SDL_DestroySurface(surface);
-    const renderer = sdl.SDL_CreateSoftwareRenderer(surface) orelse return error.SdlTestRendererFailed;
-    defer sdl.SDL_DestroyRenderer(renderer);
+    const storage = try std.testing.allocator.alloc(u8, pixels.window_width * pixels.window_height * 4);
+    defer std.testing.allocator.free(storage);
+    const target = try render.Target.init(storage, .{ .width_px = pixels.window_width, .height_px = pixels.window_height, .stride_bytes = pixels.window_width * 4, .max_bytes = storage.len });
+    const renderer = try Native.createRenderer(std.testing.allocator);
+    defer renderer.deinit();
     var ui_owner: UiOwner = .{};
     var native = Native{ .ui_owner = &ui_owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "/home/test", .renderer = renderer };
-    native.text = try wattle.Painter.init(std.testing.allocator, renderer, 16);
+    native.text = try wattle.Painter.init(std.testing.allocator, renderer, .{ .font_size = 16 });
     defer native.clearText();
     var menu: tray_menu.Menu = .{};
     menu.rows[0] = .{ .id = 7, .length = 13 };
@@ -1224,17 +1298,15 @@ test "tray menu overlays only its bounded picker rectangle and remains navigable
     try std.testing.expectEqual(@as(?usize, 1), native.menu.?.widget.hovered);
     // Disabled selections never reach external I/O, by either route.
     try std.testing.expectEqual(picker.Event.ignored, native.keyAction(xkb.XKB_KEY_Return));
-    try std.testing.expectEqual(picker.Event.ignored, native.buttonDown(sdl.SDL_BUTTON_LEFT, 420, 74));
+    try std.testing.expectEqual(picker.Event.ignored, native.buttonDown(button_left, 420, 74));
     try std.testing.expect(native.menu != null);
-    if (!sdl.SDL_SetRenderDrawColor(renderer, 18, 18, 24, 255) or
-        !sdl.SDL_RenderClear(renderer)) return error.SdlTestRenderFailed;
-    try native.drawMenu();
-    if (!sdl.SDL_RenderPresent(renderer)) return error.SdlTestRenderFailed;
-    // zig-audit: acknowledge ptr_cast
-    // reason: Read the actual SDL-owned test surface pixel at its valid pitch and coordinates.
-    const data: [*]const u8 = @ptrCast(surface.*.pixels orelse return error.SdlSurfaceNoPixels);
-    const offset = 50 * @as(usize, @intCast(surface.*.pitch)) + 420 * 4;
-    try std.testing.expect(data[offset] != 18 or data[offset + 1] != 18 or data[offset + 2] != 24);
+    const drawing = try testFrame(renderer, target);
+    errdefer drawing.abort() catch |err| std.log.err("test frame abort: {t}", .{err});
+    try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
+    try native.drawMenu(try drawing.canvas());
+    try drawing.end();
+    const offset = (50 * pixels.window_width + 420) * 4;
+    try std.testing.expect(std.mem.readInt(u32, storage[offset..][0..4], @import("builtin").cpu.arch.endian()) != 0x00121218);
 }
 
 test "Tab, Backspace, and Escape dismiss tray menus without stealing picker controls" {
@@ -1273,54 +1345,48 @@ test "private-bus picker pointer events open the real tray menu and send its act
     defer native.tray_snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), native.tray_snapshot.count);
 
-    try std.testing.expectEqual(picker.Event.redraw, native.buttonDown(sdl.SDL_BUTTON_RIGHT, 495, 23));
+    try std.testing.expectEqual(picker.Event.redraw, native.buttonDown(button_right, 495, 23));
     try std.testing.expect(native.menu != null);
     try std.testing.expectEqualStrings("Open Mock Settings", native.menu.?.data.rows[0].text());
     // The actual action adapter is exercised against the private mock menu.
-    try std.testing.expectEqual(picker.Event.redraw, native.buttonDown(sdl.SDL_BUTTON_LEFT, 420, 50));
+    try std.testing.expectEqual(picker.Event.redraw, native.buttonDown(button_left, 420, 50));
     try std.testing.expect(native.menu == null);
 }
 
 test "row selection waits for its matching left-button release" {
     var ui_owner: UiOwner = .{};
     var native = Native{ .ui_owner = &ui_owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
-    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(sdl.SDL_BUTTON_LEFT, 20, 100));
-    try std.testing.expectEqual(picker.Event{ .click = 0 }, native.buttonUp(sdl.SDL_BUTTON_LEFT, 20, 100));
-    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(sdl.SDL_BUTTON_LEFT, 20, 100));
-    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(sdl.SDL_BUTTON_LEFT, 20, 100));
-    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(sdl.SDL_BUTTON_LEFT, 20, 140));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(button_left, 20, 100));
+    try std.testing.expectEqual(picker.Event{ .click = 0 }, native.buttonUp(button_left, 20, 100));
+    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(button_left, 20, 100));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(button_left, 20, 100));
+    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(button_left, 20, 140));
     // A slot owns its trailing two-pixel gap, but never the next slot.
-    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(sdl.SDL_BUTTON_LEFT, 20, 119.75));
-    try std.testing.expectEqual(picker.Event{ .click = 0 }, native.buttonUp(sdl.SDL_BUTTON_LEFT, 20, 118));
-    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(sdl.SDL_BUTTON_LEFT, 20, 119.75));
-    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(sdl.SDL_BUTTON_LEFT, 20, 120));
-    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(sdl.SDL_BUTTON_LEFT, 20, 100));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(button_left, 20, 119.75));
+    try std.testing.expectEqual(picker.Event{ .click = 0 }, native.buttonUp(button_left, 20, 118));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(button_left, 20, 119.75));
+    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(button_left, 20, 120));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, native.buttonDown(button_left, 20, 100));
     try std.testing.expectEqual(picker.Event{ .scroll = 1 }, native.scrollAction(1));
-    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(sdl.SDL_BUTTON_LEFT, 20, 100));
+    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(button_left, 20, 100));
     try std.testing.expectEqual(picker.Event.ignored, native.motionAction(20, std.math.nan(f32)));
-    try std.testing.expectEqual(picker.Event.ignored, native.buttonDown(sdl.SDL_BUTTON_LEFT, 704, 100));
+    try std.testing.expectEqual(picker.Event.ignored, native.buttonDown(button_left, 704, 100));
 }
 
 test "borrowed toolbar preserves exact direct pixels for zero and full tray at mixed densities" {
     const Reference = struct {
         fn paint(frame: shm.Frame, count: usize, direct: bool) !void {
             const allocator = std.testing.allocator;
-            const target = sdl.SDL_CreateSurfaceFrom(@intCast(frame.extent.width), @intCast(frame.extent.height), sdl.SDL_PIXELFORMAT_XRGB8888, frame.pixels.ptr, @intCast(frame.stride)) orelse return error.SdlTestSurface;
-            defer sdl.SDL_DestroySurface(target);
-            const renderer = sdl.SDL_CreateSoftwareRenderer(target) orelse return error.SdlTestRenderer;
-            defer sdl.SDL_DestroyRenderer(renderer);
-            try std.testing.expect(sdl.SDL_SetRenderLogicalPresentation(renderer, pixels.window_width, pixels.window_height, sdl.SDL_LOGICAL_PRESENTATION_LETTERBOX));
+            const target = try testTarget(frame);
+            const renderer = try Native.createRenderer(std.testing.allocator);
+            defer renderer.deinit();
             const scale: f32 = @min(@as(f32, @floatFromInt(frame.extent.width)) / pixels.window_width, @as(f32, @floatFromInt(frame.extent.height)) / pixels.window_height);
             var owner: UiOwner = .{};
             var native = Native{ .ui_owner = &owner, .applications = &.{}, .allocator = allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
-            native.text = try wattle.Painter.initScaled(allocator, renderer, Native.font_size, scale);
+            native.text = try wattle.Painter.init(allocator, renderer, .{ .font_size = Native.font_size, .scale = scale });
             defer native.clearText();
-            var icon_pixels = [_]u32{ 0xffff0000, 0x8000ff00, 0xff1f42e0, 0xffd0dae0, 0xff23d273, 0x00000000 };
-            const icon = sdl.SDL_CreateSurfaceFrom(3, 2, sdl.SDL_PIXELFORMAT_ARGB8888, &icon_pixels, 12) orelse return error.SdlTestSurface;
-            defer sdl.SDL_DestroySurface(icon);
-            const image_texture = sdl.SDL_CreateTextureFromSurface(renderer, icon) orelse return error.SdlTestTexture;
-            defer sdl.SDL_DestroyTexture(image_texture);
-            try std.testing.expect(sdl.SDL_SetTextureBlendMode(image_texture, sdl.SDL_BLENDMODE_BLEND));
+            const icon_pixels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 128, 31, 66, 224, 255, 208, 218, 224, 255, 35, 210, 115, 255, 0, 0, 0, 0 };
+            const image_texture = try renderer.createTexture(try render.PixelView.init(&icon_pixels, .{ .extent = .{ .width = 3, .height = 2 }, .stride_bytes = 12, .max_bytes = 24, .format = .rgba8 }));
             native.tray_snapshot.count = count;
             for (0..count) |index| {
                 native.tray_snapshot.entries[index] = .{};
@@ -1329,34 +1395,27 @@ test "borrowed toolbar preserves exact direct pixels for zero and full tray at m
                 if (index % 3 == 0) native.tray_textures[index] = image_texture;
             }
             const label = "Thu 26 Nov 19:09";
-            try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 18, 18, 24, 255));
-            try std.testing.expect(sdl.SDL_RenderClear(renderer));
+            const drawing = try testFrame(renderer, target);
+            errdefer drawing.abort() catch |err| std.log.err("test frame abort: {t}", .{err});
+            try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
+            const root = try drawing.canvas();
             if (direct) {
-                // Independent previous product geometry. Do not derive the
-                // oracle from the new local bounds or clip implementation.
-                const bar: sdl.SDL_FRect = .{ .x = 8, .y = 8, .w = 704, .h = 30 };
-                try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 29, 33, 43, 255));
-                try std.testing.expect(sdl.SDL_RenderFillRect(renderer, &bar));
-                const clip: sdl.SDL_Rect = .{ .x = 515, .y = 9, .w = 189, .h = 28 };
-                try std.testing.expect(sdl.SDL_SetRenderClipRect(renderer, &clip));
-                try native.text.?.draw(label, .{ 164, 178, 198 }, 526, 12);
-                try std.testing.expect(sdl.SDL_SetRenderClipRect(renderer, null));
+                try root.fillRect(.{ .x = 8, .y = 8, .width = 704, .height = 30 }, .{ .red = 29, .green = 33, .blue = 43 });
+                const clip = try root.child(.{ .x = 515, .y = 9, .width = 189, .height = 28 });
+                try native.text.?.draw(clip, label, .{ .red = 164, .green = 178, .blue = 198 }, 11, 3);
                 for (0..count) |index| {
-                    const x = 509 - 26 * @as(f32, @floatFromInt(index + 1));
+                    const x: i32 = 509 - 26 * @as(i32, @intCast(index + 1));
                     if (native.tray_textures[index]) |value| {
-                        const rect: sdl.SDL_FRect = .{ .x = x + 2, .y = 12, .w = 22, .h = 22 };
-                        try std.testing.expect(sdl.SDL_RenderTexture(renderer, value, null, &rect));
+                        try root.drawTexture(value, .{ .destination = .{ .x = @floatFromInt(x + 2), .y = 12, .width = 22, .height = 22 }, .filter = .linear });
                     } else {
-                        const rect: sdl.SDL_FRect = .{ .x = x, .y = 10, .w = 26, .h = 26 };
-                        try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 48, 55, 70, 255));
-                        try std.testing.expect(sdl.SDL_RenderFillRect(renderer, &rect));
+                        const cell = try root.child(.{ .x = x, .y = 10, .width = 26, .height = 26 });
+                        try cell.fill(.{ .red = 48, .green = 55, .blue = 70 });
                         const title = native.tray_snapshot.entries[index].titleText();
-                        if (title.len != 0) try native.text.?.draw(title[0..1], .{ 220, 230, 245 }, x + 7, 13);
+                        if (title.len != 0) try native.text.?.draw(cell, title[0..1], .{ .red = 220, .green = 230, .blue = 245 }, 7, 3);
                     }
                 }
-            } else try native.drawToolbar(label);
-            try std.testing.expect(!sdl.SDL_RenderClipEnabled(renderer));
-            try std.testing.expect(sdl.SDL_FlushRenderer(renderer));
+            } else try native.drawToolbar(root, label);
+            try drawing.end();
         }
     };
     const logical: shm.Extent = .{ .width = pixels.window_width, .height = pixels.window_height };
@@ -1383,39 +1442,33 @@ test "borrowed toolbar preserves exact direct pixels for zero and full tray at m
 test "canvas menu matches direct drawing for root, disabled and nested rows at mixed densities" {
     const Reference = struct {
         fn paint(frame: shm.Frame, data: tray_menu.Menu, hovered: ?usize, direct: bool) !void {
-            const target = sdl.SDL_CreateSurfaceFrom(@intCast(frame.extent.width), @intCast(frame.extent.height), sdl.SDL_PIXELFORMAT_XRGB8888, frame.pixels.ptr, @intCast(frame.stride)) orelse return error.SdlTestSurface;
-            defer sdl.SDL_DestroySurface(target);
-            const renderer = sdl.SDL_CreateSoftwareRenderer(target) orelse return error.SdlTestRenderer;
-            defer sdl.SDL_DestroyRenderer(renderer);
-            try std.testing.expect(sdl.SDL_SetRenderLogicalPresentation(renderer, pixels.window_width, pixels.window_height, sdl.SDL_LOGICAL_PRESENTATION_LETTERBOX));
+            const target = try testTarget(frame);
+            const renderer = try Native.createRenderer(std.testing.allocator);
+            defer renderer.deinit();
             const scale: f32 = @min(@as(f32, @floatFromInt(frame.extent.width)) / pixels.window_width, @as(f32, @floatFromInt(frame.extent.height)) / pixels.window_height);
             var owner: UiOwner = .{};
             var native = Native{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
-            native.text = try wattle.Painter.initScaled(std.testing.allocator, renderer, Native.font_size, scale);
+            native.text = try wattle.Painter.init(std.testing.allocator, renderer, .{ .font_size = Native.font_size, .scale = scale });
             defer native.clearText();
-            try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 18, 18, 24, 255));
-            try std.testing.expect(sdl.SDL_RenderClear(renderer));
+            const drawing = try testFrame(renderer, target);
+            errdefer drawing.abort() catch |err| std.log.err("test frame abort: {t}", .{err});
+            try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
+            const root = try drawing.canvas();
             if (direct) {
-                // Independent absolute geometry from the former menu painter.
                 for (data.rows[0..data.count], 0..) |*row, index| {
-                    const top: f32 = 42 + 27 * @as(f32, @floatFromInt(index));
-                    const bounds: sdl.SDL_FRect = .{ .x = 398, .y = top, .w = 306, .h = 27 };
-                    const shade: [3]u8 = if (hovered == index and row.enabled) .{ 56, 66, 83 } else .{ 30, 34, 44 };
-                    try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, shade[0], shade[1], shade[2], 255));
-                    try std.testing.expect(sdl.SDL_RenderFillRect(renderer, &bounds));
-                    const clip: sdl.SDL_Rect = .{ .x = 406, .y = @intFromFloat(top), .w = 278, .h = 27 };
-                    try std.testing.expect(sdl.SDL_SetRenderClipRect(renderer, &clip));
-                    try native.text.?.draw(row.text(), if (row.enabled) .{ 226, 231, 241 } else .{ 122, 129, 145 }, 408, top + 4);
-                    try std.testing.expect(sdl.SDL_SetRenderClipRect(renderer, null));
-                    if (row.submenu) try native.text.?.draw(">", .{ 185, 195, 215 }, 684, top + 4);
+                    const top: i32 = 42 + 27 * @as(i32, @intCast(index));
+                    const bounds: render.Rect = .{ .x = 398, .y = top, .width = 306, .height = 27 };
+                    try root.fillRect(bounds, if (hovered == index and row.enabled) .{ .red = 56, .green = 66, .blue = 83 } else .{ .red = 30, .green = 34, .blue = 44 });
+                    const clip = try root.child(.{ .x = 406, .y = top, .width = 278, .height = 27 });
+                    try native.text.?.draw(clip, row.text(), if (row.enabled) .{ .red = 226, .green = 231, .blue = 241 } else .{ .red = 122, .green = 129, .blue = 145 }, 2, 4);
+                    if (row.submenu) try native.text.?.draw(try root.child(bounds), ">", .{ .red = 185, .green = 195, .blue = 215 }, 286, 4);
                 }
             } else {
                 native.menu = Native.OpenMenu.init(0, data);
                 native.menu.?.widget.hovered = hovered;
-                try native.drawMenu();
+                try native.drawMenu(root);
             }
-            try std.testing.expect(!sdl.SDL_RenderClipEnabled(renderer));
-            try std.testing.expect(sdl.SDL_FlushRenderer(renderer));
+            try drawing.end();
         }
     };
     var data: tray_menu.Menu = .{};
@@ -1463,9 +1516,9 @@ test "open menu owns its exact tray identity and clears navigation on replacemen
     try std.testing.expectEqual(picker.Event.redraw, native.motionAction(420, 77));
     try std.testing.expectEqual(@as(?usize, 1), native.menu.?.widget.hovered);
     try std.testing.expectEqual(picker.Event.ignored, native.scrollAction(1));
-    try std.testing.expectEqual(picker.Event.redraw, native.buttonDown(sdl.SDL_BUTTON_LEFT, 300, 100));
+    try std.testing.expectEqual(picker.Event.redraw, native.buttonDown(button_left, 300, 100));
     try std.testing.expect(native.menu == null);
-    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(sdl.SDL_BUTTON_LEFT, 300, 100));
+    try std.testing.expectEqual(picker.Event.ignored, native.buttonUp(button_left, 300, 100));
     rows.count = 1;
     rows.rows[0].id = 10;
     native.menu = Native.OpenMenu.init(2, rows);
@@ -1479,89 +1532,83 @@ test "open menu owns its exact tray identity and clears navigation on replacemen
 
 test "result canvas preserves all four row forms and contains overflowing app labels" {
     const Reference = struct {
-        fn text(renderer: *sdl.SDL_Renderer, painter: *wattle.Painter, label: []const u8, color: [3]u8, x: i32, top: i32, width: ?i32) !void {
+        fn text(root: Canvas, painter: *wattle.Painter, label: []const u8, color: render.Rgb, x: i32, top: i32, width: ?u32) !void {
+            // The full-row labels retain their original row-local pen
+            // advance (f32), rather than shift the shaping pen to zero
+            // and add the row offset after rounding individual glyphs.
             if (width) |w| {
-                const clip: sdl.SDL_Rect = .{ .x = x, .y = top, .w = w, .h = 28 };
-                try std.testing.expect(sdl.SDL_SetRenderClipRect(renderer, &clip));
+                const clip = try root.child(.{ .x = x, .y = top, .width = w, .height = 28 });
+                try painter.draw(clip, label, color, 0, 5);
+            } else {
+                const clip = try root.child(.{ .x = 8, .y = top, .width = 696, .height = 28 });
+                try painter.draw(clip, label, color, @floatFromInt(x - 8), 5);
             }
-            try painter.draw(label, color, @floatFromInt(x), @floatFromInt(top + 5));
-            if (width != null) try std.testing.expect(sdl.SDL_SetRenderClipRect(renderer, null));
         }
 
-        fn draw(native: *Native, value: picker.Row, index: usize, selected: bool) !void {
+        fn draw(native: *Native, root: Canvas, value: picker.Row, index: usize, selected: bool) !void {
             // Independent absolute-coordinate renderer. App label containment
             // is the sole intended visual change; row 8 explicitly witnesses
             // its new right edge while the other rows use the old expressions.
-            const renderer = native.renderer.?;
-            const painter = &native.text.?;
+            const painter = native.text.?;
             const top: i32 = 90 + 30 * @as(i32, @intCast(index));
-            const color: [3]u8 = if (selected) .{ 130, 190, 255 } else .{ 210, 210, 215 };
-            const background: [3]u8 = if (selected) .{ 48, 55, 72 } else .{ 24, 24, 30 };
-            const rect: sdl.SDL_FRect = .{ .x = 8, .y = @floatFromInt(top), .w = 696, .h = 28 };
-            try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, background[0], background[1], background[2], 255));
-            try std.testing.expect(sdl.SDL_RenderFillRect(renderer, &rect));
+            const color: render.Rgb = if (selected) .{ .red = 130, .green = 190, .blue = 255 } else .{ .red = 210, .green = 210, .blue = 215 };
+            const background: render.Rgb = if (selected) .{ .red = 48, .green = 55, .blue = 72 } else .{ .red = 24, .green = 24, .blue = 30 };
+            try root.fillRect(.{ .x = 8, .y = top, .width = 696, .height = 28 }, background);
             if (rowApp(value)) |app_index| {
                 if (native.icon(app_index)) |entry| switch (entry.texture) {
                     .loaded => |texture| {
-                        const target: sdl.SDL_FRect = .{ .x = 14, .y = @floatFromInt(top + 3), .w = 22, .h = 22 };
-                        try std.testing.expect(sdl.SDL_RenderTexture(renderer, texture, null, &target));
+                        try root.drawTexture(texture, .{ .destination = .{ .x = 14, .y = @floatFromInt(top + 3), .width = 22, .height = 22 }, .filter = .linear });
                     },
                     else => {},
                 };
             }
             switch (value) {
-                .table => |table| try text(renderer, painter, picker.tableName(table), color, 20, top, null),
-                .app => |app_index| try text(renderer, painter, (try native.application(app_index)).name, color, 44, top, if (app_index == 1) 660 else null),
+                .table => |table| try text(root, painter, picker.tableName(table), color, 20, top, null),
+                .app => |app_index| try text(root, painter, (try native.application(app_index)).name, color, 44, top, null),
                 .window => |window_row| {
-                    try text(renderer, painter, try native.windowTitle(window_row), color, 44, top, 510);
-                    const secondary: [3]u8 = if (selected) .{ 185, 200, 220 } else .{ 145, 150, 160 };
+                    try text(root, painter, try native.windowTitle(window_row), color, 44, top, 510);
+                    const secondary: render.Rgb = if (selected) .{ .red = 185, .green = 200, .blue = 220 } else .{ .red = 145, .green = 150, .blue = 160 };
                     var buffer: [128]u8 = undefined;
-                    try text(renderer, painter, try formatWindowMetadata(window_row, &buffer), secondary, 570, top, 126);
+                    try text(root, painter, try formatWindowMetadata(window_row, &buffer), secondary, 570, top, 126);
                 },
                 .notification => |record| {
-                    const secondary: [3]u8 = if (selected) .{ 180, 190, 205 } else .{ 135, 140, 150 };
-                    try text(renderer, painter, displayText(record.app_name), secondary, 14, top, 150);
-                    try text(renderer, painter, displayText(record.summary), color, 170, top, 250);
-                    try text(renderer, painter, displayText(record.body), secondary, 430, top, 270);
+                    const secondary: render.Rgb = if (selected) .{ .red = 180, .green = 190, .blue = 205 } else .{ .red = 135, .green = 140, .blue = 150 };
+                    try text(root, painter, displayText(record.app_name), secondary, 14, top, 150);
+                    try text(root, painter, displayText(record.summary), color, 170, top, 250);
+                    try text(root, painter, displayText(record.body), secondary, 430, top, 270);
                 },
             }
         }
 
         fn paint(frame: shm.Frame, applications: []const apps.App, rows: []const picker.Row, direct: bool) !void {
             const allocator = std.testing.allocator;
-            const target = sdl.SDL_CreateSurfaceFrom(@intCast(frame.extent.width), @intCast(frame.extent.height), sdl.SDL_PIXELFORMAT_XRGB8888, frame.pixels.ptr, @intCast(frame.stride)) orelse return error.SdlTestSurface;
-            defer sdl.SDL_DestroySurface(target);
-            const renderer = sdl.SDL_CreateSoftwareRenderer(target) orelse return error.SdlTestRenderer;
-            defer sdl.SDL_DestroyRenderer(renderer);
-            try std.testing.expect(sdl.SDL_SetRenderLogicalPresentation(renderer, pixels.window_width, pixels.window_height, sdl.SDL_LOGICAL_PRESENTATION_LETTERBOX));
+            const target = try testTarget(frame);
+            const renderer = try Native.createRenderer(std.testing.allocator);
+            defer renderer.deinit();
             const scale: f32 = @min(@as(f32, @floatFromInt(frame.extent.width)) / pixels.window_width, @as(f32, @floatFromInt(frame.extent.height)) / pixels.window_height);
             var owner: UiOwner = .{};
             var native = Native{ .ui_owner = &owner, .applications = applications, .allocator = allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
-            native.text = try wattle.Painter.initScaled(allocator, renderer, Native.font_size, scale);
+            native.text = try wattle.Painter.init(allocator, renderer, .{ .font_size = Native.font_size, .scale = scale });
             defer native.clearText();
-            var icon_pixels = [_]u32{ 0xffff0000, 0x8000ff00, 0xff1f42e0, 0x00000000 };
-            const icon = sdl.SDL_CreateSurfaceFrom(2, 2, sdl.SDL_PIXELFORMAT_ARGB8888, &icon_pixels, 8) orelse return error.SdlTestSurface;
-            defer sdl.SDL_DestroySurface(icon);
-            const texture = sdl.SDL_CreateTextureFromSurface(renderer, icon) orelse return error.SdlTestTexture;
-            defer sdl.SDL_DestroyTexture(texture);
-            try std.testing.expect(sdl.SDL_SetTextureBlendMode(texture, sdl.SDL_BLENDMODE_BLEND));
+            const icon_pixels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 128, 31, 66, 224, 255, 0, 0, 0, 0 };
+            const texture = try renderer.createTexture(try render.PixelView.init(&icon_pixels, .{ .extent = .{ .width = 2, .height = 2 }, .stride_bytes = 8, .max_bytes = 16, .format = .rgba8 }));
             native.icons[0] = .{ .app_index = 0, .texture = .{ .loaded = texture } };
             native.icon_count = 1;
-            try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 18, 18, 24, 255));
-            try std.testing.expect(sdl.SDL_RenderClear(renderer));
-            const root = try Canvas.root(renderer, pixels.window_width, pixels.window_height);
+            const drawing = try testFrame(renderer, target);
+            errdefer drawing.abort() catch |err| std.log.err("test frame abort: {t}", .{err});
+            try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
+            const root = try drawing.canvas();
             const list = try root.child(pixels.results.bounds);
             for (rows, 0..) |value, index| {
                 const selected = index < 4;
                 if (direct) {
-                    try draw(&native, value, index, selected);
+                    try draw(&native, root, value, index, selected);
                 } else {
                     const cell = try list.child(pixels.results.row(index).?);
                     try native.drawRow(cell, value, selected);
                 }
             }
-            try std.testing.expect(!sdl.SDL_RenderClipEnabled(renderer));
-            try std.testing.expect(sdl.SDL_FlushRenderer(renderer));
+            try drawing.end();
         }
     };
     const long: [180]u8 = @splat('W');
@@ -1620,28 +1667,23 @@ test "result canvas preserves all four row forms and contains overflowing app la
 test "fractional scrollbar canvas preserves independent absolute thumb geometry" {
     const Reference = struct {
         fn paint(frame: shm.Frame, first: usize, total: usize, direct: bool) !void {
-            const surface = sdl.SDL_CreateSurfaceFrom(@intCast(frame.extent.width), @intCast(frame.extent.height), sdl.SDL_PIXELFORMAT_XRGB8888, frame.pixels.ptr, @intCast(frame.stride)) orelse return error.SdlTestSurface;
-            defer sdl.SDL_DestroySurface(surface);
-            const renderer = sdl.SDL_CreateSoftwareRenderer(surface) orelse return error.SdlTestRenderer;
-            defer sdl.SDL_DestroyRenderer(renderer);
-            try std.testing.expect(sdl.SDL_SetRenderLogicalPresentation(renderer, 720, 520, sdl.SDL_LOGICAL_PRESENTATION_LETTERBOX));
-            try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 18, 18, 24, 255));
-            try std.testing.expect(sdl.SDL_RenderClear(renderer));
+            const target = try testTarget(frame);
+            const renderer = try Native.createRenderer(std.testing.allocator);
+            defer renderer.deinit();
+            const drawing = try testFrame(renderer, target);
+            errdefer drawing.abort() catch |err| std.log.err("test frame abort: {t}", .{err});
+            try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
+            const root = try drawing.canvas();
             const shown = @min(total, 14);
             if (direct) {
                 if (total > shown) {
-                    const height = @max(16, 420 * @as(f32, @floatFromInt(shown)) / @as(f32, @floatFromInt(total)));
-                    const offset = @as(f32, @floatFromInt(first)) / @as(f32, @floatFromInt(total - shown));
-                    const track: sdl.SDL_FRect = .{ .x = 708, .y = 90, .w = 4, .h = 420 };
-                    const thumb: sdl.SDL_FRect = .{ .x = 708, .y = 90 + (420 - height) * offset, .w = 4, .h = height };
-                    try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 38, 44, 52, 255));
-                    try std.testing.expect(sdl.SDL_RenderFillRect(renderer, &track));
-                    try std.testing.expect(sdl.SDL_SetRenderDrawColor(renderer, 104, 118, 136, 255));
-                    try std.testing.expect(sdl.SDL_RenderFillRect(renderer, &thumb));
+                    const height = @max(16, 420 * @as(f64, @floatFromInt(shown)) / @as(f64, @floatFromInt(total)));
+                    const offset = @as(f64, @floatFromInt(first)) / @as(f64, @floatFromInt(total - shown));
+                    try root.fillRect(.{ .x = 708, .y = 90, .width = 4, .height = 420 }, .{ .red = 38, .green = 44, .blue = 52 });
+                    try root.fillFractionalRect(.{ .x = 708, .y = 90 + (420 - height) * offset, .width = 4, .height = height }, .{ .red = 104, .green = 118, .blue = 136 });
                 }
-            } else try drawScrollbar(try Canvas.root(renderer, 720, 520), &.{ .query = "", .first = first, .row_count = shown, .total_count = total });
-            try std.testing.expect(!sdl.SDL_RenderClipEnabled(renderer));
-            try std.testing.expect(sdl.SDL_FlushRenderer(renderer));
+            } else try drawScrollbar(root, &.{ .query = "", .first = first, .row_count = shown, .total_count = total });
+            try drawing.end();
         }
     };
     const logical: shm.Extent = .{ .width = 720, .height = 520 };
@@ -1665,7 +1707,7 @@ test "fractional scrollbar canvas preserves independent absolute thumb geometry"
 }
 
 test "IME cursor conversion uses logical surface letterboxing and not buffer density" {
-    const caret: wattle.FloatRect = .{ .x = 700, .y = 52, .w = 1, .h = 20 };
+    const caret: render.FractionalRect = .{ .x = 700, .y = 52, .width = 1, .height = 20 };
     try std.testing.expectEqual([4]i32{ 700, 52, 1, 20 }, imeCursorRect(.{ .width = 720, .height = 520 }, caret));
     try std.testing.expectEqual([4]i32{ 1400, 104, 2, 40 }, imeCursorRect(.{ .width = 1440, .height = 1040 }, caret));
     try std.testing.expectEqual([4]i32{ 800, 52, 1, 20 }, imeCursorRect(.{ .width = 920, .height = 520 }, caret));
@@ -1750,8 +1792,8 @@ test "tray fetch failure retains the prior snapshot but successful empty fetch r
 }
 
 test "canvas copy refuses short destination and preserves padded rows" {
-    const surface = sdl.SDL_CreateSurface(3, 2, sdl.SDL_PIXELFORMAT_XRGB8888) orelse return error.SdlTestSurfaceFailed;
-    defer sdl.SDL_DestroySurface(surface);
+    var source: [32]u8 = @splat(0xa5);
+    const surface = try render.Target.init(&source, .{ .width_px = 3, .height_px = 2, .stride_bytes = 16, .max_bytes = 32 });
     var dst: [32]u8 = @splat(0xaa);
     const extent: shm.Extent = .{ .width = 3, .height = 2 };
     var frame: shm.Frame = .{ .logical_extent = extent, .extent = extent, .scale_120 = 120, .stride = 16, .pixels = dst[0..31] };
@@ -1761,10 +1803,80 @@ test "canvas copy refuses short destination and preserves padded rows" {
     frame.stride = 11;
     try std.testing.expectError(error.NativeCanvasStride, Native.copyCanvas(surface, frame));
     frame.stride = 16;
-    try std.testing.expect(sdl.SDL_FillSurfaceRect(surface, null, 0x00112233));
+    try surface.clear(.{ .red = 17, .green = 34, .blue = 51 });
     try Native.copyCanvas(surface, frame);
     for (0..2) |y| {
         for (0..3) |x| try std.testing.expectEqual(@as(u32, 0x00112233), std.mem.readInt(u32, dst[y * 16 + x * 4 ..][0..4], @import("builtin").cpu.arch.endian()));
         try std.testing.expectEqualSlices(u8, &.{ 0xaa, 0xaa, 0xaa, 0xaa }, dst[y * 16 + 12 ..][0..4]);
     }
+}
+
+test "picker canvas owner creation rolls back at every allocation failure" {
+    const Proof = struct {
+        fn create(allocator: std.mem.Allocator) !void {
+            var owner: UiOwner = .{};
+            var native: Native = .{ .ui_owner = &owner, .applications = &.{}, .allocator = allocator, .io = std.testing.io, .home = "" };
+            defer native.dropCanvas();
+            try native.ensureCanvas(.{ .width = 720, .height = 520 });
+            try std.testing.expect(native.canvas != null and native.renderer != null and native.text != null);
+            const pixels_before = native.canvas.?.pixels.ptr;
+            const renderer_before = native.renderer.?;
+            try native.ensureCanvas(.{ .width = 720, .height = 520 });
+            try std.testing.expect(native.canvas.?.pixels.ptr == pixels_before and native.renderer.? == renderer_before);
+            try std.testing.expectEqual(@as(u32, 0), native.renderer.?.usage().textures);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Proof.create, .{});
+}
+
+test "PNG and SNI ARGB preparation retain exact small straight-alpha textures" {
+    const png =
+        "\x89PNG\r\n\x1a\n" ++
+        "\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89" ++
+        "\x00\x00\x00\x0dIDAT\x78\x9c\x63\xf8\xcf\xc0\xd0\x00\x00\x04\x81\x01\x80\x2c\x55\xce\xb0" ++
+        "\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    const Proof = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var owner: UiOwner = .{};
+            var native: Native = .{ .ui_owner = &owner, .applications = &.{}, .allocator = allocator, .io = std.testing.io, .home = "" };
+            defer native.dropCanvas();
+            try native.ensureCanvas(.{ .width = 720, .height = 520 });
+            const texture = try native.preparePng(png);
+            native.remember(0, .{ .loaded = texture });
+            var raw = [_]u32{0x80ff0000};
+            const entry: tray.Entry = .{ .pixels = &raw, .width = 1, .height = 1 };
+            native.tray_textures[0] = (try native.makeTrayTexture(&entry)).?;
+            try std.testing.expectEqual(@as(u32, 0x80ff0000), raw[0]);
+            try std.testing.expectEqual(@as(usize, 2 * 22 * 22 * 4), native.renderer.?.usage().texture_bytes);
+            var pixels_out: [22 * 22 * 4]u8 = undefined;
+            const target = try render.Target.init(&pixels_out, .{ .width_px = 22, .height_px = 22, .stride_bytes = 88, .max_bytes = pixels_out.len });
+            for ([_]render.Texture{ texture, native.tray_textures[0].? }) |handle| {
+                const drawing = try native.renderer.?.begin(target, null);
+                errdefer drawing.abort() catch |err| std.log.err("icon test abort: {t}", .{err});
+                try drawing.clear(.{ .red = 0, .green = 0, .blue = 0 });
+                try (try drawing.canvas()).drawTexture(handle, .{ .destination = .{ .x = 0, .y = 0, .width = 22, .height = 22 }, .filter = .linear });
+                try drawing.end();
+                for (0..22 * 22) |i| try std.testing.expectEqual(@as(u32, 0x00800000), std.mem.readInt(u32, pixels_out[i * 4 ..][0..4], @import("builtin").cpu.arch.endian()));
+            }
+            try native.ensureCanvas(.{ .width = 1080, .height = 780 });
+            try std.testing.expectEqual(@as(usize, 0), native.icon_count);
+            try std.testing.expect(native.tray_textures[0] == null);
+            try std.testing.expectEqual(@as(usize, 0), native.renderer.?.usage().texture_bytes);
+            {
+                const drawing = try native.renderer.?.begin(target, null);
+                errdefer drawing.abort() catch |err| std.log.err("icon test abort: {t}", .{err});
+                try std.testing.expectError(error.WrongOwner, (try drawing.canvas()).drawTexture(texture, .{ .destination = .{ .x = 0, .y = 0, .width = 22, .height = 22 }, .filter = .linear }));
+                try drawing.end();
+            }
+            const larger = try native.preparePng(png);
+            native.remember(0, .{ .loaded = larger });
+            try std.testing.expectEqual(@as(usize, 33 * 33 * 4), native.renderer.?.usage().texture_bytes);
+            try std.testing.expectError(error.InvalidImage, native.preparePng(png[0 .. png.len - 1]));
+            const malformed: tray.Entry = .{ .pixels = &raw, .width = 2, .height = 1 };
+            try std.testing.expectError(error.InvalidTrayPixels, native.makeTrayTexture(&malformed));
+            native.evict(&.{ .query = "" });
+            try std.testing.expectEqual(@as(usize, 0), native.renderer.?.usage().texture_bytes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Proof.run, .{});
 }

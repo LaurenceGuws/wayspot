@@ -5,11 +5,10 @@
 #include <wayland-client.h>
 
 /*
- * SDL owns viewporter interface data; Wayspot owns layer-shell interface data.
- * Keep generated protocol calls behind this boundary while Zig's incremental
- * ELF linker cannot resolve their definitions and references across members.
- * Delete this pair when the generated headers translate and link with the same
- * single-owner rule in both ordinary and incremental builds.
+ * Wayspot's pinned protocol build owns the generated layer-shell,
+ * viewporter and referenced xdg-shell interface data. Keep the inline
+ * libwayland calls behind this C boundary; no external renderer
+ * dependency provides protocol metadata.
  */
 
 struct wp_viewport;

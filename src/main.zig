@@ -10,7 +10,7 @@ const launch = @import("apps/launch.zig");
 const notification = @import("notifications/root.zig");
 const navigator = @import("picker/navigator.zig");
 const picker = @import("picker/root.zig");
-const sdl = @import("picker/view.zig");
+const picker_view = @import("picker/view.zig");
 const UiOwner = @import("ui/owner.zig");
 const wallpaper = @import("wallpaper/wayland.zig");
 const resident = @import("resident.zig");
@@ -143,7 +143,7 @@ fn runPicker(
     var ui_owner: UiOwner = .{ .env = init.environ_map };
     var stop: ?@import("stop.zig") = try @import("stop.zig").open();
     defer if (stop) |owner| owner.close();
-    var native: sdl.Native = .{
+    var native: picker_view.Native = .{
         .ui_owner = &ui_owner,
         .stop_fd = if (stop) |owner| owner.fd else -1,
         .applications = applications.slice(),
