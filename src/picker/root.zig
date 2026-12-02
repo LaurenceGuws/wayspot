@@ -1,6 +1,8 @@
 //! Owns deterministic picker state and control flow.
 
 const std = @import("std");
+const shared_editor = @import("wattle_ui_editor");
+const grapheme_editor = @import("wattle_ui_grapheme_editor");
 const builtin = @import("builtin");
 const apps = @import("../apps/catalog.zig");
 const notification = @import("../notifications/root.zig");
@@ -271,17 +273,23 @@ const Query = struct {
     len: usize = 0,
 
     fn append(query: *Query, input: []const u8) !void {
+        try query.replace(query.len, input);
+    }
+
+    fn replace(query: *Query, start: usize, input: []const u8) !void {
+        // The product retains append-only cursor and NUL policy.
         if (!validText(input)) return error.InvalidText;
-        if (input.len > query_capacity - query.len) return error.QueryTooLong;
-        @memcpy(query.bytes[query.len..][0..input.len], input);
-        query.len += input.len;
+        var editor = try shared_editor.Editor.init(query.text(), query.len, null);
+        editor.replaceRange(query.bytes[0..query_capacity], &query.len, .{ .start = start, .end = query.len }, input, null) catch |err| switch (err) {
+            error.TextLimit => return error.QueryTooLong,
+            else => return err,
+        };
         query.bytes[query.len] = 0;
     }
 
-    fn delete(query: *Query) void {
-        if (query.len == 0) return;
-        query.len -= 1;
-        while (query.len > 0 and textContinuation(query.bytes[query.len])) query.len -= 1;
+    fn delete(query: *Query) !void {
+        var editor = try shared_editor.Editor.init(query.text(), query.len, null);
+        try grapheme_editor.erase(&editor, query.bytes[0..query_capacity], &query.len, .previous, null);
         query.bytes[query.len] = 0;
     }
 
@@ -427,7 +435,7 @@ pub const State = struct {
                 },
                 .backspace => {
                     var query = state.query;
-                    query.delete();
+                    try query.delete();
                     try state.setQuery(history_reader, query);
                 },
                 .up => {
@@ -454,6 +462,7 @@ pub const State = struct {
                     // Query is append-only, with the cursor at the end.
                     // Reject invalid deletion/overflow as one edit.
                     if (edit.delete_after != 0 or edit.delete_before > state.query.len) continue;
+                    if (edit.commit.len > edit.commit.bytes.len or edit.preedit.len > edit.preedit.bytes.len) continue;
                     var query = state.query;
                     const end = query.len - edit.delete_before;
                     if (end < query.len and textContinuation(query.bytes[end])) continue;
@@ -465,9 +474,9 @@ pub const State = struct {
                         } else true;
                         if (!valid) continue;
                     }
-                    query.len = end;
-                    query.bytes[end] = 0;
-                    try query.append(edit.commit.slice());
+                    // Explicit IME deletion remains a scalar byte splice;
+                    // ordinary Backspace uses the separate grapheme policy.
+                    try query.replace(end, edit.commit.slice());
                     if (!std.mem.eql(u8, query.text(), state.query.text())) try state.setQuery(history_reader, query);
                     state.preedit = edit.preedit;
                     state.preedit_cursor = .{ edit.cursor_begin, edit.cursor_end };
@@ -783,13 +792,17 @@ test "text event owns its exact bound" {
     try std.testing.expectError(error.TextTooLong, Text.init(&(input ++ [_]u8{'b'})));
 }
 
-test "backspace removes one UTF-8 codepoint and maintains termination" {
+test "backspace removes one extended grapheme and maintains termination" {
     var query: Query = .{};
-    try query.append("aλ");
-    query.delete();
+    try query.append("aλe\xcc\x81👩🏽‍💻");
+    try query.delete();
+    try std.testing.expectEqualStrings("aλe\xcc\x81", query.text());
+    try query.delete();
+    try std.testing.expectEqualStrings("aλ", query.text());
+    try query.delete();
     try std.testing.expectEqualStrings("a", query.text());
-    query.delete();
-    query.delete();
+    try query.delete();
+    try query.delete();
     try std.testing.expectEqualStrings("", query.text());
 }
 
@@ -1215,4 +1228,24 @@ test "picker frame refuses invalid row or selection before publication" {
     const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
     const events: Events = .{ .count = event_capacity + 1 };
     try std.testing.expectError(error.PickerEventLimit, state.advance(&history, nav, &events));
+}
+
+test "actual query keeps grapheme backspace and IME scalar transaction distinct" {
+    var state: State = .{ .allocator = std.testing.allocator, .applications = &.{} };
+    defer state.deinit();
+    try state.begin();
+    var history: TestHistoryReader = .{};
+    const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
+    var events: Events = .{ .count = 1 };
+    events.items[0] = .{ .text = try Text.init("ae\xcc\x81👩‍💻") };
+    try std.testing.expectEqual(Action.draw, try state.advance(&history, nav, &events));
+    events.items[0] = .backspace;
+    try std.testing.expectEqual(Action.draw, try state.advance(&history, nav, &events));
+    try std.testing.expectEqualStrings("ae\xcc\x81", (try state.frame()).query);
+    events.items[0] = .{ .edit = .{ .commit = try Text.init(""), .preedit = try Text.init("漢"), .delete_before = 2, .delete_after = 0, .cursor_begin = 3, .cursor_end = 3 } };
+    try std.testing.expectEqual(Action.draw, try state.advance(&history, nav, &events));
+    const frame = try state.frame();
+    try std.testing.expectEqualStrings("ae", frame.query);
+    try std.testing.expectEqualStrings("漢", frame.preedit);
+    try std.testing.expectEqual(@as(usize, 0), history.reads);
 }

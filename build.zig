@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     const audit_command = b.addSystemCommand(&.{ "zig-audit", "check" });
     audit_command.setCwd(b.path("."));
     audit.dependOn(&audit_command.step);
-    const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize, .@"legacy-reference" = false });
+    const wattle = b.dependency("wattle", .{ .target = target, .optimize = optimize, .packages = @as([]const []const u8, &.{ "ui", "image" }), .@"text-visual-layout" = true });
     const render = wattle.module("wattle_render");
     const native_ui = wattle.module("wattle_ui");
     const image = wattle.module("wattle_image");
@@ -81,6 +81,8 @@ pub fn build(b: *std.Build) void {
     const wayland_c = wayland_translate.createModule();
     wayspot.addImport("wattle_render", render);
     wayspot.addImport("wattle_ui", native_ui);
+    for ([_][]const u8{ "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition", "wattle_text", "wattle_text_visual" }) |module|
+        wayspot.addImport(module, wattle.module(module));
     wayspot.addImport("wattle_image", image);
     wayspot.addImport("dbus_c", dbus_c);
     wayspot.addImport("wayland_c", wayland_c);
@@ -105,6 +107,8 @@ pub fn build(b: *std.Build) void {
     source_tests.root_module.addImport("time_c", time_c);
     source_tests.root_module.addImport("wattle_render", render);
     source_tests.root_module.addImport("wattle_ui", native_ui);
+    for ([_][]const u8{ "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition", "wattle_text", "wattle_text_visual" }) |module|
+        source_tests.root_module.addImport(module, wattle.module(module));
     source_tests.root_module.addImport("wattle_image", image);
     source_tests.root_module.linkSystemLibrary("dbus-1", .{});
     source_tests.root_module.addImport("dbus_c", dbus_c);

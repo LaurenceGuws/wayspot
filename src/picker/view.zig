@@ -10,6 +10,10 @@ const picker = @import("root.zig");
 const pixels = @import("geometry.zig");
 const render = @import("wattle_render");
 const wattle = @import("wattle_ui");
+const text_engine = @import("wattle_text");
+const visual = @import("wattle_text_visual");
+const composition = @import("wattle_ui_composition");
+const editor = @import("wattle_ui_editor");
 const codec = @import("wattle_image");
 const Canvas = render.Canvas;
 const Menu = wattle.Menu;
@@ -73,6 +77,7 @@ pub const Native = struct {
     home: []const u8,
     renderer: ?*render.Renderer = null,
     text: ?*wattle.Painter = null,
+    query_presentation: ?*QueryPresentation = null,
     icons: [picker.visible_row_capacity]Icon = undefined,
     icon_count: usize = 0,
     pending_icons: bool = false,
@@ -226,7 +231,120 @@ pub const Native = struct {
         }
     }
 
-    fn drawContents(native: *Native, root: Canvas, frame: *const picker.Frame) !void {
+    const QueryPresentation = struct {
+        source: [2 * picker.query_capacity]u8 = undefined,
+        projected: [2 * picker.query_capacity]u8 = undefined,
+        cache_source: [2 * picker.query_capacity]u8 = undefined,
+        cache_len: usize = 0,
+        edges: [visual.max_boundaries]wattle.display.Edge = undefined,
+        bytes: [2 * picker.query_capacity]u8 = undefined,
+        glyphs: [visual.max_glyphs]text_engine.Glyph = undefined,
+        runs: [visual.max_runs]visual.Run = undefined,
+        stops: [visual.max_stops]visual.Stop = undefined,
+        boundaries: [visual.max_boundaries]visual.Boundary = undefined,
+        storage: visual.Storage = undefined,
+        scratch: visual.Scratch = .{},
+        value: ?visual.Line = null,
+        projection: ?wattle.display.Projection = null,
+        scroll: f32 = 0,
+
+        fn init(self: *QueryPresentation) !void {
+            self.* = .{};
+            self.storage = try visual.Storage.init(&self.bytes, &self.glyphs, &self.runs, &self.stops, &self.boundaries);
+        }
+
+        fn prepare(self: *QueryPresentation, painter: *wattle.Painter, bytes: []const u8) !visual.Line {
+            const options: visual.Options = .{ .missing_carets = .interpolate };
+            if (self.value) |prior| {
+                if (std.mem.eql(u8, self.cache_source[0..self.cache_len], bytes)) {
+                    const display_bytes = if (self.projection) |p| p.bytes else bytes;
+                    if (try painter.matchesVisual(prior, display_bytes, options)) return prior;
+                }
+            }
+            self.value = null;
+            self.projection = null;
+            const value = painter.prepareVisual(&self.storage, &self.scratch, bytes, options) catch |err| switch (err) {
+                error.MissingGlyph => blk: {
+                    const projected = try painter.projectMissing(bytes, &self.projected, &self.edges);
+                    self.projection = projected;
+                    break :blk try painter.prepareVisual(&self.storage, &self.scratch, projected.bytes, options);
+                },
+                else => return err,
+            };
+            if (!try value.complete()) return error.UnavailableCaret;
+            @memcpy(self.cache_source[0..bytes.len], bytes);
+            self.cache_len = bytes.len;
+            self.value = value;
+            return value;
+        }
+
+        fn offset(self: *const QueryPresentation, source: usize) !u32 {
+            if (self.projection) |p| return p.displayOffset(@intCast(source));
+            return @intCast(source);
+        }
+    };
+
+    fn drawQuery(native: *Native, root: Canvas, frame: *const picker.Frame, placeholder: []const u8) !render.FractionalRect {
+        const painter = native.text orelse return error.TextNotInitialized;
+        const diagnostic = frame.table == .windows and frame.window_error != null and frame.window_status == .unavailable;
+        // Preserve the explicit backend error while no composition is
+        // active, even if the logical query is nonempty. Do not anchor
+        // the candidate to a hidden query's measured prefix.
+        if ((frame.query.len == 0 or diagnostic) and frame.preedit.len == 0) {
+            if (native.query_presentation) |work| {
+                work.value = null;
+                work.scroll = 0;
+            }
+            try pixels.query.draw(root, painter, .{ .committed = frame.query, .display = placeholder });
+            return pixels.query.caret(painter, "");
+        }
+        const work = native.query_presentation orelse blk: {
+            const created = try native.allocator.create(QueryPresentation);
+            errdefer native.allocator.destroy(created);
+            try created.init();
+            native.query_presentation = created;
+            break :blk created;
+        };
+        var bytes: []const u8 = frame.query;
+        var cursor: usize = frame.query.len;
+        var selected: ?editor.Range = null;
+        var underlined: ?editor.Range = null;
+        var show = false;
+        if (frame.preedit.len != 0) {
+            const edit = try editor.Editor.init(frame.query, frame.query.len, null);
+            const ime = frame.preedit_cursor;
+            const range: ?editor.Range = if (ime[0] == -1 and ime[1] == -1) null else blk: {
+                if (ime[0] < 0 or ime[1] < 0) return error.InvalidPreeditCursor;
+                break :blk .{ .start = @intCast(@min(ime[0], ime[1])), .end = @intCast(@max(ime[0], ime[1])) };
+            };
+            const p = try composition.project(frame.query, edit, .{ .bytes = frame.preedit, .cursor = range }, &work.source);
+            bytes = p.bytes;
+            underlined = p.highlight;
+            if (p.cursor) |selection| {
+                cursor = if (ime[0] > ime[1]) selection.start else selection.end;
+                if (selection.start != selection.end) selected = selection else show = true;
+            } else cursor = p.highlight.end;
+        }
+        const value = work.prepare(painter, bytes) catch |err| switch (err) {
+            // Explicit presentation refusal: never send these diagnostic
+            // bytes to matching, IME surrounding text or committed query.
+            error.UnsupportedFormatting, error.UnknownScript, error.ConflictingScripts, error.AmbiguousScript, error.UnattachedControl, error.SplitGraphemeLevel, error.NonContiguousItem, error.BracketLimit, error.SubstitutionBoundary, error.MissingGlyph, error.UnsupportedGeometry, error.UnavailableCaret => {
+                try pixels.query.draw(root, painter, .{ .committed = "", .display = "Search text cannot be displayed" });
+                work.scroll = 0;
+                return pixels.query.caret(painter, "");
+            },
+            else => return err,
+        };
+        return pixels.query.drawVisual(root, painter, .{
+            .line = value,
+            .anchor = .{ .byte = try work.offset(cursor) },
+            .show_caret = show,
+            .selection = if (selected) |range| .{ try work.offset(range.start), try work.offset(range.end) } else null,
+            .composition = if (underlined) |range| .{ try work.offset(range.start), try work.offset(range.end) } else null,
+        }, &work.scroll);
+    }
+
+    fn drawContents(native: *Native, root: Canvas, frame: *const picker.Frame) !render.FractionalRect {
         native.evict(frame);
 
         var clock_bytes: [32]u8 = undefined;
@@ -249,8 +367,7 @@ pub const Native = struct {
             },
             .notifications => "Notification history",
         } else frame.query;
-        const painter = native.text orelse return error.TextNotInitialized;
-        try pixels.query.draw(root, painter, .{ .committed = frame.query, .display = query, .preedit = frame.preedit, .cursor = frame.preedit_cursor });
+        const query_caret = try native.drawQuery(root, frame, query);
         const results = try root.child(pixels.results.bounds);
         for (frame.rowSlice(), 0..) |row, index| {
             const cell = try results.child(pixels.results.row(index) orelse return error.PickerRowOutOfBounds);
@@ -258,6 +375,7 @@ pub const Native = struct {
         }
         try drawScrollbar(root, frame);
         try native.drawMenu(root);
+        return query_caret;
     }
 
     fn afterDraw(native: *Native, frame: *const picker.Frame) !void {
@@ -575,16 +693,16 @@ pub const Native = struct {
         try native.ensureCanvas(frame.extent);
         const target = native.canvas.?;
         const viewport = try render.Viewport.fit(target, .{ .width = pixels.window_width, .height = pixels.window_height });
-        {
+        const caret = blk: {
             const drawing = try native.renderer.?.begin(target, viewport);
             errdefer drawing.abort() catch |err| std.log.err("picker frame retirement failed: {t}", .{err});
             try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
-            try native.drawContents(try drawing.canvas(), context.frame);
+            const anchor = try native.drawContents(try drawing.canvas(), context.frame);
             try drawing.end();
-        }
+            break :blk anchor;
+        };
         const display = native.native_display.?;
         if (display.input.ime_manager != null) {
-            const caret = try pixels.query.caret(native.text.?, context.frame.query);
             try display.input.setImeContext(&display.conn, context.frame.query, imeCursorRect(frame.logical_extent, caret), context.frame.query_from_ime);
         }
         try copyCanvas(target, frame);
@@ -643,6 +761,9 @@ pub const Native = struct {
     }
 
     fn clearText(native: *Native) void {
+        if (native.query_presentation) |work| native.allocator.destroy(work);
+        native.query_presentation = null;
+
         if (native.text) |painter| painter.deinit();
         native.text = null;
     }
@@ -1879,4 +2000,59 @@ test "PNG and SNI ARGB preparation retain exact small straight-alpha textures" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Proof.run, .{});
+}
+
+test "real picker presentation retains IME geometry and exact original query" {
+    var owner: UiOwner = .{};
+    const renderer = try Native.createRenderer(std.testing.allocator);
+    defer renderer.deinit();
+    var native: Native = .{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .renderer = renderer };
+    native.text = try wattle.Painter.init(std.testing.allocator, renderer, .{ .font_size = 16 });
+    defer native.clearText();
+    const allocation = try std.testing.allocator.alloc(u8, 720 * 520 * 4);
+    defer std.testing.allocator.free(allocation);
+    const target = try render.Target.init(allocation, .{ .width_px = 720, .height_px = 520, .stride_bytes = 720 * 4, .max_bytes = allocation.len });
+    const first = try renderer.begin(target, null);
+    try first.clear(.{ .red = 18, .green = 18, .blue = 24 });
+    const empty = try native.drawQuery(try first.canvas(), &.{ .query = "" }, "Search applications");
+    try first.end();
+    try std.testing.expect(native.query_presentation == null);
+    try std.testing.expectEqual(@as(f64, 20), empty.x);
+    const input: picker.Frame = .{ .query = "a", .preedit = "漢", .preedit_cursor = .{ 3, 3 } };
+    const second = try renderer.begin(target, null);
+    try second.clear(.{ .red = 18, .green = 18, .blue = 24 });
+    const caret = try native.drawQuery(try second.canvas(), &input, "");
+    try second.end();
+    const work = native.query_presentation.?;
+    try std.testing.expectEqualStrings("a?", work.projection.?.bytes);
+    try std.testing.expectEqual(@as(u32, 1), work.projection.?.replaced);
+    try std.testing.expectEqualStrings("a", input.query);
+    try std.testing.expectEqualStrings("漢", input.preedit);
+    try std.testing.expectApproxEqAbs(@as(f64, 20) + try native.text.?.width("a?"), caret.x, 0.0001);
+    const generation = work.value.?.generation;
+    const usage = renderer.usage();
+    const third = try renderer.begin(target, null);
+    try third.clear(.{ .red = 18, .green = 18, .blue = 24 });
+    const hidden = try native.drawQuery(try third.canvas(), &.{ .query = "a", .preedit = "漢" }, "");
+    try third.end();
+    try std.testing.expectEqual(caret, hidden);
+    try std.testing.expectEqual(generation, work.value.?.generation);
+    try std.testing.expectEqualDeep(usage, renderer.usage());
+    const fourth = try renderer.begin(target, null);
+    try fourth.clear(.{ .red = 18, .green = 18, .blue = 24 });
+    const refused = try native.drawQuery(try fourth.canvas(), &.{ .query = "a\xe2\x80\xae" }, "");
+    try fourth.end();
+    try std.testing.expectEqual(empty, refused);
+    try std.testing.expect(work.value == null);
+
+    // Backend discovery failure keeps its diagnostic even when an
+    // existing logical query would otherwise acquire visual geometry.
+    const diagnostic: picker.Frame = .{ .table = .windows, .query = "abc", .window_status = .unavailable, .window_error = "BackendUnavailable" };
+    const fifth = try renderer.begin(target, null);
+    try fifth.clear(.{ .red = 18, .green = 18, .blue = 24 });
+    const error_anchor = try native.drawQuery(try fifth.canvas(), &diagnostic, "Windows unavailable: BackendUnavailable");
+    try fifth.end();
+    try std.testing.expectEqual(empty, error_anchor);
+    try std.testing.expect(work.value == null);
+    try std.testing.expectEqualStrings("abc", diagnostic.query);
 }

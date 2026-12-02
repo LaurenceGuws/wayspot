@@ -99,6 +99,19 @@ refuses a second resident. Do not run standalone owners of enabled capabilities
 alongside it; their existing D-Bus names and wallpaper identity prevent
 competing ownership. Standalone commands remain available for migration.
 
+Picker input remains append-only. Ordinary Backspace removes a complete
+Unicode grapheme, while an IME delete/commit retains its validated scalar
+byte transaction. Preedit is composed for presentation only and never
+participates in matching or surrounding committed text. The picker uses
+Wattle's retained visual-line geometry for both the displayed caret and
+the Wayland candidate rectangle. The empty initial field does not allocate
+a visual layout workspace; the workspace is acquired on input and retired
+with the picker or its density-specific painter. Unsupported font
+coverage is displayed as one question mark per missing grapheme, without
+altering the query. Unsupported formatting or layout shows an explicit
+diagnostic instead of silently substituting geometry. Window discovery
+failure retains its diagnostic when composition is inactive.
+
 The opt-in `zig build resident-live` gate uses explicit source-built
 `SNOWMAN_COMPOSITOR` and `SNOWMAN_CLI` paths, `WAYSPOT_TEST_SCRATCH` and
 `WAYSPOT_PROOF_DIR` directories, and optionally `WAYSPOT_BASELINE`. It owns a

@@ -5,10 +5,7 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .wayland = .{ .path = "vendor/zig-wayland-native" },
-        .wattle = .{
-            .url = "git+https://github.com/LaurenceGuws/wattle.git#066be72db300a734c5b0a9a45d787634b81f9143",
-            .hash = "wattle-0.1.0-LJ0dhAmZWgTDRMdYxQEVXLLR3_bGO_zDjPFKJru1Yh65",
-        },
+        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#5780272ce1e3866807b482d01882191a85afda2c", .hash = "wattle-0.1.0-LJ0dhNjlqwGYHK1xPIczegsPYfgqwXfwfTCm1qAS5VA7" },
     },
     .paths = .{
         ".zigversion",
