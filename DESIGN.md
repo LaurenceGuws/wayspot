@@ -251,6 +251,39 @@ private Snowman; physical and Hyprland acceptance remain separate.
 The pinned native Wayland snapshot carries a six-site raw Linux errno fix
 for libc-linked executables, with its retirement criterion in UPSTREAM.md.
 
+### Snowman cooperation control surface (accepted, outstanding)
+
+The concrete cooperation GUI is a required part of the full Wattle
+migration, not a currently shipped fifth mode. Captain clarified this
+on 2026-12-11 in Snowman's D89. The old compositor bitmap card is not
+the architecture to copy. Snowman owns canonical agents, requests,
+accepted scopes, leases, authority, decisions and input/consent fences;
+Wayspot owns the concrete user-facing form through its existing Wattle
+UI and native Wayland surface/input owners. Wattle supplies reusable
+UI/rendering primitives, not policy. No new persistent state shadow,
+generic form framework, process manager or speculative Hyprland analogue.
+
+The first useful form must let the operator inspect actual pending
+requests and armed scopes, manually open/dismiss, and perform exact
+accept/reject/return operations with visible refusal and stale-item
+handling. Snowman must admit the real control/consent route; presentation
+alone grants no authority. Preserve CLI control, essential compositor
+fences and clean UI retirement. Resolve the old optional auto-prompt
+semantics deliberately. Exact activation, presentation and action
+contracts remain implementation design work. The owner-local Snowman
+D89 decision is the source of control policy, not a second policy here.
+Keep the default picker fast and resident cost measured; allocate only
+what the concrete surface needs. Workspace previews, relationship
+editing, grant-state attention/repair and reuse for sharing are later
+growth directions, not prerequisites for this initial form.
+
+This scope is accepted but not implemented or qualified. Current
+DOMAIN.yml continues to describe the shipped modes. Full Wattle
+migration acceptance must include the cooperation GUI; Snowman's
+single product renderer does not close that obligation. Sequencing
+belongs in the Snowman Workstream; no implementation or installation
+is implied by recording the commitment.
+
 ## 5. Direct code is a means, not the product
 
 The current implementation favors direct data and control flow, explicit
