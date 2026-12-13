@@ -112,6 +112,11 @@ altering the query. Unsupported formatting or layout shows an explicit
 diagnostic instead of silently substituting geometry. Window discovery
 failure retains its diagnostic when composition is inactive.
 
+Build Snowman's isolated test binaries with `zig build -Dxwayland=true desktop-sim-build`
+in its checkout. Use the resulting `snowman-scene-reference` as
+`SNOWMAN_COMPOSITOR`, with the sibling `snowman` CLI and `snowman-sim-client`.
+The live tests use the private headless features of this reference.
+
 The opt-in `zig build resident-live` gate uses explicit source-built
 `SNOWMAN_COMPOSITOR` and `SNOWMAN_CLI` paths, `WAYSPOT_TEST_SCRATCH` and
 `WAYSPOT_PROOF_DIR` directories, and optionally `WAYSPOT_BASELINE`. It owns a

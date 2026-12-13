@@ -106,12 +106,12 @@ for i, color in enumerate(sorted(colors)):
 (root / "snowman.json").write_text(
     json.dumps(
         {
+            "schema": "snowman-config/v2",
             "backend": {"driver": "headless", "input": "none", "headless_outputs": 2},
             "private": {"display_control": True, "second_seat": actor is not None},
-            "initial_workspaces": 3,
+            "workspaces": {"initial_count": 3},
             "layout": {"default_mode": "monocle"},
-            "publish_session_environment": False,
-            "children": [],
+            "session": {"publish_environment": False, "children": []},
         }
     )
 )

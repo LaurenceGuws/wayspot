@@ -69,7 +69,12 @@ for name,color in [('first.png',(20,50,90)),('second.png',(70,30,130))]:
     payload=b'\x00'+bytes(color)*16
     data=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',16,16,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(payload*16))+chunk(b'IEND',b'')
     (root/'wallpapers'/name).write_bytes(data)
-(root/'headless.json').write_text(json.dumps({'backend':{'driver':'headless','headless_outputs':2},'private':{'display_control':True},'children':[]}))
+(root/'headless.json').write_text(json.dumps({
+    'schema': 'snowman-config/v2',
+    'backend': {'driver': 'headless', 'input': 'none', 'headless_outputs': 2},
+    'private': {'display_control': True},
+    'session': {'publish_environment': False, 'children': []},
+}))
 PY
 (
     export XDG_RUNTIME_DIR="$runtime"

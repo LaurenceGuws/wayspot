@@ -20,7 +20,7 @@ snowman = Path(os.environ["SNOWMAN_COMPOSITOR"]).resolve(strict=True)
 scratch = Path(os.environ["WAYSPOT_TEST_SCRATCH"]).resolve(strict=True)
 out = Path(os.environ["WAYSPOT_PROOF_DIR"]).resolve(strict=True)
 assert tests.is_relative_to(repo / ".zig-cache")
-assert snowman.is_file() and snowman.name == "snowman-desktop-dev"
+assert snowman.is_file() and snowman.name == "snowman-scene-reference"
 assert not snowman.is_relative_to("/usr/local/bin")
 assert scratch.is_dir() and out.is_dir() and not (out / "receipt.json").exists()
 root = Path(tempfile.mkdtemp(prefix="ns.", dir=scratch))
@@ -33,13 +33,13 @@ try:
     assert len(str(runtime / "snowman-command-wayland-0.sock")) < 108
     cfg = root / "snowman.json"
     config = {
+        "schema": "snowman-config/v2",
         "backend": {
             "driver": "headless",
             "input": "none",
             "headless_outputs": 2 if mixed else 1,
         },
-        "publish_session_environment": False,
-        "children": [],
+        "session": {"publish_environment": False, "children": []},
     }
     if mixed:
         config["private"] = {"display_control": True}
