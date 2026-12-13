@@ -475,6 +475,22 @@ test "raw send failure poisons a libc-linked connection" {
     try testing.expectError(error.NativeConnectionFailed, f.display.flush());
 }
 
+test "the shared UI owner reads only its ready socket and leaves teardown to both roles" {
+    var f = try Fixture.open();
+    defer f.close();
+    var owner: @import("owner.zig") = .{ .native = f.display, .native_users = 2 };
+    f.closeServer();
+    var fds = [_]linux.pollfd{.{ .fd = owner.nativeFd(), .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 1000));
+    try testing.expect(fds[0].revents & linux.POLL.HUP != 0);
+    try owner.readNative(0);
+    try testing.expect(!f.display.failed);
+    try testing.expectError(error.NativeConnectionFailed, owner.readNative(fds[0].revents));
+    try testing.expect(f.display.failed);
+    try testing.expectEqual(@as(u8, 2), owner.native_users);
+    try testing.expectEqual(f.display, owner.native.?);
+}
+
 test "raw receive EOF is a connection failure, not an idle frame" {
     var f = try Fixture.open();
     defer f.close();

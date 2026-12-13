@@ -558,7 +558,6 @@ pub const Native = struct {
     fn readShm(native: *Native) !picker.Events {
         while (true) {
             var batch: picker.Events = .{};
-            try native.ui_owner.pumpNative();
             try native.nativeEvents(&batch);
             if (batch.count != 0 or batch.more) return batch;
             var fds = [_]std.posix.pollfd{
@@ -574,6 +573,7 @@ pub const Native = struct {
                 batch.count = 1;
                 return batch;
             }
+            try native.ui_owner.readNative(fds[0].revents);
         }
     }
 

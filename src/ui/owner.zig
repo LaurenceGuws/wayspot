@@ -99,10 +99,13 @@ pub fn nativeFd(self: *const Self) std.posix.fd_t {
     return if (self.native) |display| display.fd() else -1;
 }
 
-/// Pumps a ready display without waiting; a failed display remains owned until its leases retire.
-pub fn pumpNative(self: *Self) !void {
-    const display = self.native orelse return;
-    if (display.failed) return error.NativeConnectionFailed;
-    var fds = [_]std.posix.pollfd{.{ .fd = display.fd(), .events = std.posix.POLL.IN, .revents = 0 }};
-    if (try std.posix.poll(&fds, 0) != 0) try display.readReady();
+/// Consume the outer loop's readiness once, before either role changes the lease.
+pub fn readNative(self: *Self, events: i16) !void {
+    if (events == 0) return;
+    const display = self.native orelse return error.NativeDisplayNotReady;
+    if (events & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
+        display.failed = true;
+        return error.NativeConnectionFailed;
+    }
+    if (events & std.posix.POLL.IN != 0) try display.readReady();
 }

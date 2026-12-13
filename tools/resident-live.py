@@ -666,10 +666,9 @@ def native_notification_acceptance(names):
 
 
 def picker_only_ab(names):
-    # Same private compositor and real fresh catalog for each run. The old
-    # installed NVIDIA-specialized SDL build is the explicit baseline. No
-    # notification, tray, or wallpaper can initialize GPU state in the SHM
-    # process. First attach and observed pixels are distinct measurements.
+    # Both binaries use the same compositor and discover applications afresh.
+    # The explicit baseline may use the older SDL backend. Keep first attach
+    # and observed pixels separate and isolate the picker from other roles.
     cfg = root / "picker-only.json"
     cfg.write_text(
         json.dumps(
@@ -1470,20 +1469,20 @@ try:
     disabled = start([candidate, "resident", root / "disabled.json"], "disabled", True)
     wait(lambda: status()["pid"] == disabled.pid, "disabled owner")
     state = status()
-    assert not any(
-        state[k]
-        for k in (
-            "picker",
-            "notifications",
-            "tray",
-            "wallpaper",
-            "picker_visible",
-            "notification_visible",
-            "wallpaper_outputs",
-            "video_users",
-            "native_ui_users",
-        )
-    )
+    assert state == {
+        "schema": "wayspot-resident/v1",
+        "pid": disabled.pid,
+        "picker": False,
+        "picker_visible": False,
+        "notifications": False,
+        "notification_visible": False,
+        "wallpaper": False,
+        "wallpaper_outputs": 0,
+        "tray": False,
+        "tray_items": 0,
+        "video_users": 0,
+        "native_ui_users": 0,
+    }, state
     assert not owner("org.freedesktop.Notifications") and not owner(
         "org.kde.StatusNotifierWatcher"
     )

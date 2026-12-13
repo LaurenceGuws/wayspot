@@ -343,16 +343,12 @@ pub const Service = struct {
     /// Next monotonic connection retry or active notification expiry deadline.
     pub fn wake(self: *const Service) ?u64 {
         if (self.dbus_owner.connection == null) return self.retry_at;
-        return self.deadline();
+        return if (self.ui.visible != null) self.ui.state.deadline else null;
     }
 
     /// Reports a presented banner on a live native surface.
     pub fn visible(self: *const Service) bool {
         return self.ui.banner.visibleNow();
-    }
-
-    fn deadline(self: *const Service) ?u64 {
-        return if (self.ui.visible != null) self.ui.state.deadline else null;
     }
 
     fn advance(self: *Service) !bool {
@@ -364,19 +360,20 @@ pub const Service = struct {
         return more;
     }
 
-    /// Processes native banner input and presentation, then closes exact generations.
-    pub fn nativeTurn(self: *Service) !void {
-        const closed = self.ui.nativeTurn(self.owner.allocator) catch |err| {
-            self.bannerFailed(@errorName(err));
-            return;
-        };
-        if (closed) |value| self.complete(value) catch |err| try self.recoverTurn(err);
-    }
-
-    /// Retires closed surfaces and expires the logical notification at its deadline.
-    pub fn expire(self: *Service, now: u64) !void {
+    /// Expiry takes precedence over input. Sending NotificationClosed can
+    /// also read D-Bus messages, so ask the caller to check intake before sleeping.
+    pub fn nativeTurn(self: *Service, now: u64) !bool {
         if (self.ui.banner.closed()) self.bannerFailed("LayerClosed");
-        if (self.ui.expired(now)) |closed| self.complete(closed) catch |err| try self.recoverTurn(err);
+        const closed = self.ui.expired(now) orelse self.ui.nativeTurn(self.owner.allocator) catch |err| {
+            self.bannerFailed(@errorName(err));
+            return false;
+        };
+        const value = closed orelse return false;
+        self.complete(value) catch |err| {
+            try self.recoverTurn(err);
+            return false;
+        };
+        return true;
     }
 
     // zig-audit: acknowledge anyerror
@@ -599,38 +596,31 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, ho
 }
 
 fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
+    var bus_ready = true;
     while (true) {
-        var stopping = [_]std.posix.pollfd{.{ .fd = stop_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&stopping, 0) != 0) {
-            try Stop.consume(service.owner.io, stop_fd);
-            return;
-        }
-        service.ui_owner.pumpNative() catch |err| {
-            std.log.warn("native notification display failed: {s}", .{@errorName(err)});
-            service.displayLost();
-        };
-        try service.expire(nowMilliseconds(service.owner.io));
-        try service.nativeTurn();
-        const more_bus = try service.tick(nowMilliseconds(service.owner.io));
-        try service.expire(nowMilliseconds(service.owner.io));
-        if (more_bus) continue;
-        const current = nowMilliseconds(service.owner.io);
-        const deadline = service.wake();
+        // Even a full intake batch yields to termination and native input.
+        const timeout: i32 = if (bus_ready) 0 else if (service.wake()) |end|
+            @intCast(@min(end -| nowMilliseconds(service.owner.io), std.math.maxInt(i32)))
+        else
+            -1;
         var fds = [_]std.posix.pollfd{
             .{ .fd = stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = try service.fd(), .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = service.ui_owner.nativeFd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
-        const timeout: i32 = if (deadline) |end|
-            @intCast(@min(end -| current, std.math.maxInt(i32)))
-        else
-            -1;
-        if (try std.posix.poll(&fds, timeout) == 0) continue;
+        const ready = try std.posix.poll(&fds, timeout);
         if (fds[0].revents != 0) {
             try Stop.consume(service.owner.io, stop_fd);
             return;
         }
-        if (fds[2].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) service.displayLost();
+        service.ui_owner.readNative(fds[2].revents) catch |err| {
+            std.log.warn("native notification display failed: {s}", .{@errorName(err)});
+            service.displayLost();
+        };
+        const signaled = try service.nativeTurn(nowMilliseconds(service.owner.io));
+        if (bus_ready or signaled or ready == 0 or fds[1].revents != 0) {
+            bus_ready = try service.tick(nowMilliseconds(service.owner.io));
+        }
     }
 }
 

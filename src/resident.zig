@@ -12,6 +12,19 @@ const Watcher = @import("tray/watcher.zig").Watcher;
 
 const config_capacity = 16 * 1024;
 
+// A new descriptor must have a named slot and an explicit poll mask.
+// Disabled capabilities use fd -1 and contribute no readiness.
+const PollSet = std.enums.EnumArray(enum {
+    stop,
+    listener,
+    client,
+    notifications,
+    tray,
+    wallpaper,
+    display,
+    tray_worker,
+}, posix.pollfd);
+
 /// Independently enabled capabilities for one session-owned resident.
 pub const Config = struct {
     picker: bool = true,
@@ -72,7 +85,8 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     if (config.wallpaper) |root| if (!std.fs.path.isAbsolute(root)) return error.WallpaperRootInvalid;
     const stop = try Stop.open();
     defer stop.close();
-    var control = try Control.open(&(try signature(init)));
+    const identity = try signature(init);
+    var control = try Control.open(&identity);
     defer control.deinit();
     var ui_owner: UiOwner = .{ .env = init.environ_map };
     // libdbus can also be used by the existing bounded picker tray worker.
@@ -84,7 +98,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     };
     var wallpaper: ?Wallpaper = if (config.wallpaper) |root| try Wallpaper.init(init, root) else null;
     defer if (wallpaper) |*service| service.deinit();
-    if (wallpaper) |*service| try service.reserveStandalone(&(try signature(init)));
+    if (wallpaper) |*service| try service.reserveStandalone(&identity);
     var tray: ?Watcher = if (config.tray) .{} else null;
     defer if (tray) |*service| service.close();
     if (tray) |*service| try service.open();
@@ -92,26 +106,20 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     defer closePicker(&current, .dismiss);
     var rotating = false;
     var tray_retry: ?u64 = null;
-    var notification_ready = true;
-    var tray_ready = true;
-    var wallpaper_ready = true;
+    var notification_ready = notifications != null;
+    var tray_ready = tray != null;
+    var wallpaper_ready = wallpaper != null;
     var control_ready = true;
     var wallpaper_deadline: ?u64 = null;
     std.log.info("wayspot resident ready", .{});
     while (true) {
         const tick = now(init.io);
-        var more = false;
-        ui_owner.pumpNative() catch |err| {
-            std.log.warn("native UI display failed: {s}", .{@errorName(err)});
-            closePicker(&current, .dismiss);
-            if (notifications) |*service| service.displayLost();
-        };
         if (notifications) |*service| {
-            try service.expire(tick);
-            try service.nativeTurn();
-            if (notification_ready or due(service.wake(), tick)) notification_ready = try service.tick(tick);
-            more = more or notification_ready;
-        } else notification_ready = false;
+            const signaled = try service.nativeTurn(tick);
+            if (notification_ready or signaled or due(service.wake(), tick)) {
+                notification_ready = try service.tick(tick);
+            }
+        }
         if (tray) |*service| {
             if (tray_retry) |end| {
                 if (tick >= end) {
@@ -125,7 +133,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 }
             }
             if (tray_retry == null and tray_ready) {
-                const pending = service.advance() catch |err| switch (err) {
+                tray_ready = service.advance() catch |err| switch (err) {
                     error.TrayBusDisconnected => blk: {
                         service.close();
                         tray_retry = tick +| 1000;
@@ -133,8 +141,6 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                     },
                     else => return err,
                 };
-                tray_ready = pending;
-                more = more or pending;
             }
         }
         const command = if (control_ready or due(control.deadline, tick)) try control.advance(tick) else null;
@@ -170,10 +176,23 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 },
                 .status => {
                     var buffer: [512]u8 = undefined;
-                    const reply = try std.fmt.bufPrint(&buffer, "{{\"schema\":\"wayspot-resident/v1\",\"pid\":{d},\"picker\":{s},\"picker_visible\":{s},\"notifications\":{s},\"notification_visible\":{s},\"wallpaper\":{s},\"wallpaper_outputs\":{d},\"tray\":{s},\"tray_items\":{d},\"video_users\":{d},\"native_ui_users\":{d}}}\n", .{
-                        std.os.linux.getpid(), boolText(config.picker), boolText(current != null), boolText(config.notifications), boolText(if (notifications) |*service| service.visible() else false), boolText(wallpaper != null), if (wallpaper) |*service| service.count() else 0, boolText(config.tray), if (tray) |*service| service.count() else 0, @as(u8, 0), ui_owner.native_users,
-                    });
-                    control.reply(reply);
+                    var writer: std.Io.Writer = .fixed(&buffer);
+                    try std.json.Stringify.value(.{
+                        .schema = "wayspot-resident/v1",
+                        .pid = std.os.linux.getpid(),
+                        .picker = config.picker,
+                        .picker_visible = current != null,
+                        .notifications = config.notifications,
+                        .notification_visible = if (notifications) |*service| service.visible() else false,
+                        .wallpaper = wallpaper != null,
+                        .wallpaper_outputs = if (wallpaper) |*service| service.count() else 0,
+                        .tray = config.tray,
+                        .tray_items = if (tray) |*service| service.count() else 0,
+                        .video_users = 0, // Retained for resident/v1 clients.
+                        .native_ui_users = ui_owner.native_users,
+                    }, .{}, &writer);
+                    try writer.writeByte('\n');
+                    control.reply(writer.buffered());
                 },
             }
         }
@@ -196,43 +215,48 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                     rotating = false;
                 }
             }
-        } else wallpaper_ready = false;
-        if (pump(&current)) more = true;
+        }
+        const picker_more = pump(&current);
         if (notifications) |*service| {
-            try service.expire(now(init.io));
-            try service.nativeTurn();
+            // Picker startup and focus fences can dispatch events for the banner.
+            if (try service.nativeTurn(now(init.io))) notification_ready = true;
         }
         const time = now(init.io);
-        var timeout: ?u64 = if (more) 0 else null;
+        var timeout: ?u64 = if (notification_ready or tray_ready or picker_more) 0 else null;
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
         if (control.deadline) |end| shorten(&timeout, end -| time);
         if (current) |session| shorten(&timeout, session.view.waitTimeout());
-        var fds = [_]posix.pollfd{
-            pollFd(stop.fd),
-            pollFd(control.listener),
-            pollFd(control.client),
-            pollFd(if (notifications) |*service| try service.fd() else -1),
-            pollFd(if (tray) |*service| try service.fd() else -1),
-            if (wallpaper) |*service| service.pollFd() else pollFd(-1),
-            pollFd(ui_owner.nativeFd()),
-            pollFd(if (current) |session| session.view.tray_wake_fd else -1),
-        };
-        const ready = (try pollTurn(init.io, &fds, timeout)) orelse continue;
+        var fds = PollSet.init(.{
+            .stop = pollFd(stop.fd),
+            .listener = pollFd(control.listener),
+            .client = pollFd(control.client),
+            .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
+            .tray = pollFd(if (tray) |*service| try service.fd() else -1),
+            .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
+            .display = pollFd(ui_owner.nativeFd()),
+            .tray_worker = pollFd(if (current) |session| session.view.tray_wake_fd else -1),
+        });
+        const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;
         if (ready == 0) continue;
-        if (fds[0].revents != 0) {
+        if (fds.get(.stop).revents != 0) {
             try Stop.consume(init.io, stop.fd);
             if (notifications) |*service| try service.flush();
             return;
         }
-        control_ready = fds[1].revents != 0 or fds[2].revents != 0;
-        notification_ready = notification_ready or fds[3].revents != 0;
-        tray_ready = tray_ready or fds[4].revents != 0;
-        wallpaper_ready = fds[5].revents != 0;
-        if (fds[6].revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
+        control_ready = fds.get(.listener).revents != 0 or fds.get(.client).revents != 0;
+        notification_ready = notification_ready or fds.get(.notifications).revents != 0;
+        tray_ready = tray_ready or fds.get(.tray).revents != 0;
+        wallpaper_ready = fds.get(.wallpaper).revents != 0;
+        ui_owner.readNative(fds.get(.display).revents) catch |err| {
+            std.log.warn("native UI display failed: {s}", .{@errorName(err)});
             closePicker(&current, .dismiss);
             if (notifications) |*service| service.displayLost();
+        };
+        if (fds.get(.tray_worker).revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
+            std.log.warn("picker tray wake descriptor failed", .{});
+            closePicker(&current, .dismiss);
         }
     }
 }
@@ -294,9 +318,6 @@ fn due(deadline: ?u64, tick: u64) bool {
     return if (deadline) |end| tick >= end else false;
 }
 
-fn boolText(value: bool) []const u8 {
-    return if (value) "true" else "false";
-}
 fn now(io: std.Io) u64 {
     return @intCast(std.Io.Clock.awake.now(io).toMilliseconds());
 }
