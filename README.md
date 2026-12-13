@@ -65,9 +65,20 @@ Enable capture only in a trusted Snowman session with
 `features.clipboard_data_control` enabled. Use synthetic data for trials.
 The watcher ignores the initial seat0 selection and records only subsequent
 regular copies. This prevents a restart from re-importing expired or cleared
-history. It skips offers carrying a recognized sensitive marker, including
-the KDE password manager hint, before requesting any payload. It can still
-persist **unmarked secrets in plaintext**.
+history. A recognized marker anywhere in an offer skips the entire copy
+before requesting any data, including the hint itself. The watcher recognizes
+`x-kde-passwordManagerHint`, `application/x-kde-passwordManagerHint`,
+`application/x-keepassxc` and `application/x-clipboard-sensitive`. Matching
+ignores case and MIME parameters. This does not remove earlier copies.
+**Unmarked secrets can persist in plaintext**, including copies whose marker
+was lost in transit.
+
+Keep the trial off the live desktop. Snowman's private session lock rejects
+clipboard data control. Its ordinary selection tests cannot establish how
+a privileged watcher, history picker or restored selection behaves under
+lock. Wayspot has no independent lock signal. Replacing a restored copy
+stops its readers on source cancellation. Bytes already delivered or
+buffered in a pipe cannot be recalled.
 
 #### Resident capture
 
@@ -188,8 +199,8 @@ application. Wayspot never types into the focused window.
 The watcher serves the saved bytes after the picker exits. Repeated pastes
 do not change history order, pins or expiry. A new selection, clear or
 watcher shutdown ends ownership. A history deletion or expiry leaves an
-already restored selection available, just like a current copy. Neither
-startup nor unlock, source exit or clear triggers restoration. Primary
+already restored selection available, just like a current copy. Startup,
+source exit and clear never trigger restoration. Primary
 selection remains outside the trial.
 
 Restoration uses a private anonymous file on the history filesystem
@@ -274,7 +285,10 @@ Provide the matching source-built `SNOWMAN_SIM_CLIENT` to also exercise the
 window finder using real private Wayland keyboard and pointer events.
 When `wl-copy` and `wl-paste` are available, this gate also checks opt-in
 capture, ownership, limits, contention, idle cost and restart on the private
-seat. Its receipt records a skip if wl-clipboard is unavailable.
+seat. With `wl-copy --sensitive`, the gate checks the producer trace for
+zero requests across idle and restart, then checks that ordinary capture
+resumes. The receipt records skips for missing wl-clipboard or missing
+sensitive-copy support.
 
 The opt-in `zig build native-surface-live` gate exercises the candidate
 native SHM surface owner on a disposable single-output Snowman session. Set

@@ -852,17 +852,43 @@ def verify_clipboard():
         run(candidate, "picker", "dismiss")
         db.rollback()
     assert rows() == [(b"first",), (b"second",)]
-    last = publish("third")
+    # No independent payload reads here. The regular source must see a send
+    # from the watcher, so a silent or incompatible trace cannot pass.
+    copy = ["wl-copy", "--foreground", "--seat", "seat0", "--type", "text/plain"]
+    last = start([*copy, "third"], "copy-regular", debug=True)
     wait(lambda: rows() == [(b"second",), (b"third",)], "configured retention")
+    send = re.compile(r"(?:ext|zwlr)_data_control_source_v1[#@]\d+\.send\(")
+    assert send.search(log("copy-regular")), "no ordinary clipboard request"
+    help_text = run("wl-copy", "--help")
+    supports_sensitive = "--sensitive" in help_text.stdout + help_text.stderr
+    sensitive = {"skipped": "wl-copy lacks --sensitive"}
+    if supports_sensitive:
+        last = start([*copy, "--sensitive", "marked"], "copy-marked", debug=True)
+        wait(
+            lambda: "x-kde-passwordManagerHint"
+            in run("wl-paste", "--seat", "seat0", "--list-types").stdout.splitlines(),
+            "sensitive marker advertised",
+        )
     idle = sample([owner])
     assert idle["cpu_ticks_delta"] <= 1 and idle["threads"] == 2, idle
+    assert last.poll() is None and rows() == [(b"second",), (b"third",)]
     assert stop(owner) == 0
     again = start([candidate, "resident", config], "capture-restart")
     wait(lambda: status()["clipboard_state"] == "ready", "history lock released")
     assert rows() == [(b"second",), (b"third",)]
+    if supports_sensitive:
+        after = publish("fourth")
+        wait(lambda: rows() == [(b"third",), (b"fourth",)], "capture after sensitive offer")
+        assert last.wait(timeout=5) == 0
+        trace = log("copy-marked")
+        assert "x-kde-passwordManagerHint" in trace and ".cancelled(" in trace
+        assert not send.search(trace), "requested sensitive clipboard data"
+        sensitive = {"requests": 0, "retained": False, "replaced": True}
+        last = after
     assert stop(again) == 0
     stop(last)
     return {
+        "sensitive": sensitive,
         "background": True,
         "limits": True,
         "exclusive": True,

@@ -47,6 +47,8 @@ scope:
       scope: Snowman seat0 regular selection via ext-data-control v1
       storage: private SQLite directory with bounded age, count and payload bytes
       initial_selection: ignored
+      sensitive_offers: skip recognized markers before reading any representation
+      session_lock: unqualified with clipboard data control, synthetic trials only
       repeats: exact MIME and bytes, preserve first expiry and pin
       picker: on-demand /clipboard snapshot via resident directory or WAYSPOT_CLIPBOARD_DIR
       actions: [search previews, refresh, pin, unpin, confirm deletion, explicit restore]

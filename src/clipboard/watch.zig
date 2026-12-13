@@ -472,13 +472,21 @@ test "sensitive hint wins in either order and preferred format is stable" {
     try std.testing.expect(!offer.marked);
     offer.advertise("x-kde-passwordManagerHint");
     try std.testing.expect(offer.marked);
-    var marked: Offer = .{ .object = offer.object };
-    marked.advertise("X-KDE-passwordManagerHint ; charset=utf-8");
-    marked.advertise("text/plain");
-    try std.testing.expect(marked.marked);
+    for ([_][]const u8{
+        "X-KDE-passwordManagerHint ; charset=utf-8",
+        "application/x-kde-passwordManagerHint",
+        "application/x-keepassxc",
+        "application/x-clipboard-sensitive",
+    }) |marker| {
+        var marked: Offer = .{ .object = offer.object };
+        marked.advertise(marker);
+        marked.advertise("text/plain");
+        marked.advertise("image/png");
+        try std.testing.expect(marked.marked);
+    }
 }
 
-test "clipboard initial, marked and primary offers only send destroy, clear aborts ordinary read" {
+test "initial, marked and primary offers only send destroy, clear and marked replacement abort reads" {
     const testing = std.testing;
     var h = try History.open(":memory:", .{}, 0);
     defer h.deinit();
@@ -520,6 +528,30 @@ test "clipboard initial, marked and primary offers only send destroy, clear abor
     try self.onDevice(&conn, device, .{ .selection = .{ .id = null } });
     try testing.expect(self.transfer == null);
     try testing.expect(!self.initial_selection);
+    // A marked replacement must also abort an ordinary transfer that
+    // already spilled a full chunk and has a partial chunk in memory.
+    const sql = @import("sqlite");
+    for ([_]bool{ false, true }) |sensitive| {
+        const object: ext.DataControlOfferV1 = .{ .id = try conn.session.newId(&ext.DataControlOfferV1.interface, 1) };
+        try self.onDevice(&conn, device, .{ .data_offer = .{ .id = object } });
+        try self.onMime(&conn, object, .{ .offer = .{ .mime_type = "image/png" } });
+        if (sensitive) try self.onMime(&conn, object, .{ .offer = .{ .mime_type = "application/x-clipboard-sensitive" } });
+        try self.onDevice(&conn, device, .{ .selection = .{ .id = object } });
+        if (!sensitive) {
+            try h.begin(self.transfer.?.mime, 1);
+            self.transfer.?.started = true;
+            const partial: [65537]u8 = @splat(42);
+            try testing.expect(try h.append(&partial));
+            try testing.expectEqual(1, h.used);
+        }
+    }
+    try testing.expect(self.transfer == null);
+    try testing.expectEqual(0, h.used);
+    try testing.expectEqual(0, h.chunk[0]);
+    try testing.expect(sql.sqlite3_get_autocommit(h.db) != 0);
+    const rows = try History.prepare(h.db, "SELECT id FROM copies UNION ALL SELECT copy FROM chunks");
+    defer History.finalize(rows);
+    try testing.expectEqual(sql.SQLITE_DONE, sql.sqlite3_step(rows));
 }
 
 test "denied restore without compositor echo retires the source and never retries" {
