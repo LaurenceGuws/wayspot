@@ -161,6 +161,16 @@ fn respondError(self: *Self, name: []const u8) void {
 /// Advances one accept and one request packet using the monotonic millisecond tick.
 /// A returned command owns the reply until completion, expiry or disconnection.
 pub fn advance(self: *Self, now: u64) !?Command {
+    var bytes: [32]u8 = undefined;
+    const packet = try self.advancePacket(now, &bytes) orelse return null;
+    return std.meta.stringToEnum(Command, packet) orelse {
+        self.respondError("ControlRequestInvalid");
+        return null;
+    };
+}
+
+/// Share peer authentication and deadlines with the separate watcher endpoint.
+pub fn advancePacket(self: *Self, now: u64, bytes: *[32]u8) !?[]const u8 {
     std.debug.assert(self.listener >= 0);
     std.debug.assert((self.client >= 0) == (self.deadline != null));
     if (self.pending) std.debug.assert(self.client >= 0);
@@ -193,10 +203,9 @@ pub fn advance(self: *Self, now: u64) !?Command {
         else => return error.ControlAcceptFailed,
     }
     if (self.client < 0) return null;
-    var bytes: [32]u8 = undefined;
     const n = linux.recvfrom(
         self.client,
-        &bytes,
+        bytes,
         bytes.len,
         linux.MSG.DONTWAIT | linux.MSG.TRUNC,
         null,
@@ -218,13 +227,25 @@ pub fn advance(self: *Self, now: u64) !?Command {
         self.respondError("ControlRequestInvalid");
         return null;
     }
-    const command = std.meta.stringToEnum(Command, bytes[0..n]) orelse {
-        self.respondError("ControlRequestInvalid");
-        return null;
-    };
     self.pending = true;
     self.deadline = now + receipt_timeout_ms;
-    return command;
+    return bytes[0..n];
+}
+
+/// Start one same-user nonblocking call. The caller owns the receipt fd.
+pub fn beginCall(signature: []const u8, packet: []const u8) !i32 {
+    const addr = try address(signature);
+    const fd = try socket();
+    errdefer closeFd(fd);
+    switch (linux.errno(linux.connect(fd, &addr.value, addr.length))) {
+        .SUCCESS => {},
+        .CONNREFUSED, .NOENT => return error.ResidentUnavailable,
+        .AGAIN => return error.ControlBusy,
+        else => return error.ControlConnectFailed,
+    }
+    try authenticate(fd);
+    try send(fd, packet);
+    return fd;
 }
 
 /// Authenticates the server, sends one command and borrows one bounded receipt from buffer.
@@ -235,17 +256,8 @@ pub fn call(
     command: Command,
     buffer: *[capacity]u8,
 ) ![]const u8 {
-    const addr = try address(signature);
-    const fd = try socket();
+    const fd = try beginCall(signature, @tagName(command));
     defer closeFd(fd);
-    switch (linux.errno(linux.connect(fd, &addr.value, addr.length))) {
-        .SUCCESS => {},
-        .CONNREFUSED, .NOENT => return error.ResidentUnavailable,
-        .AGAIN => return error.ControlBusy,
-        else => return error.ControlConnectFailed,
-    }
-    try authenticate(fd);
-    try send(fd, @tagName(command));
     const started = std.Io.Clock.awake.now(io);
     while (true) {
         const elapsed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();

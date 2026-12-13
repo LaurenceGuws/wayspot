@@ -49,10 +49,11 @@ scope:
       initial_selection: ignored
       repeats: exact MIME and bytes, preserve first expiry and pin
       picker: on-demand /clipboard snapshot via WAYSPOT_CLIPBOARD_DIR
-      actions: [search previews, refresh, pin, unpin, confirm deletion]
+      actions: [search previews, refresh, pin, unpin, confirm deletion, explicit restore]
       ordering: pinned first, newest first within each group, ordinary entries evicted first
       pins: same age, count and payload limits
-      publication: none
+      publication: explicit picker action only, foreground watcher owns regular selection until replaced, cleared or stopped
+      restore: per-publication echo suppression, no automatic retry, no simulated paste
     apps:
       default: true
       purpose: discover, find, and open currently installed applications

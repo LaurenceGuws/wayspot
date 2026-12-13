@@ -4,6 +4,20 @@ const std = @import("std");
 const sql = @import("sqlite");
 const Self = @This();
 
+const Token = [16]u8;
+
+/// Identity includes the generation because SQLite can reuse deleted row IDs.
+pub const Key = struct {
+    id: i64,
+    token: Token,
+    pinned: bool,
+
+    /// Compare the exact entry seen by the user.
+    pub fn same(a: Key, b: Key) bool {
+        return a.id == b.id and a.pinned == b.pinned and std.mem.eql(u8, &a.token, &b.token);
+    }
+};
+
 /// Limits count complete retained payloads. SQLite pages and journals are additional.
 pub const Limits = struct {
     total_bytes: i64 = 2 * 1024 * 1024 * 1024,

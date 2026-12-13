@@ -132,10 +132,34 @@ from its own startup environment.
   Refresh after a conflict or storage error to see the current state.
 - Click **Apps** to go back. Escape dismisses the picker.
 
-Browsing, pinning and deleting never set or clear the active selection.
-The watcher never republishes on startup, app exit or clear. Restoration
-requires an explicit action and remains outside this trial, along with
-primary selection history.
+#### Restore a copy
+
+With the watcher running in the same Wayland session and using the same
+absolute directory spelling, click **Restore** or press Enter on a selected
+copy. While a delete confirmation is visible, Enter confirms deletion.
+Clicking preview text only selects the row. The picker closes after the
+watcher observes its own regular selection. Paste normally in the target
+application. Wayspot never types into the focused window.
+
+The watcher serves the saved bytes after the picker exits. Repeated pastes
+do not change history order, pins or expiry. A new selection, clear or
+watcher shutdown ends ownership. A history deletion or expiry leaves an
+already restored selection available, just like a current copy. Neither
+startup nor unlock, source exit or clear triggers restoration. Primary
+selection remains outside the trial.
+
+Restoration uses a private anonymous file on the history filesystem
+(Linux O_TMPFILE). Allow space for one copy, plus the current selection
+while switching. Only a bounded chunk is read at a time. Up to eight
+simultaneous readers have independent positions and 30 seconds each.
+The source offers its original MIME type, equivalent text labels for
+explicit UTF-8, and a one-use marker to recognize its own offer.
+
+If the watcher is missing, busy, or cannot verify the row, refresh history
+before trying again. Closing the picker drops an unfinished request.
+A request already sent to the compositor cannot be recalled. If the
+receipt was lost, check the active clipboard before choosing Restore again.
+There is no automatic retry.
 
 ### Unified resident
 

@@ -56,9 +56,14 @@ pub fn open(init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool) !*Se
 fn prepare(self: *Self, init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool) !void {
     self.discovery = try desktop_files.discover(init.gpa, init.io, init.environ_map);
     self.process = init;
+    const directory = init.environ_map.get("WAYSPOT_CLIPBOARD_DIR");
     self.state = .{
         .allocator = init.gpa,
-        .clipboard_dir = init.environ_map.get("WAYSPOT_CLIPBOARD_DIR"),
+        .clipboard_dir = directory,
+        .restore_target = if (directory) |dir| blk: {
+            const address = @import("../clipboard/restore.zig").endpoint(init, dir) catch break :blk null;
+            break :blk .{ .address = address, .io = init.io };
+        } else null,
         .self_pid = @intCast(std.os.linux.getpid()),
         .window_backend = navigator.backendForSession(init.environ_map.get("XDG_SESSION_DESKTOP")),
         .applications = self.discovery.list.slice(),

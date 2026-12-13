@@ -1,4 +1,4 @@
-//! Explicit foreground clipboard history trial. No publication, primary selection,
+//! Explicit foreground clipboard history trial. Explicit restore only. No primary selection,
 //! UI connection, or access to any seat other than Snowman's seat0.
 const std = @import("std");
 const linux = std.os.linux;
@@ -7,12 +7,15 @@ const wl = @import("wayland-protocols").wl;
 const ext = @import("wayland-protocols").ext;
 const Stop = @import("../stop.zig");
 const History = @import("history.zig");
+const Control = @import("../control.zig");
+const Restore = @import("restore.zig");
 const Self = @This();
 
 const Offer = struct {
     object: ext.DataControlOfferV1,
     mime: ?[:0]const u8 = null,
     marked: bool = false,
+    own: bool = false,
 
     fn advertise(self: *Offer, name: []const u8) void {
         const kind = std.mem.trim(u8, name[0 .. std.mem.indexOfScalar(u8, name, ';') orelse name.len], " \t");
@@ -40,6 +43,12 @@ transfer: ?struct {
     started: bool = false,
 } = null,
 initial_selection: bool = true,
+selection_at: u64 = 0,
+device: ?ext.DataControlDeviceV1 = null,
+control: Control = .{},
+staging: ?Restore = null,
+active: ?Restore = null,
+fence: ?wl.Callback = null,
 storage_failures: u64 = 0,
 discovered: bool = false,
 
@@ -90,12 +99,16 @@ fn onSync(self: *Self, conn: *Connection, _: wl.Callback, _: wl.Callback.Event) 
         return conn.setListener(sync, self, onSync);
     }
     const device = try manager.getDataDevice(&conn.session, self.selected orelse return error.ClipboardSeatMissing);
+    self.device = device;
     try conn.setListener(device, self, onDevice);
 }
 
 fn onMime(self: *Self, _: *Connection, offer: ext.DataControlOfferV1, event: ext.DataControlOfferV1.Event) !void {
     if (self.pending == null or self.pending.?.object.id != offer.id) return error.ClipboardOfferOrder;
-    self.pending.?.advertise(event.offer.mime_type);
+    const mime = event.offer.mime_type;
+    if ((self.staging != null and std.mem.eql(u8, mime, &self.staging.?.marker)) or
+        (self.active != null and std.mem.eql(u8, mime, &self.active.?.marker))) self.pending.?.own = true;
+    self.pending.?.advertise(mime);
 }
 
 fn onDevice(self: *Self, conn: *Connection, _: ext.DataControlDeviceV1, event: ext.DataControlDeviceV1.Event) !void {
@@ -111,6 +124,10 @@ fn onDevice(self: *Self, conn: *Connection, _: ext.DataControlDeviceV1, event: e
             // The first event reports state at bind, even if empty. A restart
             // must never capture a stale, expired or deliberately removed copy.
             self.initial_selection = false;
+            self.selection_at = self.tick();
+            // Any newer selection, including a clear, supersedes unfinished staging.
+            if (self.staging != null and self.staging.?.source == null) self.discardStage();
+            if (self.staging != null and self.pending != null and self.pending.?.own) self.staging.?.observed = true;
             try self.abort();
             break :blk s.id orelse return;
         },
@@ -120,7 +137,7 @@ fn onDevice(self: *Self, conn: *Connection, _: ext.DataControlDeviceV1, event: e
     self.pending = null;
     if (object.id != offer.object.id) return error.ClipboardOfferOrder;
     try conn.clearListener(object);
-    if (event == .selection and !initial and !offer.marked and offer.mime != null) {
+    if (event == .selection and !initial and !offer.own and !offer.marked and offer.mime != null) {
         const mime = offer.mime.?;
         var fds: [2]i32 = undefined;
         if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.ClipboardPipe;
@@ -194,6 +211,88 @@ fn readReady(self: *Self) !void {
     };
 }
 
+fn tick(self: *const Self) u64 {
+    return @intCast(std.Io.Clock.awake.now(self.io).toMilliseconds());
+}
+
+fn discardStage(self: *Self) void {
+    if (self.staging) |*stage| {
+        std.debug.assert(stage.source == null);
+        stage.deinit();
+        self.staging = null;
+    }
+    self.fence = null;
+    self.control.reject(error.RestoreRefused);
+}
+
+fn onSource(self: *Self, conn: *Connection, source: ext.DataControlSourceV1, event: ext.DataControlSourceV1.Event) !void {
+    const slot = if (self.active != null and self.active.?.source.?.id == source.id) &self.active else &self.staging;
+    const payload = if (slot.*) |*held| held else {
+        if (event == .send) Restore.closeFd(event.send.fd);
+        return error.UnexpectedSource;
+    };
+    std.debug.assert(payload.source.?.id == source.id);
+    switch (event) {
+        .send => |request| payload.send(request.fd, request.mime_type, self.tick()),
+        .cancelled => {
+            try conn.clearListener(source);
+            try source.destroy(&conn.session);
+            payload.deinit();
+            slot.* = null;
+            if (slot == &self.staging) self.discardStage();
+        },
+    }
+}
+
+fn syncRestore(self: *Self, conn: *Connection) !void {
+    const callback = try (wl.Display{ .id = .display }).sync(&conn.session);
+    self.fence = callback;
+    try conn.setListener(callback, self, onRestoreSync);
+}
+
+// The first round trip drains earlier selection changes before set_selection.
+// The second bounds denial (including lock) and requires the exact echo.
+fn onRestoreSync(self: *Self, conn: *Connection, callback: wl.Callback, _: wl.Callback.Event) !void {
+    if (self.fence == null or self.fence.?.id != callback.id) return;
+    self.fence = null;
+    const stage = &self.staging.?;
+    if (stage.source) |source| {
+        if (!stage.observed or self.active != null) {
+            try conn.clearListener(source);
+            try source.destroy(&conn.session);
+            stage.source = null;
+            return self.discardStage();
+        }
+        self.active = stage.*;
+        self.staging = null;
+        self.control.reply("ok\n");
+        return;
+    }
+    stage.validate(self.history.db) catch return self.discardStage();
+    if (!self.control.pending or self.tick() >= stage.deadline) return self.discardStage();
+    var client = [_]std.posix.pollfd{.{ .fd = self.control.client, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&client, 0) != 0) return self.discardStage();
+    const source = try self.manager.?.createDataSource(&conn.session);
+    stage.source = source;
+    try conn.setListener(source, self, onSource);
+    try stage.advertise(&conn.session);
+    try self.device.?.setSelection(&conn.session, source);
+    try self.syncRestore(conn);
+}
+
+fn command(self: *Self, directory: i32) !void {
+    var request: [32]u8 = undefined;
+    const now = self.tick();
+    if (try self.control.advancePacket(now, &request)) |packet| {
+        if (self.initial_selection or self.transfer != null or self.staging != null) return self.control.reject(error.ClipboardBusy);
+        self.staging = Restore.open(self.history, directory, packet, now, self.selection_at) catch |err| {
+            if (err == error.ClipboardChanged) return self.control.reject(error.ClipboardChanged);
+            return self.control.reject(error.RestoreRefused);
+        };
+    }
+    if (!self.control.pending and self.staging != null and self.staging.?.source == null) self.discardStage();
+}
+
 /// Explicit opt-in. The caller must supply an existing owner-only directory.
 pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !void {
     const limits = try std.json.parseFromSlice(History.Limits, init.gpa, options, .{});
@@ -221,6 +320,10 @@ pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !
     var history = try History.open(path, limits.value, std.Io.Clock.real.now(init.io).toSeconds());
     defer history.deinit();
     var self: Self = .{ .io = init.io, .history = &history };
+    self.control = try Control.open(&(try Restore.endpoint(init, directory)));
+    defer self.control.deinit();
+    defer if (self.staging) |*stage| stage.deinit();
+    defer if (self.active) |*payload| payload.deinit();
     defer if (self.transfer) |transfer| transfer.reader.close(init.io);
     const display: wl.Display = .{ .id = .display };
     const registry = try display.getRegistry(&conn.session);
@@ -233,7 +336,7 @@ pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !
         if (self.transfer) |t| {
             if (now >= t.deadline) try self.abort();
         }
-        if (self.transfer == null and now >= prune_at) {
+        if (self.transfer == null and self.staging == null and now >= prune_at) {
             history.prune(std.Io.Clock.real.now(init.io).toSeconds()) catch |err| {
                 self.storageFailure(@errorName(err));
                 prune_at = now + 60_000;
@@ -241,13 +344,26 @@ pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !
             };
             prune_at = self.nextPrune(now);
         }
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = stop.fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = conn.fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (self.transfer) |t| t.reader.handle else -1, .events = std.posix.POLL.IN, .revents = 0 },
-        };
-        const wake = if (self.transfer) |t| t.deadline else prune_at;
-        if (try std.posix.poll(&fds, @intCast(wake - now)) == 0) continue;
+        const at: u64 = @intCast(now);
+        var wake: u64 = @intCast(if (self.transfer) |t| t.deadline else @max(now, prune_at));
+        if (self.control.deadline) |deadline| wake = @min(wake, deadline);
+        if (self.staging) |*stage| {
+            if (stage.source == null and (!self.control.pending or at >= stage.deadline)) {
+                self.discardStage();
+                continue;
+            }
+            wake = if (stage.chunks != null) at else self.control.deadline orelse at + 30_000;
+        }
+        var fds: [5 + Restore.capacity]std.posix.pollfd = @splat(.{ .fd = -1, .events = std.posix.POLL.IN, .revents = 0 });
+        fds[0].fd = stop.fd;
+        fds[1].fd = conn.fd;
+        fds[2].fd = if (self.transfer) |t| t.reader.handle else -1;
+        fds[3].fd = self.control.listener;
+        fds[4].fd = self.control.client;
+        if (self.active) |*payload| payload.prepare(fds[5..], &wake, at);
+        // zig-audit: acknowledge discard
+        // reason: A timeout can advance staging too. Each owner checks its own revents and deadline.
+        _ = try std.posix.poll(&fds, @intCast(wake -| at));
         if (fds[0].revents != 0) return Stop.consume(init.io, stop.fd);
         if (fds[1].revents != 0) {
             try conn.read();
@@ -255,6 +371,19 @@ pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !
             // reason: Listeners handle all effects. Never apply old pipe readiness to a replacement fd.
             _ = try conn.dispatchPending();
             continue;
+        }
+        if (self.active) |*payload| payload.pump(fds[5..]);
+        if (fds[3].revents != 0 or fds[4].revents != 0 or (self.control.deadline != null and self.tick() >= self.control.deadline.?)) {
+            try self.command(dir.handle);
+        }
+        if (self.staging) |*stage| {
+            if (stage.chunks != null) {
+                const complete = stage.step() catch {
+                    self.discardStage();
+                    continue;
+                };
+                if (complete) try self.syncRestore(&conn);
+            }
         }
         if (fds[2].revents != 0) {
             try self.readReady();
@@ -316,4 +445,46 @@ test "clipboard initial, marked and primary offers only send destroy, clear abor
     try self.onDevice(&conn, device, .{ .selection = .{ .id = null } });
     try testing.expect(self.transfer == null);
     try testing.expect(!self.initial_selection);
+}
+
+test "denied restore without compositor echo retires the source and never retries" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var h = try History.open(":memory:", .{}, 0);
+    defer h.deinit();
+    try History.exec(h.db,
+        \\INSERT INTO copies(id,created,mime,bytes,token) VALUES(1,unixepoch(),'image/png',3,zeroblob(16));
+        \\INSERT INTO chunks VALUES(1,0,x'616263');
+    );
+    var fds: [2]i32 = undefined;
+    try t.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
+    defer Restore.closeFd(fds[1]);
+    var conn = Connection.fromFd(t.allocator, t.io, fds[0]) catch |err| {
+        Restore.closeFd(fds[0]);
+        return err;
+    };
+    defer conn.deinit();
+    var self: Self = .{ .io = t.io, .history = &h };
+    const key: History.Key = .{ .id = 1, .pinned = false, .token = @splat(0) };
+    const request = Restore.packet(key, 10);
+    self.staging = try Restore.open(&h, dir.dir.handle, &request, 10, 0);
+    defer if (self.staging) |*stage| stage.deinit();
+    try t.expect(!try self.staging.?.step());
+    try t.expect(try self.staging.?.step());
+    const file = self.staging.?.file;
+    const source: ext.DataControlSourceV1 = .{ .id = try conn.session.newId(&ext.DataControlSourceV1.interface, 1) };
+    self.staging.?.source = source;
+    try conn.setListener(source, &self, onSource);
+    const callback: wl.Callback = .{ .id = try conn.session.newId(&wl.Callback.interface, 1) };
+    self.fence = callback;
+    try self.onRestoreSync(&conn, callback, .{ .done = .{ .callback_data = 0 } });
+    try t.expect(self.active == null and self.staging == null and self.fence == null);
+    try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(file, linux.F.GETFD, 0)));
+    try conn.flush();
+    var buf: [64]u8 = undefined;
+    try t.expectEqual(8, linux.recvfrom(fds[1], &buf, buf.len, linux.MSG.DONTWAIT, null, null));
+    const header = @import("wayland-wire").wire.Header.decode(buf[0..8]);
+    try t.expectEqual(source.id, header.object);
+    try t.expectEqual(1, header.opcode);
 }

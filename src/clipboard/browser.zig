@@ -12,19 +12,10 @@ const heap = std.heap.page_allocator;
 const max_entries = 4096;
 const max_png = 16 * 1024 * 1024;
 const max_visible = 14;
-const Token = [16]u8;
-
-/// Identity includes the generation because SQLite can reuse deleted row IDs.
-pub const Key = struct {
-    id: i64,
-    token: Token,
-    pinned: bool,
-
-    /// Compare the exact entry seen by the user.
-    pub fn same(a: Key, b: Key) bool {
-        return a.id == b.id and a.pinned == b.pinned and std.mem.eql(u8, &a.token, &b.token);
-    }
-};
+const Restore = @import("restore.zig");
+const Control = @import("../control.zig");
+/// Identity shared by the displayed row and the watcher.
+pub const Key = history.Key;
 
 /// Visible history metadata and a single-line, bounded UTF-8 prefix.
 pub const Entry = struct {
@@ -308,14 +299,19 @@ pub const Row = struct {
     confirm: bool,
 };
 
+/// The session supplies only a precomputed address and its monotonic clock.
+pub const Target = struct { address: [32]u8, io: std.Io };
 directory: ?[]const u8 = null,
+target: ?Target = null,
+receipt: i32 = -1,
+deadline: u64 = 0,
 pending: ?*Job = null,
 listing: ?*Job = null,
 images: ?*Job = null,
 matches: [max_entries]u16 = undefined,
 count: usize = 0,
 confirm: ?Key = null,
-status: enum { disabled, loading, ready, busy, changed, unavailable } = .disabled,
+status: enum { disabled, loading, ready, busy, changed, unavailable, restoring, restored, refused } = .disabled,
 
 fn abandon(job: ?*Job) void {
     if (job) |j| {
@@ -329,16 +325,22 @@ pub fn deinit(self: *Self) void {
     abandon(self.pending);
     abandon(self.listing);
     abandon(self.images);
-    self.* = .{ .directory = self.directory };
+    if (self.receipt >= 0) Restore.closeFd(self.receipt);
+    self.* = .{ .directory = self.directory, .target = self.target };
 }
 
 /// Only the currently pending job needs a wake in either picker loop.
 pub fn fd(self: *const Self) i32 {
-    return if (self.pending) |job| job.fd else -1;
+    return if (self.pending) |job| job.fd else self.receipt;
 }
 
 /// Completion is published before the eventfd signal.
 pub fn ready(self: *const Self) bool {
+    if (self.receipt >= 0) {
+        if (std.Io.Clock.awake.now(self.target.?.io).toMilliseconds() >= self.deadline) return true;
+        var fds = [_]std.posix.pollfd{.{ .fd = self.receipt, .events = std.posix.POLL.IN, .revents = 0 }};
+        return (std.posix.poll(&fds, 0) catch return true) != 0;
+    }
     return if (self.pending) |job| job.ready.load(.acquire) else false;
 }
 
@@ -359,6 +361,7 @@ fn submit(self: *Self, job: *Job) void {
 
 /// A user action may supersede thumbnail work. Never replay an edit on contention.
 pub fn submitRequest(self: *Self, action: Request) void {
+    if (self.receipt >= 0) return;
     const dir = self.directory orelse return;
     if (self.pending) |job| {
         if (job.request != .pictures) return;
@@ -373,6 +376,19 @@ pub fn submitRequest(self: *Self, action: Request) void {
         return;
     };
     self.submit(job);
+}
+
+/// No database read or blocking wait on the picker thread. Closing the picker
+/// closes the request, allowing the watcher to discard unfinished staging.
+pub fn restore(self: *Self, key: Key) void {
+    if (self.status != .ready or self.confirm != null) return;
+    self.deinit();
+    self.status = .refused;
+    const target = self.target orelse return;
+    const now: u64 = @intCast(std.Io.Clock.awake.now(target.io).toMilliseconds());
+    self.receipt = Control.beginCall(&target.address, &Restore.packet(key, now)) catch return;
+    self.deadline = now + 30_000;
+    self.status = .restoring;
 }
 
 /// Filter the immutable metadata in memory. No disk access per keystroke.
@@ -410,6 +426,15 @@ pub fn row(self: *const Self, index: usize) ?Row {
 /// Take ownership of completed results, returning whether the row positions changed.
 pub fn receive(self: *Self, term: []const u8) bool {
     if (!self.ready()) return false;
+    if (self.receipt >= 0) {
+        var buffer: [128]u8 = undefined;
+        const n = linux.recvfrom(self.receipt, &buffer, buffer.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
+        Restore.closeFd(self.receipt);
+        self.receipt = -1;
+        const reply = if (n <= buffer.len) buffer[0..n] else "";
+        self.status = if (std.mem.eql(u8, reply, "ok\n")) .restored else if (std.mem.eql(u8, reply, "error:ClipboardChanged\n")) .changed else .refused;
+        return true;
+    }
     const job = self.pending.?;
     self.pending = null;
     if (job.request == .pictures) {

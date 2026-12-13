@@ -241,7 +241,7 @@ pub const Event = union(enum) {
     clipboard_refresh,
     clipboard_pin,
     clipboard_delete,
-    clipboard_button: struct { key: Clipboard.Key, action: enum { pin, remove, confirm } },
+    clipboard_button: struct { key: Clipboard.Key, action: enum { pin, remove, confirm, restore } },
     text: Text,
     edit: struct { commit: Text, preedit: Text, delete_before: u32, delete_after: u32, cursor_begin: i32 = -1, cursor_end: i32 = -1 },
     cancel_preedit,
@@ -448,6 +448,7 @@ pub const State = struct {
     allocator: std.mem.Allocator,
     self_pid: i64 = -1,
     clipboard_dir: ?[]const u8 = null,
+    restore_target: ?Clipboard.Target = null,
     window_backend: ?navigator.Backend = null,
     applications: []const apps.App,
     query: Query = .{},
@@ -467,6 +468,11 @@ pub const State = struct {
     /// Both picker loops wake only when the current background job completes.
     pub fn clipboardFd(state: *const State) i32 {
         return if (state.rows == .clipboard) state.rows.clipboard.fd() else -1;
+    }
+
+    /// Bound waits even when a watcher is suspended mid-request.
+    pub fn restoreDeadline(state: *const State) u64 {
+        return if (state.rows == .clipboard and state.rows.clipboard.receipt >= 0) state.rows.clipboard.deadline else std.math.maxInt(u64);
     }
 
     /// A completed fetch is adopted by advance, after queued input is handled.
@@ -528,7 +534,11 @@ pub const State = struct {
                     const target = browser.row(state.selected) orelse continue;
                     const key = target.entry.key;
                     if (event == .clipboard_button and !key.same(event.clipboard_button.key)) continue;
-                    if (event == .clipboard_pin or (event == .clipboard_button and event.clipboard_button.action == .pin)) {
+                    if (event == .clipboard_button and event.clipboard_button.action == .restore) {
+                        browser.restore(key);
+                        state.first = 0;
+                        state.selected = 0;
+                    } else if (event == .clipboard_pin or (event == .clipboard_button and event.clipboard_button.action == .pin)) {
                         browser.submitRequest(.{ .pin = key });
                     } else if (event == .clipboard_button and event.clipboard_button.action == .confirm) {
                         if (target.confirm) browser.submitRequest(.{ .remove = key });
@@ -622,6 +632,7 @@ pub const State = struct {
             const browser = state.rows.clipboard;
             if (browser.ready()) {
                 if (browser.receive(clipTerm(state.query.text()))) {
+                    if (browser.status == .restored) return .dismiss;
                     state.selected = 0;
                     state.first = 0;
                 }
@@ -665,7 +676,7 @@ pub const State = struct {
         if (state.finder == .applications and (std.mem.eql(u8, text, "/clipboard") or std.mem.startsWith(u8, text, "/clipboard "))) {
             if (state.rows != .clipboard) {
                 const browser = try state.allocator.create(Clipboard);
-                browser.* = .{ .directory = state.clipboard_dir };
+                browser.* = .{ .directory = state.clipboard_dir, .target = state.restore_target };
                 state.publishRows(.{ .clipboard = browser }, query);
                 browser.submitRequest(.list);
             } else {

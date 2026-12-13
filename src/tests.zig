@@ -11,6 +11,7 @@ test {
         @import("clipboard/history.zig"),
         @import("clipboard/browser.zig"),
         @import("clipboard/watch.zig"),
+        @import("clipboard/restore.zig"),
         @import("cmd.zig"),
         @import("control.zig"),
         @import("main.zig"),

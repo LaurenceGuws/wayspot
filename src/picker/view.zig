@@ -70,6 +70,7 @@ pub const Native = struct {
     clip_mode: bool = false,
     clip_rows: [picker.visible_row_capacity]?Clipboard.Key = @splat(null),
     drawn_confirm: ?Clipboard.Key = null,
+    drawn_selection: ?Clipboard.Key = null,
     pressed_control: ?picker.Event = null,
     native_display: ?*shm.Display = null,
     native_surface: ?*shm.Surface = null,
@@ -146,8 +147,10 @@ pub const Native = struct {
             xkb.XKB_KEY_F2 => return .clipboard_pin,
             xkb.XKB_KEY_F5 => return .clipboard_refresh,
             xkb.XKB_KEY_Delete => return .clipboard_delete,
-            xkb.XKB_KEY_Return, xkb.XKB_KEY_KP_Enter => if (native.drawn_confirm) |id|
-                return .{ .clipboard_button = .{ .key = id, .action = .confirm } },
+            xkb.XKB_KEY_Return, xkb.XKB_KEY_KP_Enter => {
+                if (native.drawn_confirm) |id| return .{ .clipboard_button = .{ .key = id, .action = .confirm } };
+                if (native.drawn_selection) |id| return .{ .clipboard_button = .{ .key = id, .action = .restore } };
+            },
             else => {},
         };
         return switch (key) {
@@ -197,6 +200,7 @@ pub const Native = struct {
         if (!native.clip_mode) return null;
         const row = pixels.results.at(x, y) orelse return null;
         const key = native.clip_rows[row] orelse return null;
+        if (x >= 484 and x < 560 and native.drawn_confirm == null) return .{ .clipboard_button = .{ .key = key, .action = .restore } };
         if (x >= 562 and x < 622) return .{ .clipboard_button = .{ .key = key, .action = .pin } };
         if (x >= 624 and x < 704) {
             const confirm = if (native.drawn_confirm) |id| key.same(id) else false;
@@ -386,6 +390,7 @@ pub const Native = struct {
         native.clip_mode = frame.table == .clipboard;
         native.clip_rows = @splat(null);
         native.drawn_confirm = null;
+        native.drawn_selection = null;
 
         var clock_bytes: [32]u8 = undefined;
         try native.drawToolbar(root, localClock(&clock_bytes) catch "--:--");
@@ -410,12 +415,15 @@ pub const Native = struct {
         } else frame.query;
         const query_caret = try native.drawQuery(root, frame, query);
         const results = try root.child(pixels.results.bounds);
-        if (frame.clipboard) |browser| try native.drawClipboardStatus(root, frame, browser);
+        if (frame.clipboard) |browser| {
+            native.drawn_confirm = browser.confirm;
+            try native.drawClipboardStatus(root, frame, browser);
+        }
         for (frame.rowSlice(), 0..) |row, index| {
             const cell = try results.child(pixels.results.row(index) orelse return error.PickerRowOutOfBounds);
             if (row == .clipboard) {
                 native.clip_rows[index] = row.clipboard.entry.key;
-                if (row.clipboard.confirm) native.drawn_confirm = row.clipboard.entry.key;
+                if (index == frame.selected_row) native.drawn_selection = row.clipboard.entry.key;
             }
             try native.drawRow(cell, row, index == frame.selected_row);
         }
@@ -479,6 +487,9 @@ pub const Native = struct {
             const message: []const u8 = switch (browser.status) {
                 .disabled => "Set WAYSPOT_CLIPBOARD_DIR to your private history directory.",
                 .loading, .busy => "Loading clipboard history…",
+                .restoring => "Restoring selection…",
+                .restored => "Restored",
+                .refused => "Restore unconfirmed. Check the watcher and refresh history.",
                 .changed => "This copy changed. Refresh to see the latest history.",
                 .unavailable => "History unavailable. Check the watcher or refresh to retry.",
                 .ready => if (frame.query.len > "/clipboard ".len) "No matching previews" else "No copies in history yet",
@@ -488,7 +499,7 @@ pub const Native = struct {
         if (frame.query.len <= "/clipboard ".len and frame.preedit.len == 0) {
             var buf: [72]u8 = undefined;
             const hint: []const u8 = if (browser.confirm != null) "Enter to delete   ·   Esc to cancel" else if (browser.status == .busy) "Saving…" else if (browser.status == .loading) "Loading…" else if (browser.status == .ready)
-                try std.fmt.bufPrint(&buf, "Search previews   ·   {d}{s}   ·   F2 pin   ·   Del remove", .{ frame.total_count, if (browser.truncated()) "+" else "" })
+                try std.fmt.bufPrint(&buf, "{d}{s}   ·   Enter restore   ·   F2 pin   ·   Del remove", .{ frame.total_count, if (browser.truncated()) "+" else "" })
             else
                 "";
             try painter.draw(root, hint, muted, 286, 54);
@@ -516,7 +527,7 @@ pub const Native = struct {
             try cell.fillRect(.{ .x = 10, .y = 3, .width = 22, .height = 22 }, .{ .red = 46, .green = 63, .blue = 80 });
             try painter.draw(cell, if (entry.image) "P" else "T", .{ .red = 142, .green = 202, .blue = 232 }, 16, 4);
         }
-        const title = try cell.child(.{ .x = 42, .y = 0, .width = 366, .height = 28 });
+        const title = try cell.child(.{ .x = 42, .y = 0, .width = 288, .height = 28 });
         try painter.draw(title, displayText(entry.title()), color, 0, 5);
         var size_buf: [32]u8 = undefined;
         const size = if (entry.bytes >= 1024 * 1024)
@@ -526,8 +537,9 @@ pub const Native = struct {
         else
             try std.fmt.bufPrint(&size_buf, "{d} B", .{entry.bytes});
         var age_buf: [32]u8 = undefined;
-        try painter.draw(try cell.child(.{ .x = 416, .y = 0, .width = 82, .height = 28 }), size, secondary, 0, 5);
-        try painter.draw(try cell.child(.{ .x = 500, .y = 0, .width = 51, .height = 28 }), try Clipboard.age(entry, &age_buf), secondary, 0, 5);
+        try painter.draw(try cell.child(.{ .x = 340, .y = 0, .width = 82, .height = 28 }), size, secondary, 0, 5);
+        try painter.draw(try cell.child(.{ .x = 424, .y = 0, .width = 50, .height = 28 }), try Clipboard.age(entry, &age_buf), secondary, 0, 5);
+        if (native.drawn_confirm == null and !item.confirm) try painter.draw(cell, "Restore", if (selected) .{ .red = 148, .green = 202, .blue = 247 } else secondary, 480, 5);
         try painter.draw(cell, if (entry.key.pinned) "Unpin" else "Pin", if (entry.key.pinned) gold else secondary, 560, 5);
         if (item.confirm) try cell.fillRect(.{ .x = 616, .y = 1, .width = 80, .height = 26 }, .{ .red = 130, .green = 48, .blue = 64 });
         try painter.draw(cell, if (item.confirm) "Confirm" else "Delete", if (selected) .{ .red = 255, .green = 194, .blue = 194 } else secondary, 623, 5);
@@ -616,7 +628,8 @@ pub const Native = struct {
     pub fn waitTimeout(native: *const Native) u64 {
         if (native.native_surface.?.drawBlocker() == null) return 0;
         const now = std.Io.Clock.awake.now(native.io);
-        const timer = native.timerDeadline() -| @as(u64, @intCast(now.toMilliseconds()));
+        const restore = if (native.model) |model| model.restoreDeadline() else std.math.maxInt(u64);
+        const timer = @min(native.timerDeadline(), restore) -| @as(u64, @intCast(now.toMilliseconds()));
         const deadline = native.native_display.?.input.repeatDeadline() orelse return timer;
         const delta = @max(0, now.durationTo(deadline).toNanoseconds());
         const repeat: u64 = @intCast(@divTrunc(delta + std.time.ns_per_ms - 1, std.time.ns_per_ms));
@@ -2167,6 +2180,11 @@ test "clipboard controls require a matching rendered key and a separate confirm"
     try std.testing.expectEqual(picker.Event.enter, view.keyAction(xkb.XKB_KEY_Return));
     try std.testing.expectEqual(picker.Event{ .hover = 0 }, view.buttonDown(button_left, 650, 100));
     try std.testing.expectEqual(picker.Event{ .clipboard_button = .{ .key = key, .action = .remove } }, view.buttonUp(button_left, 650, 100));
+    view.drawn_selection = key;
+    const restore_event = picker.Event{ .clipboard_button = .{ .key = key, .action = .restore } };
+    try std.testing.expectEqual(restore_event, view.keyAction(xkb.XKB_KEY_Return));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, view.buttonDown(button_left, 511, 100));
+    try std.testing.expectEqual(restore_event, view.buttonUp(button_left, 511, 100));
     view.drawn_confirm = key;
     try std.testing.expectEqual(picker.Event{ .clipboard_button = .{ .key = key, .action = .confirm } }, view.keyAction(xkb.XKB_KEY_Return));
     try std.testing.expectEqual(picker.Event{ .hover = 0 }, view.buttonDown(button_left, 650, 100));

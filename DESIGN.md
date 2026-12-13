@@ -91,6 +91,23 @@ is a snapshot. Ignore it on every bind. Repeated copies change recency,
 preserving the pin and original expiry. A clear cancels any in-flight transfer.
 Only an explicit user action may ever restore a saved entry.
 
+The foreground watcher owns the regular selection after restoration.
+The picker sends a displayed row key and monotonic click time over a
+separate same-UID socket scoped to the display and private directory.
+A stale click, changed row, busy capture or disconnected requester cancels
+preparation. Stage into an anonymous file, checking chunk continuity,
+length and any stored fingerprint. Service Wayland between chunks and
+release SQLite before waiting for a compositor round trip. Recheck identity
+and expiry before issuing one set_selection. Count success only after the
+exact per-publication marker returns on the regular selection and the
+following sync completes. Never capture that echo. The protocol cannot
+make the final handoff conditional on the previous selection still being
+current. Do not replay a lost receipt or clear a replacement selection.
+
+Each source owns bounded independent nonblocking paste readers. Cancellation
+releases the readers and file. A published selection has its own lifetime
+independent of the saved row, its pin, and the picker.
+
 The clipboard picker opens an existing private history on demand. Pins
 precede ordinary copies and both groups obey expiry, count and byte limits.
 An edit checks the displayed identity, generation, pin state and age in
