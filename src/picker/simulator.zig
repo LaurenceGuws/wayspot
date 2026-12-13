@@ -3,7 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const apps = @import("../apps/catalog.zig");
-const notification = @import("../notifications/root.zig");
+const notification = @import("../notifications/history.zig");
 const navigator = @import("navigator.zig");
 const picker = @import("root.zig");
 

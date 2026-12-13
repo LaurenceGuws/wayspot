@@ -7,7 +7,7 @@ const cmd = @import("cmd.zig");
 const tray_watcher = @import("tray/watcher.zig");
 const desktop_files = @import("apps/desktop_files.zig");
 const launch = @import("apps/launch.zig");
-const notification = @import("notifications/root.zig");
+const notification = @import("notifications/history.zig");
 const navigator = @import("picker/navigator.zig");
 const picker = @import("picker/root.zig");
 const picker_view = @import("picker/view.zig");
@@ -244,7 +244,7 @@ fn runWallpaper(init: std.process.Init, root: []const u8) !void {
 }
 
 fn runNotifications(init: std.process.Init) !void {
-    try notification.run(
+    try @import("notifications/root.zig").run(
         init.gpa,
         init.io,
         init.environ_map.get("XDG_STATE_HOME"),

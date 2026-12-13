@@ -5,7 +5,7 @@ const shared_editor = @import("wattle_ui_editor");
 const grapheme_editor = @import("wattle_ui_grapheme_editor");
 const builtin = @import("builtin");
 const apps = @import("../apps/catalog.zig");
-const notification = @import("../notifications/root.zig");
+const notification = @import("../notifications/history.zig");
 const navigator = @import("navigator.zig");
 
 /// Maximum committed query bytes, excluding the terminating zero.

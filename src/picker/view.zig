@@ -1752,7 +1752,7 @@ test "result canvas preserves all four row forms and contains overflowing app la
     var app_name = "Canary notification".*;
     var summary = "Long summary λ WWWWWWWWWWWWWWWWWWWWWWWWWWWW".*;
     var body = "Body line WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\nnot painted".*;
-    const record: @import("../notifications/root.zig").Record = .{ .received_unix_seconds = 1, .history_id = 1, .storage = &.{}, .app_name = &app_name, .summary = &summary, .body = &body, .line_bytes = 0 };
+    const record: @import("../notifications/history.zig").Record = .{ .received_unix_seconds = 1, .history_id = 1, .storage = &.{}, .app_name = &app_name, .summary = &summary, .body = &body, .line_bytes = 0 };
     const window_row: picker.Row = .{ .window = .{ .window = &window, .app_index = 0, .workspace_position = .{ .ordinal = 2, .total = 5 } } };
     const row_set = [_]picker.Row{ .{ .table = .apps }, .{ .app = 0 }, window_row, .{ .notification = &record } };
     const rows = row_set ++ row_set ++ [_]picker.Row{ .{ .app = 1 }, .{ .table = .notifications } };
