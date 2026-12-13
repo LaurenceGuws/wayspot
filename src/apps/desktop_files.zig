@@ -1,6 +1,7 @@
 //! Reads bounded desktop files in deterministic XDG precedence order.
 
 const std = @import("std");
+const launch = @import("launch.zig");
 const apps = @import("catalog.zig");
 
 const file_capacity = apps.app_capacity;
@@ -14,8 +15,63 @@ const data_directories_capacity = root_capacity * std.Io.Dir.max_path_bytes;
 const path_environment_capacity = 64 * 1024;
 const terminal_capacity = 256;
 
+/// Owns the admitted applications and borrows HOME and TERMINAL from the environment.
+pub const Discovery = struct {
+    list: apps.List,
+    home: []const u8,
+    terminal: ?[]const u8,
+    file_count: usize,
+    report: Report,
+
+    /// Reports discovery decisions without retaining file contents.
+    pub fn log(self: *const Discovery) void {
+        const applications = &self.list;
+        std.log.info(
+            "desktop files={d} apps={d} malformed={d} duplicates={d} " ++
+                "unavailable_roots={d} unreadable={d} oversized={d}",
+            .{
+                self.file_count,
+                applications.count,
+                applications.report.malformed,
+                applications.report.duplicates,
+                self.report.roots_unavailable,
+                self.report.files_unreadable,
+                self.report.files_too_long,
+            },
+        );
+        for (std.enums.values(apps.Decision)) |decision| {
+            const count = applications.report.decisions[@backingInt(decision)];
+            if (count > 0) {
+                std.log.info("desktop decision={s} count={d}", .{ @tagName(decision), count });
+            }
+        }
+        for (std.enums.values(apps.Issue)) |issue| {
+            const count = applications.report.issues[@backingInt(issue)];
+            if (count > 0) std.log.info("desktop issue={s} count={d}", .{ @tagName(issue), count });
+        }
+    }
+};
+
+/// Rebuilds launchable applications for each command or summon. Only the list needs deinit.
+pub fn discover(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Discovery {
+    const home = env.get("HOME") orelse return error.HomeMissing;
+    var files = try collect(allocator, io, .{
+        .home = home,
+        .data_home = env.get("XDG_DATA_HOME"),
+        .data_dirs = env.get("XDG_DATA_DIRS"),
+    });
+    defer files.deinit();
+    var list = try apps.load(allocator, files.items.items, env.get("XDG_CURRENT_DESKTOP"));
+    errdefer list.deinit();
+    const path = env.get("PATH");
+    try applyTryExec(io, path, &list);
+    const terminal = try applyTerminal(io, path, env.get("TERMINAL"), &list);
+    try launch.apply(&list, terminal, home);
+    return .{ .list = list, .home = home, .terminal = terminal, .file_count = files.items.items.len, .report = files.report };
+}
+
 /// Borrows the original HOME and XDG data-directory environment for one discovery.
-pub const Environment = struct {
+const Environment = struct {
     home: ?[]const u8,
     data_home: ?[]const u8,
     data_dirs: ?[]const u8,
@@ -30,13 +86,13 @@ const Report = struct {
 };
 
 /// Files owns every desktop id and file byte slice in items.
-pub const Files = struct {
+const Files = struct {
     allocator: std.mem.Allocator,
     items: std.ArrayListUnmanaged(apps.DesktopFile) = .empty,
     report: Report = .{},
 
     /// Frees the owned file bytes and desktop ids, then invalidates this collection.
-    pub fn deinit(files: *Files) void {
+    fn deinit(files: *Files) void {
         for (files.items.items) |file| {
             files.allocator.free(file.id);
             files.allocator.free(file.bytes);
@@ -49,7 +105,7 @@ pub const Files = struct {
 /// Reads available XDG roots in precedence order, within the discovery bounds.
 /// Missing or inaccessible roots and unreadable candidates are counted.
 /// Traversal failure returns no partial collection.
-pub fn collect(
+fn collect(
     allocator: std.mem.Allocator,
     io: std.Io,
     environment: Environment,
@@ -69,7 +125,7 @@ pub fn collect(
 }
 
 /// Removes apps whose TryExec is not executable, after every check succeeds.
-pub fn applyTryExec(io: std.Io, path_environment: ?[]const u8, list: *apps.List) !void {
+fn applyTryExec(io: std.Io, path_environment: ?[]const u8, list: *apps.List) !void {
     const path = path_environment orelse "";
     if (path.len > path_environment_capacity) return error.PathEnvironmentTooLong;
 
@@ -86,7 +142,7 @@ pub fn applyTryExec(io: std.Io, path_environment: ?[]const u8, list: *apps.List)
 }
 
 /// Keeps terminal apps only when Wayspot can execute the configured terminal.
-pub fn applyTerminal(
+fn applyTerminal(
     io: std.Io,
     path_environment: ?[]const u8,
     terminal: ?[]const u8,
@@ -502,4 +558,38 @@ test "desktop discovery follows regular links and skips missing or special targe
     try std.testing.expectEqualStrings("regular.desktop", files.items.items[0].id);
     try std.testing.expectEqualStrings("desktop bytes", files.items.items[0].bytes);
     try std.testing.expectEqual(@as(usize, 4), files.report.files_unreadable);
+}
+
+test "each discovery owns a fresh catalogue and unwinds failed launch checks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDirPath(io, "applications");
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try fixture.dir.realPath(io, &buffer)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("XDG_DATA_DIRS", "");
+    try env.put("PATH", root);
+    const path = "applications/one.desktop";
+    const entry = "[Desktop Entry]\nType=Application\nExec=one\nName=";
+    try fixture.dir.writeFile(io, .{ .sub_path = path, .data = entry ++ "First\n" });
+    var first = try discover(allocator, io, &env);
+    defer first.list.deinit();
+    try std.testing.expectEqual(1, first.list.count);
+
+    try fixture.dir.writeFile(io, .{ .sub_path = path, .data = entry ++ "Second\nTryExec=absent\n" });
+    var second = try discover(allocator, io, &env);
+    defer second.list.deinit();
+    try std.testing.expectEqual(1, second.file_count);
+    try std.testing.expectEqual(0, second.list.count);
+    try std.testing.expectEqual(1, second.list.report.decisions[@backingInt(apps.Decision.unavailable_try_exec)]);
+    try std.testing.expectEqualStrings("First", first.list.slice()[0].name);
+
+    try fixture.dir.writeFile(io, .{ .sub_path = path, .data = entry ++ "Third\nTerminal=true\n" });
+    try env.put("TERMINAL", "unsupported");
+    try std.testing.expectError(error.TerminalUnsupported, discover(allocator, io, &env));
 }

@@ -82,7 +82,6 @@ pub const Native = struct {
     icon_count: usize = 0,
     clock_deadline: u64 = 0,
     initialized: bool = false,
-    text_started: bool = false,
     tray_enabled: bool = true,
     tray_wake_fd: std.posix.fd_t = -1,
     tray_threads_initialized: bool = false,
@@ -128,15 +127,9 @@ pub const Native = struct {
         if (native.native_surface.?.closed) return error.NativePickerClosed;
     }
 
-    /// Enables UTF-8 text events before the picker can wait for input.
-    pub fn startText(native: *Native) !void {
-        std.debug.assert(!native.text_started);
-        native.text_started = true;
-    }
-
     /// Waits on native readiness and bounded visible deadlines.
     pub fn read(native: *Native) !picker.Events {
-        std.debug.assert(native.text_started);
+        std.debug.assert(native.native_surface != null);
         return native.readShm();
     }
 
@@ -424,15 +417,8 @@ pub const Native = struct {
         }
     }
 
-    /// Stops text input; failure remains visible while later cleanup continues.
-    pub fn stopText(native: *Native) !void {
-        std.debug.assert(native.text_started);
-        native.text_started = false;
-    }
-
-    /// Retires the renderer and surface after text input has stopped.
+    /// Retires the tray worker, renderer and surface, including its input focus.
     pub fn destroy(native: *Native) void {
-        std.debug.assert(!native.text_started);
         if (native.tray_worker) |worker| {
             native.tray_stop.store(true, .release);
             worker.join();
@@ -471,7 +457,6 @@ pub const Native = struct {
     pub fn quit(native: *Native) void {
         std.debug.assert(native.initialized);
         std.debug.assert(native.renderer == null);
-        std.debug.assert(!native.text_started);
         // The tray worker is joined before its wake descriptor is retired.
         std.debug.assert(native.native_surface == null);
         native.ui_owner.releaseNative();

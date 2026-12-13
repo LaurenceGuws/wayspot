@@ -1003,7 +1003,15 @@ def verify_window_finder(resident):
         lambda: not status()["notification_visible"] and status()["video_users"] == 0,
         "launch banner retired",
     )
-    print("PASS: actual app inherited original EGL and session environment", flush=True)
+    # The standalone path must restore its own signal mask before direct spawn.
+    marker.unlink()
+    direct = start([candidate], "direct-launch", True)
+    wait(lambda: new_attach("direct-launch", "picker"), "standalone launch picker")
+    key("enter")
+    assert direct.wait(timeout=5) == 0
+    inherited = wait(lambda: json.loads(marker.read_text()), "standalone application")
+    assert inherited == launched, (inherited, launched)
+    print("PASS: direct and resident launches preserved environment and signal mask", flush=True)
     for q in (red, blue):
         q.stdin.write(b"exit\n")
         q.stdin.flush()
@@ -1023,6 +1031,7 @@ def verify_window_finder(resident):
         "stale_id_notification": True,
         "membership_preserved": True,
         "actual_launch_environment_preserved": True,
+        "standalone_launch_matches_resident": True,
     }
 
 
@@ -1312,12 +1321,19 @@ try:
     old_warm = sample([oldn, oldw, oldt])
     old_hold = notify("old hold during picker", ms=60000)
     timings_old = []
+    timings_candidate = []
+    pickers = (
+        (baseline, "old-picker", timings_old),
+        (candidate, "candidate-picker", timings_candidate),
+    )
     for i in range(5):
-        t = time.monotonic_ns()
-        q = start([baseline], f"old-picker-{i}", True)
-        wait(lambda: new_attach(f"old-picker-{i}", "picker"), "standalone picker")
-        timings_old.append((time.monotonic_ns() - t) / 1e6)
-        assert stop(q) == 0
+        for binary, prefix, timings in (pickers if i % 2 == 0 else reversed(pickers)):
+            label = f"{prefix}-{i}"
+            t = time.monotonic_ns()
+            q = start([binary], label, True)
+            wait(lambda: new_attach(label, "picker"), "standalone picker")
+            timings.append((time.monotonic_ns() - t) / 1e6)
+            assert stop(q) == 0
     close(old_hold)
     for q in (oldn, oldw, oldt):
         assert stop(q) == 0
@@ -1541,6 +1557,7 @@ try:
         "resident_cold": cold,
         "resident_warm": warm,
         "baseline_picker_first_attach_ms": timings_old,
+        "candidate_picker_first_attach_ms": timings_candidate,
         "resident_picker_command_ms": timings,
         "resident_picker_first_attach_ms": first_attach,
         "resident_picker_without_banner_ms": cold_summon,

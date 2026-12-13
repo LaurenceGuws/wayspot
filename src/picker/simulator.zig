@@ -88,14 +88,12 @@ const NavigatorFocusObservation = struct {
 const Step = union(enum) {
     init: Result,
     create: Result,
-    start_text: Result,
     wait: Wait,
     draw: Draw,
     read_history: HistoryRead,
     navigator_discovery: NavigatorDiscovery,
     navigator_focus: NavigatorFocus,
     navigator_focus_observation: NavigatorFocusObservation,
-    stop_text: Result,
     destroy,
     sync: Result,
     quit,
@@ -126,15 +124,6 @@ const Transcript = struct {
             else => return transcript.reject(),
         };
         if (result == .fail) return error.SimCreateFailed;
-    }
-
-    /// Consumes exactly one text-input activation result.
-    pub fn startText(transcript: *Transcript) !void {
-        const result = switch (transcript.next() orelse return transcript.reject()) {
-            .start_text => |result| result,
-            else => return transcript.reject(),
-        };
-        if (result == .fail) return error.SimStartTextFailed;
     }
 
     /// Consumes the next bounded event batch or expected read error.
@@ -322,15 +311,6 @@ const Transcript = struct {
         };
     }
 
-    /// Consumes the exact text-input retirement result.
-    pub fn stopText(transcript: *Transcript) !void {
-        const result = switch (transcript.next() orelse return transcript.reject()) {
-            .stop_text => |result| result,
-            else => return transcript.reject(),
-        };
-        if (result == .fail) return error.SimStopTextFailed;
-    }
-
     /// Records surface retirement even if an earlier operation failed.
     pub fn destroy(transcript: *Transcript) void {
         transcript.consume(.destroy);
@@ -423,15 +403,14 @@ fn simulateHistoryBackend(
     };
     defer if (transcript.retained) |*history| history.deinit(std.testing.allocator);
     if (steps.len > step_capacity) return error.TranscriptTooLong;
-    const result = picker.run(
-        &transcript,
-        &transcript,
-        &transcript,
-        transcript.backend,
-        std.testing.allocator,
-        999,
-        applications,
-    );
+    var state: picker.State = .{
+        .allocator = std.testing.allocator,
+        .self_pid = 999,
+        .window_backend = transcript.backend,
+        .applications = applications,
+    };
+    defer state.deinit();
+    const result = picker.run(&state, &transcript, &transcript, &transcript);
     try transcript.done();
     return result;
 }
@@ -445,16 +424,14 @@ const navigator_desktop_fixture =
     \\]
 ;
 
-test "text input starts before wait and cleanup is exact" {
+test "first frame precedes wait and cleanup is exact" {
     try simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .{ .text = try picker.Text.init("abc") } } },
         .{ .draw = .{ .query = "abc" } },
         .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     });
@@ -464,7 +441,6 @@ test "Tab lazily opens a global MRU window finder and exact Enter focuses select
     const prefix = [_]Step{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .tab } },
         .{ .navigator_discovery = .{} },
@@ -493,8 +469,7 @@ test "Tab lazily opens a global MRU window finder and exact Enter focuses select
         .{ .wait = .{ .event = .enter } },
     };
     const focus = [_]Step{ .{ .navigator_focus = .{ .stable_id = "0x3" } }, .{ .navigator_focus_observation = .{} } };
-    const cleanup = [_]Step{ .{ .stop_text = .ok }, .destroy };
-    const steps = prefix ++ cleanup ++ [_]Step{ .{ .sync = .ok }, .quit } ++ focus;
+    const steps = prefix ++ [_]Step{ .destroy, .{ .sync = .ok }, .quit } ++ focus;
     try simulate(&steps);
 }
 
@@ -502,7 +477,6 @@ test "typing in window finder filters windows instead of returning to applicatio
     const prefix = [_]Step{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .tab } },
         .{ .navigator_discovery = .{} },
@@ -526,8 +500,7 @@ test "typing in window finder filters windows instead of returning to applicatio
         .{ .wait = .{ .event = .enter } },
     };
     const focus = [_]Step{ .{ .navigator_focus = .{ .stable_id = "0x3" } }, .{ .navigator_focus_observation = .{} } };
-    const cleanup = [_]Step{ .{ .stop_text = .ok }, .destroy };
-    const steps = prefix ++ cleanup ++ [_]Step{ .{ .sync = .ok }, .quit } ++ focus;
+    const steps = prefix ++ [_]Step{ .destroy, .{ .sync = .ok }, .quit } ++ focus;
     try simulate(&steps);
 }
 
@@ -536,7 +509,6 @@ test "Tab toggles window finder back to a fresh application finder" {
     try std.testing.expectEqual(@as(?usize, null), try simulateApps(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "", .rows = .{ .apps = &.{0} } } },
         .{ .wait = .{ .event = .tab } },
         .{ .navigator_discovery = .{} },
@@ -557,7 +529,6 @@ test "Tab toggles window finder back to a fresh application finder" {
             .window_status = .ready,
         } },
         .{ .wait = .{ .event = .escape } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }, &applications));
@@ -568,7 +539,6 @@ test "Hyprland discovery failure leaves a bounded window mode and Tab recovers a
     try std.testing.expectEqual(@as(?usize, null), try simulateApps(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "", .rows = .{ .apps = &.{0} } } },
         .{ .wait = .{ .event = .tab } },
         .{ .navigator_discovery = .{ .result = .fail } },
@@ -585,7 +555,6 @@ test "Hyprland discovery failure leaves a bounded window mode and Tab recovers a
             .window_status = .unavailable,
         } },
         .{ .wait = .{ .event = .escape } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }, &applications));
@@ -596,7 +565,6 @@ test "malformed Hyprland client response is visible and recoverable" {
     try std.testing.expectEqual(@as(?usize, null), try simulateApps(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "", .rows = .{ .apps = &.{0} } } },
         .{ .wait = .{ .event = .tab } },
         .{ .navigator_discovery = .{ .bytes = "{}" } },
@@ -609,7 +577,6 @@ test "malformed Hyprland client response is visible and recoverable" {
         .{ .wait = .{ .event = .tab } },
         .{ .draw = .{ .query = "", .rows = .{ .apps = &.{0} }, .window_status = .unavailable } },
         .{ .wait = .{ .event = .escape } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }, &applications));
@@ -619,7 +586,6 @@ test "stale exact window focus never activates another target" {
     const prefix = [_]Step{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .tab } },
         .{ .navigator_discovery = .{} },
@@ -648,10 +614,9 @@ test "stale exact window focus never activates another target" {
         .{ .wait = .{ .event = .enter } },
     };
     const focus = [_]Step{ .{ .navigator_focus = .{ .stable_id = "0x3" } }, .{ .navigator_focus_observation = .{ .bytes = "{\"address\":\"0x2\"}" } } };
-    const cleanup = [_]Step{ .{ .stop_text = .ok }, .destroy };
-    const steps = prefix ++ cleanup ++ [_]Step{ .{ .sync = .ok }, .quit } ++ focus;
+    const steps = prefix ++ [_]Step{ .destroy, .{ .sync = .ok }, .quit } ++ focus;
     try std.testing.expectError(error.CompositorFocusMismatch, simulate(&steps));
-    const failed_sync = prefix ++ cleanup ++ [_]Step{ .{ .sync = .fail }, .quit };
+    const failed_sync = prefix ++ [_]Step{ .destroy, .{ .sync = .fail }, .quit };
     try std.testing.expectError(error.PickerDismissalSyncFailed, simulate(&failed_sync));
 }
 
@@ -659,9 +624,15 @@ const snowman_windows = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operat
 const snowman_seat = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"seat_get\",\"serial\":5,\"data\":{\"id\":1,\"kind\":\"shared\",\"focused_window\":null,\"recent_window_count\":1,\"recent_window_ids\":[42]}}";
 const snowman_applied = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_focus\",\"serial\":6,\"data\":{\"window_id\":42,\"policy\":\"greedy\",\"keyboard_focused\":true,\"pointer_focused\":true,\"status\":\"applied\"}}";
 const snowman_selection_prefix = [_]Step{
-    .{ .init = .ok },                  .{ .create = .ok },                                        .{ .start_text = .ok },                                         .{ .draw = .{ .query = "" } },
-    .{ .wait = .{ .event = .tab } },   .{ .navigator_discovery = .{ .bytes = snowman_windows } }, .{ .navigator_focus_observation = .{ .bytes = snowman_seat } }, .{ .draw = .{ .table = .windows, .query = "", .rows = .{ .windows = &.{.{ .stable_id = "42" }} }, .window_status = .ready } },
-    .{ .wait = .{ .event = .enter } }, .{ .stop_text = .ok },                                     .destroy,
+    .{ .init = .ok },
+    .{ .create = .ok },
+    .{ .draw = .{ .query = "" } },
+    .{ .wait = .{ .event = .tab } },
+    .{ .navigator_discovery = .{ .bytes = snowman_windows } },
+    .{ .navigator_focus_observation = .{ .bytes = snowman_seat } },
+    .{ .draw = .{ .table = .windows, .query = "", .rows = .{ .windows = &.{.{ .stable_id = "42" }} }, .window_status = .ready } },
+    .{ .wait = .{ .event = .enter } },
+    .destroy,
 };
 
 test "Snowman selects the exact window only after destruction, sync and display release" {
@@ -685,12 +656,10 @@ test "one pending event burst produces one final draw" {
     try simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .events = .{ .items = &.{ first, second } } } },
         .{ .draw = .{ .query = "ab" } },
         .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     });
@@ -705,32 +674,21 @@ test "each startup failure cleans only completed acquisitions" {
         .{ .create = .fail },
         .quit,
     }));
-    try std.testing.expectError(error.SimStartTextFailed, simulate(&.{
-        .{ .init = .ok },
-        .{ .create = .ok },
-        .{ .start_text = .fail },
-        .destroy,
-        .quit,
-    }));
 }
 
-test "wait and draw failures clean text surface and display" {
+test "wait and first draw failures retire the surface and display" {
     try std.testing.expectError(error.SimWaitFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .fail },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }));
     try std.testing.expectError(error.SimDrawFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "", .result = .fail } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }));
@@ -740,10 +698,8 @@ test "query failure publishes no draw and still cleans every acquisition" {
     try std.testing.expectError(error.InvalidText, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .{ .text = try picker.Text.init("\xff") } } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }));
@@ -753,10 +709,8 @@ test "quit does not draw or wait again" {
     try simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     });
@@ -766,7 +720,6 @@ test "ignored input does not draw and backspace removes one codepoint" {
     try simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .ignored } },
         .{ .wait = .{ .event = .{ .text = try picker.Text.init("aλ") } } },
@@ -774,7 +727,6 @@ test "ignored input does not draw and backspace removes one codepoint" {
         .{ .wait = .{ .event = .backspace } },
         .{ .draw = .{ .query = "a" } },
         .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     });
@@ -788,7 +740,6 @@ test "filtering resets selection and enter returns the displayed app" {
     const selected = try simulateApps(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{
             .query = "",
             .rows = .{ .apps = &.{ 0, 1 } },
@@ -805,7 +756,6 @@ test "filtering resets selection and enter returns the displayed app" {
             .rows = .{ .apps = &.{0} },
         } },
         .{ .wait = .{ .event = .enter } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }, &applications);
@@ -836,7 +786,6 @@ test "scroll hover and click preserve exact row and application identity" {
     const selected = try simulateApps(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{
             .query = "",
             .rows = .{ .apps = &initial_indexes },
@@ -858,7 +807,6 @@ test "scroll hover and click preserve exact row and application identity" {
             .selected_row = 5,
         } },
         .{ .wait = .{ .event = .{ .click = 5 } } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }, &applications);
@@ -870,7 +818,6 @@ test "slash root transitions to apps without reading history" {
     const selected = try simulateApps(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{
             .query = "",
             .rows = .{ .apps = &.{0} },
@@ -887,7 +834,6 @@ test "slash root transitions to apps without reading history" {
             .rows = .{ .apps = &.{0} },
         } },
         .{ .wait = .{ .event = .enter } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }, &applications);
@@ -898,14 +844,12 @@ test "empty slash prefix remains open on Enter" {
     try simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .{ .text = try picker.Text.init("/unknown") } } },
         .{ .draw = .{ .table = .root, .query = "/unknown" } },
         .{ .wait = .{ .event = .enter } },
         .{ .draw = .{ .table = .root, .query = "/unknown" } },
         .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     });
@@ -920,7 +864,6 @@ test "notification rows are newest first and never close or launch" {
     const selected = try simulateHistory(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .{ .text = try picker.Text.init("/notifications") } } },
         .{ .read_history = .stored },
@@ -956,7 +899,6 @@ test "notification rows are newest first and never close or launch" {
             .rows = .{ .root = &.{.notifications} },
         } },
         .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     }, &.{}, retained);
@@ -967,13 +909,11 @@ test "missing history is empty and read failures clean display exactly" {
     try simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .{ .text = try picker.Text.init("/notifications") } } },
         .{ .read_history = .empty },
         .{ .draw = .{ .table = .notifications, .query = "/notifications" } },
         .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     });
@@ -987,11 +927,9 @@ test "missing history is empty and read failures clean display exactly" {
         try std.testing.expectError(failure[1], simulate(&.{
             .{ .init = .ok },
             .{ .create = .ok },
-            .{ .start_text = .ok },
             .{ .draw = .{ .query = "" } },
             .{ .wait = .{ .event = .{ .text = try picker.Text.init("/notifications") } } },
             .{ .read_history = failure[0] },
-            .{ .stop_text = .ok },
             .destroy,
             .quit,
         }));
@@ -1027,14 +965,13 @@ fn testApp(name: []const u8) apps.App {
     };
 }
 
-test "text stop failure still destroys the surface and releases the display" {
-    try std.testing.expectError(error.SimStopTextFailed, simulate(&.{
+test "redraw failure after an edit retires the role once" {
+    try std.testing.expectError(error.SimDrawFailed, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
-        .{ .wait = .{ .event = .quit } },
-        .{ .stop_text = .fail },
+        .{ .wait = .{ .event = .{ .text = try picker.Text.init("a") } } },
+        .{ .draw = .{ .query = "a", .result = .fail } },
         .destroy,
         .quit,
     }));
@@ -1066,7 +1003,7 @@ test "structured picker histories preserve cleanup" {
 }
 
 fn fuzzHistory(_: void, smith: *std.testing.Smith) !void {
-    const fail_at = smith.valueRangeAtMost(u8, 0, 5);
+    const fail_at = smith.valueRangeAtMost(u8, 0, 4);
     const inputs = [_][]const u8{ "", "a", "λ", "abc", "\xff" };
     const input = inputs[smith.valueRangeLessThan(u8, 0, inputs.len)];
     const text = try picker.Text.init(input);
@@ -1080,22 +1017,16 @@ fn fuzzHistory(_: void, smith: *std.testing.Smith) !void {
         append(&steps, &count, .quit);
         return expectFailure(error.SimCreateFailed, steps[0..count]);
     }
-    append(&steps, &count, .{ .start_text = if (fail_at == 2) .fail else .ok });
-    if (fail_at == 2) {
-        append(&steps, &count, .destroy);
-        append(&steps, &count, .quit);
-        return expectFailure(error.SimStartTextFailed, steps[0..count]);
-    }
     append(&steps, &count, .{ .draw = .{
         .query = "",
-        .result = if (fail_at == 3) .fail else .ok,
+        .result = if (fail_at == 2) .fail else .ok,
     } });
-    if (fail_at == 3) {
+    if (fail_at == 2) {
         appendCleanup(&steps, &count);
         return expectFailure(error.SimDrawFailed, steps[0..count]);
     }
-    append(&steps, &count, .{ .wait = if (fail_at == 4) .fail else .{ .event = .{ .text = text } } });
-    if (fail_at == 4) {
+    append(&steps, &count, .{ .wait = if (fail_at == 3) .fail else .{ .event = .{ .text = text } } });
+    if (fail_at == 3) {
         appendCleanup(&steps, &count);
         return expectFailure(error.SimWaitFailed, steps[0..count]);
     }
@@ -1105,12 +1036,6 @@ fn fuzzHistory(_: void, smith: *std.testing.Smith) !void {
     }
     append(&steps, &count, .{ .draw = .{ .query = input } });
     append(&steps, &count, .{ .wait = .{ .event = .quit } });
-    if (fail_at == 5) {
-        append(&steps, &count, .{ .stop_text = .fail });
-        append(&steps, &count, .destroy);
-        append(&steps, &count, .quit);
-        return expectFailure(error.SimStopTextFailed, steps[0..count]);
-    }
     appendCleanup(&steps, &count);
     try simulate(steps[0..count]);
 }
@@ -1122,7 +1047,6 @@ fn append(steps: []Step, count: *usize, step: Step) void {
 }
 
 fn appendCleanup(steps: []Step, count: *usize) void {
-    append(steps, count, .{ .stop_text = .ok });
     append(steps, count, .destroy);
     append(steps, count, .quit);
 }
@@ -1130,11 +1054,9 @@ fn appendCleanup(steps: []Step, count: *usize) void {
 const GeneratedFailure = error{
     SimInitFailed,
     SimCreateFailed,
-    SimStartTextFailed,
     SimDrawFailed,
     SimWaitFailed,
     InvalidText,
-    SimStopTextFailed,
 };
 
 fn expectFailure(expected: GeneratedFailure, steps: []const Step) !void {
@@ -1148,7 +1070,6 @@ test "transcript mismatch cannot masquerade as compositor discovery failure" {
         try std.testing.expectError(error.TranscriptMismatch, simulateHistoryBackend(&.{
             .{ .init = .ok },
             .{ .create = .ok },
-            .{ .start_text = .ok },
             .{ .draw = .{ .query = "" } },
             .{ .wait = .{ .event = .tab } },
             .{ .navigator_focus_observation = .{} },
@@ -1159,20 +1080,17 @@ test "transcript mismatch cannot masquerade as compositor discovery failure" {
                 .window_error = "TranscriptMismatch",
             } },
             .{ .wait = .{ .event = .quit } },
-            .{ .stop_text = .ok },
             .destroy,
             .quit,
         }, &.{}, null, backend));
     }
 }
 
-test "draw mismatch survives a later expected text stop failure" {
+test "draw mismatch is reported after cleanup" {
     try std.testing.expectError(error.TranscriptMismatch, simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "wrong expected query" } },
-        .{ .stop_text = .fail },
         .destroy,
         .quit,
     }));
@@ -1187,7 +1105,6 @@ test "transcript verifies IME composition separately from committed query" {
     try simulate(&.{
         .{ .init = .ok },
         .{ .create = .ok },
-        .{ .start_text = .ok },
         .{ .draw = .{ .query = "" } },
         .{ .wait = .{ .event = .{ .text = try picker.Text.init("a") } } },
         .{ .draw = .{ .query = "a" } },
@@ -1203,7 +1120,6 @@ test "transcript verifies IME composition separately from committed query" {
         .{ .wait = .{ .event = .cancel_preedit } },
         .{ .draw = .{ .query = "λ", .query_from_ime = true } },
         .{ .wait = .{ .event = .escape } },
-        .{ .stop_text = .ok },
         .destroy,
         .quit,
     });

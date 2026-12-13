@@ -50,7 +50,8 @@ const Rows = union(Table) {
         snapshot: *const navigator.Snapshot,
         matches: navigator.Matches,
     },
-    notifications: notification.History,
+    // Keep the 4096-record history out of every application search and window switch.
+    notifications: *notification.History,
 
     fn initApps(applications: []const apps.App, query: []const u8) !Rows {
         if (applications.len > apps.app_capacity) return error.TooManyApplications;
@@ -75,10 +76,23 @@ const Rows = union(Table) {
         } };
     }
 
+    // Keep the history result buffer off the stack of ordinary query edits.
+    // zig-audit: acknowledge anytype
+    // reason: Native and simulated reads both transfer an owned history on success.
+    noinline fn initNotifications(allocator: std.mem.Allocator, reader: anytype) !Rows {
+        const history = try allocator.create(notification.History);
+        errdefer allocator.destroy(history);
+        history.* = try reader.readHistory();
+        return .{ .notifications = history };
+    }
+
     fn deinit(rows: *Rows, allocator: std.mem.Allocator) void {
         switch (rows.*) {
             .root, .apps, .windows => {},
-            .notifications => |*history| history.deinit(allocator),
+            .notifications => |history| {
+                history.deinit(allocator);
+                allocator.destroy(history);
+            },
         }
     }
 
@@ -130,7 +144,7 @@ const Rows = union(Table) {
                     .workspace_position = window_rows.snapshot.workspacePosition(window_index),
                 } };
             },
-            .notifications => |*history| {
+            .notifications => |history| {
                 if (index >= history.count) return null;
                 return .{ .notification = &history.records[history.count - 1 - index].? };
             },
@@ -305,17 +319,11 @@ fn textContinuation(byte: u8) bool {
     return byte & 0b1100_0000 == 0b1000_0000;
 }
 
-/// Runs one picker against a concrete operation owner.
-///
-/// The operation type is compile-time concrete so plain tests need neither an
-/// erased interface nor a renderer link. It must provide init, create, startText,
-/// read, draw, stopText, destroy, and quit. A text-stop failure takes
-/// precedence over the event-loop result because incomplete cleanup is the
-/// final process state; window destruction and display release still run.
-/// History reads only on /notifications.
+/// Owns the blocking wait for a standalone picker. Residents supply batches from their poll loop.
 pub fn run(
+    state: *State,
     // zig-audit: acknowledge anytype
-    // reason: The standalone native view and deterministic transcript implement the same lifetime operations.
+    // reason: Native views and deterministic transcripts implement the same lifetime operations.
     operations: anytype,
     // zig-audit: acknowledge anytype
     // reason: Native history loading and deterministic history owners use the same scoped read contract.
@@ -323,40 +331,82 @@ pub fn run(
     // zig-audit: acknowledge anytype
     // reason: Native compositor calls and the strict transcript share the exact command boundary.
     navigator_operations: anytype,
-    window_backend: ?navigator.Backend,
-    allocator: std.mem.Allocator,
-    self_pid: i64,
-    applications: []const apps.App,
 ) !?usize {
-    var state: State = .{
-        .allocator = allocator,
-        .self_pid = self_pid,
-        .window_backend = window_backend,
-        .applications = applications,
-    };
-    defer state.deinit();
-
+    try open(state, operations);
     const selected = blk: {
-        try operations.init();
-        defer operations.quit();
-        try operations.create();
-        var destroyed = false;
-        defer if (!destroyed) operations.destroy();
-        try operations.startText();
-        const result = eventLoop(operations, history_reader, navigator_operations, &state);
-        try operations.stopText();
-        const action = try result;
-        if (action == .focus) {
-            destroyed = true;
-            try operations.destroyForFocus();
+        errdefer {
+            operations.destroy();
+            operations.quit();
         }
-        break :blk action;
+        while (true) {
+            const events = try operations.read();
+            const action = try turn(state, operations, history_reader, navigator_operations, &events);
+            switch (action) {
+                .wait, .draw => {},
+                .dismiss, .launch, .focus => break :blk action,
+            }
+        }
     };
+    return finish(state, operations, navigator_operations, selected);
+}
+
+/// Acquires the display and role through the first successful draw.
+pub fn open(
+    state: *State,
+    // zig-audit: acknowledge anytype
+    // reason: Native views and deterministic transcripts implement the same lifetime operations.
+    operations: anytype,
+) !void {
+    try operations.init();
+    errdefer operations.quit();
+    try operations.create();
+    errdefer operations.destroy();
+    try state.begin();
+    try operations.draw(&(try state.frame()));
+}
+
+/// Processes one batch and presents only requested changes.
+pub fn turn(
+    state: *State,
+    // zig-audit: acknowledge anytype
+    // reason: Native views and deterministic transcripts implement the same lifetime operations.
+    operations: anytype,
+    // zig-audit: acknowledge anytype
+    // reason: Native history loading and deterministic history owners use the same scoped read contract.
+    history_reader: anytype,
+    // zig-audit: acknowledge anytype
+    // reason: Native compositor calls and the strict transcript share the exact command boundary.
+    navigator_operations: anytype,
+    events: *const Events,
+) !Action {
+    const action = try state.advance(history_reader, navigator_operations, events);
+    if (action == .draw) try operations.draw(&(try state.frame()));
+    return action;
+}
+
+/// Retires the role before handing off focus or returning a checked launch index.
+pub fn finish(
+    state: *const State,
+    // zig-audit: acknowledge anytype
+    // reason: Native views and deterministic transcripts implement the same lifetime operations.
+    operations: anytype,
+    // zig-audit: acknowledge anytype
+    // reason: Native compositor calls and the strict transcript share the exact command boundary.
+    navigator_operations: anytype,
+    selected: Action,
+) !?usize {
+    {
+        defer operations.quit();
+        if (selected == .focus) try operations.destroyForFocus() else operations.destroy();
+    }
     switch (selected) {
         .dismiss => return null,
-        .launch => |index| return index,
+        .launch => |index| {
+            if (index >= state.applications.len) return error.ApplicationIndexInvalid;
+            return index;
+        },
         .focus => |id| {
-            try navigator.focus(navigator_operations, allocator, window_backend, id.slice());
+            try navigator.focus(navigator_operations, state.allocator, state.window_backend, id.slice());
             return null;
         },
         .wait, .draw => return error.PickerActionNotTerminal,
@@ -537,7 +587,7 @@ pub const State = struct {
         else if (std.mem.startsWith(u8, text, "/apps "))
             try Rows.initApps(state.applications, text["/apps ".len..])
         else if (std.mem.eql(u8, text, "/notifications"))
-            Rows{ .notifications = try history_reader.readHistory() }
+            try Rows.initNotifications(state.allocator, history_reader)
         else
             Rows.initRoot(text[1..]);
         state.publishRows(rows, query);
@@ -586,9 +636,10 @@ pub const State = struct {
         state.window_error = null;
     }
 
+    // Only a switch into the window finder needs the full discovery snapshot on the stack.
     // zig-audit: acknowledge anytype
     // reason: The concrete discovery owner is native or the deterministic transcript.
-    fn enterWindows(state: *State, operations: anytype) !void {
+    noinline fn enterWindows(state: *State, operations: anytype) !void {
         var failure_name: ?[]const u8 = null;
         const snapshot = navigator.load(
             operations,
@@ -619,31 +670,6 @@ pub const State = struct {
         }
     }
 };
-
-fn eventLoop(
-    // zig-audit: acknowledge anytype
-    // reason: The standalone native view and deterministic transcript implement the same lifetime operations.
-    operations: anytype,
-    // zig-audit: acknowledge anytype
-    // reason: Native history loading and deterministic history owners use the same scoped read contract.
-    history_reader: anytype,
-    // zig-audit: acknowledge anytype
-    // reason: Native compositor calls and the strict transcript share the exact command boundary.
-    navigator_operations: anytype,
-    state: *State,
-) !Action {
-    try state.begin();
-    try operations.draw(&(try state.frame()));
-    while (true) {
-        const events = try operations.read();
-        const action = try state.advance(history_reader, navigator_operations, &events);
-        switch (action) {
-            .wait => {},
-            .draw => try operations.draw(&(try state.frame())),
-            .dismiss, .launch, .focus => return action,
-        }
-    }
-}
 
 fn makeFrame(state: *const State) !Frame {
     const total = state.rows.count();
@@ -876,12 +902,16 @@ test "root rows are static ordered and prefix filtered" {
 }
 
 test "notification rows borrow retained records newest first" {
-    var history = try notification.parse(
+    const history = try std.testing.allocator.create(notification.History);
+    history.* = notification.parse(
         std.testing.allocator,
         "{\"received_unix_seconds\":1,\"history_id\":1,\"app_name\":\"old\",\"summary\":\"one\",\"body\":\"a\"}\n" ++
             "{\"received_unix_seconds\":2,\"history_id\":2,\"app_name\":\"new\",\"summary\":\"two\",\"body\":\"b\"}\n",
         2,
-    );
+    ) catch |err| {
+        std.testing.allocator.destroy(history);
+        return err;
+    };
     var rows = Rows{ .notifications = history };
     defer rows.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), rows.count());
@@ -890,7 +920,6 @@ test "notification rows borrow retained records newest first" {
     try std.testing.expectEqualStrings("new", newest.app_name);
     try std.testing.expectEqualStrings("old", oldest.app_name);
     try std.testing.expect(newest == &rows.notifications.records[1].?);
-    history = undefined;
 }
 
 test "route construction is lazy and history failure is atomic" {
@@ -917,9 +946,17 @@ test "route construction is lazy and history failure is atomic" {
     try std.testing.expectEqual(Row{ .app = 0 }, state.rows.row(0).?);
     try std.testing.expectEqual(@as(usize, 0), history_reader.reads);
 
-    history_reader.failure = error.HistoryOpenFailed;
     query = .{};
     try query.append("/notifications");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    state.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, state.setQuery(&history_reader, query));
+    try std.testing.expectEqual(0, history_reader.reads);
+    try std.testing.expect(state.rows == .apps);
+    try std.testing.expectEqualStrings("/apps alp", state.query.text());
+
+    state.allocator = std.testing.allocator;
+    history_reader.failure = error.HistoryOpenFailed;
     try std.testing.expectError(
         error.HistoryOpenFailed,
         state.setQuery(&history_reader, query),

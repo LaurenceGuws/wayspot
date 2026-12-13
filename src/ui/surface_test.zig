@@ -1977,9 +1977,13 @@ test "picker session invalid terminal action retires its lease and wake descript
         const session = try allocator.create(Session);
         session.* = .{
             .process = undefined,
-            .applications = .{ .allocator = allocator },
-            .terminal = null,
-            .home = "",
+            .discovery = .{
+                .list = .{ .allocator = allocator },
+                .terminal = null,
+                .home = "",
+                .file_count = 0,
+                .report = .{},
+            },
             .state = .{ .allocator = allocator, .applications = &.{} },
             .view = .{
                 .ui_owner = &owner,
@@ -1996,7 +2000,6 @@ test "picker session invalid terminal action retires its lease and wake descript
             allocator.destroy(session);
             return err;
         };
-        try session.view.startText();
         const fd = session.view.tray_wake_fd;
         try testing.expect(fd >= 0);
         const expected = if (action == .launch) error.ApplicationIndexInvalid else error.PickerActionNotTerminal;
