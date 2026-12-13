@@ -8,6 +8,8 @@ test {
         @import("apps/desktop_files.zig"),
         @import("apps/launch.zig"),
         @import("cli.zig"),
+        @import("clipboard/history.zig"),
+        @import("clipboard/watch.zig"),
         @import("cmd.zig"),
         @import("control.zig"),
         @import("main.zig"),

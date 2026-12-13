@@ -82,7 +82,13 @@ memory when evaluating a resident rather than optimizing a misleading number.
 
 ## 4. Scope does not define mission
 
-Wayspot currently contains four product modes:
+The clipboard retention trial is an explicit foreground command with its
+own connection. A slow producer or a synchronous SQLite commit must not
+block the shared resident or picker. Capture is opt-in and read-only with
+respect to the Wayland selection. Each transaction becomes history only
+after EOF and successful retention checks.
+
+Wayspot has four established product modes:
 
 1. `apps` - the default application picker and direct CLI app access;
 2. `notifications` - freedesktop notification ownership and retained history;

@@ -89,6 +89,7 @@ fn addDependencies(
         .extra = &.{
             layer_xml,
             viewport_xml,
+            xml.path(b, "staging/ext-data-control/ext-data-control-v1.xml"),
             xml.path(b, "staging/fractional-scale/fractional-scale-v1.xml"),
             xml.path(b, "unstable/text-input/text-input-unstable-v3.xml"),
             xml.path(b, "stable/tablet/tablet-v2.xml"),
@@ -107,6 +108,13 @@ fn addDependencies(
         root.addImport("wayland-present", native_present);
     }
 
+    const sql = b.addTranslateC(.{
+        .root_source_file = headers.add("wayspot-sql.h", "#include <sqlite3.h>\n"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sql.linkSystemLibrary("sqlite3", .{});
+    const sqlite = sql.createModule();
     const time_header = headers.add("wayspot-time.h", "#include <time.h>\n");
     const time_translate = b.addTranslateC(.{
         .root_source_file = time_header,
@@ -133,6 +141,8 @@ fn addDependencies(
         }) |name| root.addImport(name, wattle.module(name));
         root.addImport("wayland-wire", native_wayland.module("protocol"));
         root.addImport("time_c", time_c);
+        root.addImport("sqlite", sqlite);
+        root.linkSystemLibrary("sqlite3", .{});
         root.addImport("xkb_c", xkb_c);
         root.linkSystemLibrary("xkbcommon", .{});
     }

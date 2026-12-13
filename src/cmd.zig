@@ -9,7 +9,7 @@ pub const argument_capacity = 64;
 const query_capacity = apps.query_capacity;
 /// Top-level words offered by Bash completion; hidden helpers are not included.
 pub const modes = [_][]const u8{
-    "apps", "notifications", "wallpaper", "tray", "resident", "picker",
+    "apps", "notifications", "wallpaper", "tray", "resident", "picker", "clipboard",
 };
 /// Notification subcommands offered by Bash completion.
 pub const notification_operations = [_][]const u8{"history"};
@@ -36,7 +36,7 @@ comptime {
     std.debug.assert(std.meta.fieldNames(@FieldType(Cmd, "wallpaper")).len == 2);
     std.debug.assert(std.meta.fieldNames(@FieldType(Cmd, "apps")).len == 2);
     std.debug.assert(std.meta.fieldNames(@FieldType(Cmd, "notifications")).len == 2);
-    std.debug.assert(modes.len == 6);
+    std.debug.assert(modes.len == 7);
     std.debug.assert(apps.app_capacity <= std.math.maxInt(u16) + 1);
 }
 

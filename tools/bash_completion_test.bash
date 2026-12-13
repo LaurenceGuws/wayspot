@@ -21,13 +21,15 @@ expect() {
 }
 
 expect 'apps' wayspot ap
-expect $'apps\nnotifications\nwallpaper\ntray\nresident\npicker' wayspot ''
+expect $'apps\nnotifications\nwallpaper\ntray\nresident\npicker\nclipboard' wayspot ''
+expect 'watch' wayspot clipboard w
 expect 'status' wayspot resident s
 expect 'dismiss' wayspot picker d
 expect 'history' wayspot notifications h
 expect 'rotate' wayspot wallpaper r
 
 mkdir "$work/blue"
+expect "$work/blue" wayspot clipboard watch "$work/bl"
 expect "$work/blue" wayspot wallpaper "$work/bl"
 
 cat >"$work/wayspot" <<'EOF'

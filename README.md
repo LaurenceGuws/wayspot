@@ -59,6 +59,39 @@ not just an implementation detail.
 
 ## Current tools
 
+### Clipboard history trial
+
+Run the watcher explicitly in a trusted Snowman session with
+`features.clipboard_data_control` enabled. Use synthetic data for trials.
+The watcher sees the current regular selection on seat0 when it starts.
+It can persist **unmarked secrets in plaintext**. It skips the KDE password
+manager hint before requesting data. A missing hint proves nothing.
+
+```bash
+mkdir -m 700 "$HOME/wayspot-clipboard-trial"
+wayspot clipboard watch "$HOME/wayspot-clipboard-trial"
+```
+
+The existing directory must be absolute, private and owned by the caller.
+Stop with Ctrl+C. The optional final argument is a JSON object. Omitted
+fields use these defaults.
+
+```json
+{"total_bytes":2147483648,"copy_bytes":134217728,"entries":2000,"days":30}
+```
+
+Each completed copy stores one representation in `clipboard.sqlite3`,
+preferring PNG to plain text. Data streams in bounded chunks. The limits
+count retained payload bytes. Allow extra disk space for SQLite pages,
+the current transaction, free pages and a rollback journal. Expiry runs
+at startup, on admission and on a timer while running. Stopping the
+watcher leaves the database in place. Entries expire after 30 days by
+default. Oldest entries leave first under byte or count pressure.
+An empty, interrupted, replaced, timed out (30 seconds) or oversized
+transfer produces no history entry. Overflows produce no notification
+and no retry. The watcher never sets a selection. Primary selection,
+picker integration and restoration are outside this trial.
+
 ### Unified resident
 
 Start one foreground process as a compositor-owned session child, with an
@@ -369,6 +402,7 @@ Wattle dependency is explicitly native-only; its legacy comparison graph
 is not a Wayspot build or test dependency.
 System FreeType and HarfBuzz provide text support. Wayspot keeps native
 Wayland surface/input ownership, libxkbcommon and D-Bus dependencies.
+The clipboard trial also links system SQLite 3.
 `zig build test` runs product and Wattle tests. No sibling checkout is
 required. The build uses LLVM for the Wayspot executable,
 source tests and tray canary.

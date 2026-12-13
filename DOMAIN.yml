@@ -17,6 +17,7 @@ principles:
       needed rather than persisted as Wayspot-owned indexes or caches.
     product_owned_persistence:
       - retained notification history
+      - optional SQLite clipboard history trial
   resident_cost:
     invariant: >
       Features that require residency keep idle CPU, memory, retained state,
@@ -41,6 +42,11 @@ scope:
       entry: source <(wayspot completion bash)
 
   modes:
+    clipboard:
+      activation: explicit foreground watch
+      scope: Snowman seat0 regular selection via ext-data-control v1
+      storage: private SQLite directory with bounded age, count and payload bytes
+      publication: none
     apps:
       default: true
       purpose: discover, find, and open currently installed applications

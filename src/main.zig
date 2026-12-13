@@ -36,6 +36,11 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (argument_count > cmd.argument_capacity) return 2;
+    if (argument_count > 0 and std.mem.eql(u8, argv[0], "clipboard")) {
+        if (argument_count < 3 or argument_count > 4 or !std.mem.eql(u8, argv[1], "watch")) return 2;
+        try @import("clipboard/watch.zig").run(init, argv[2], if (argument_count == 4) argv[3] else "{}");
+        return 0;
+    }
     if (argument_count > 0 and std.mem.eql(u8, argv[0], "resident")) {
         if (argument_count != 2) return 2;
         if (std.mem.eql(u8, argv[1], "status")) {

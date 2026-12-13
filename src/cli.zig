@@ -11,6 +11,7 @@ pub const help =
     \\  wayspot resident CONFIG
     \\  wayspot resident status
     \\  wayspot picker [dismiss]
+    \\  wayspot clipboard watch PRIVATE_DIRECTORY [LIMITS_JSON]
     \\  wayspot tray
     \\  wayspot notifications [history]
     \\  wayspot wallpaper ROOT
@@ -83,6 +84,14 @@ pub fn writeBash(output: *std.Io.Writer) std.Io.Writer.Error!void {
         \\            (( COMP_CWORD == 2 )) || return 0
         \\            mapfile -t COMPREPLY < <(compgen -W 'status' -- "$current")
         \\            ;;
+        \\        clipboard)
+        \\            if (( COMP_CWORD == 2 )); then
+        \\                mapfile -t COMPREPLY < <(compgen -W 'watch' -- "$current")
+        \\            elif (( COMP_CWORD == 3 )); then
+        \\                mapfile -t COMPREPLY < <(compgen -d -- "$current")
+        \\                compopt -o filenames 2>/dev/null || true
+        \\            fi
+        \\            ;;
         \\        picker)
         \\            (( COMP_CWORD == 2 )) || return 0
         \\            mapfile -t COMPREPLY < <(compgen -W 'dismiss' -- "$current")
@@ -149,7 +158,7 @@ test "Bash definition uses current Cmd words without exposing an engine command"
         \\    local current=${COMP_WORDS[COMP_CWORD]}
         \\    local -a directories
         \\    if (( COMP_CWORD == 1 )); then
-        \\        mapfile -t COMPREPLY < <(compgen -W 'apps notifications wallpaper tray resident picker' -- "$current")
+        \\        mapfile -t COMPREPLY < <(compgen -W 'apps notifications wallpaper tray resident picker clipboard' -- "$current")
         \\        return
         \\    fi
         \\    case ${COMP_WORDS[1]-} in
@@ -172,6 +181,14 @@ test "Bash definition uses current Cmd words without exposing an engine command"
         \\        resident)
         \\            (( COMP_CWORD == 2 )) || return 0
         \\            mapfile -t COMPREPLY < <(compgen -W 'status' -- "$current")
+        \\            ;;
+        \\        clipboard)
+        \\            if (( COMP_CWORD == 2 )); then
+        \\                mapfile -t COMPREPLY < <(compgen -W 'watch' -- "$current")
+        \\            elif (( COMP_CWORD == 3 )); then
+        \\                mapfile -t COMPREPLY < <(compgen -d -- "$current")
+        \\                compopt -o filenames 2>/dev/null || true
+        \\            fi
         \\            ;;
         \\        picker)
         \\            (( COMP_CWORD == 2 )) || return 0
