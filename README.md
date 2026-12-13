@@ -70,8 +70,9 @@ the KDE password manager hint, before requesting any payload. It can still
 persist **unmarked secrets in plaintext**.
 
 ```bash
-mkdir -m 700 "$HOME/wayspot-clipboard-trial"
-wayspot clipboard watch "$HOME/wayspot-clipboard-trial"
+export WAYSPOT_CLIPBOARD_DIR="$HOME/wayspot-clipboard-trial"
+mkdir -m 700 "$WAYSPOT_CLIPBOARD_DIR"
+wayspot clipboard watch "$WAYSPOT_CLIPBOARD_DIR"
 ```
 
 The existing directory must be absolute, private and owned by the caller.
@@ -90,9 +91,11 @@ the current transaction, free pages and a rollback journal. Expiry runs
 at startup, on admission and on a timer while running. Stopping the
 watcher leaves the database in place. Entries expire after 30 days by
 default. A new copy with the same MIME type and identical bytes moves
-the entry to the front while keeping its original expiry. Byte and count
-limits evict the least recently copied entries first. On opening a database
-from the first trial, Wayspot adds a nullable XXH64 column. A hash mismatch
+the entry to the front of its group while keeping its pin and original
+expiry. Pinned copies appear first. Byte and count limits evict the oldest
+unpinned copies first, then the oldest pins if necessary. If pins fill the
+budget, a new unpinned copy can fall straight out of history.
+The watcher upgrades older trial databases on startup. A hash mismatch
 can rule out a duplicate. Matching or missing hashes require an exact
 chunk comparison. Existing duplicates consolidate on the next matching copy.
 Large evictions can block other database readers while SQLite commits.
@@ -105,9 +108,34 @@ rolls back before the next copy. The watcher reports the first storage
 failure once per run. Startup errors or failure to roll back stop the
 watcher. After a crash SQLite recovers incomplete transactions on open.
 
-The watcher never sets a selection, including on startup, app exit or
-clear. Restoration requires explicit user action and is outside this
-trial, as are primary selection history and picker integration.
+#### Browse the trial history
+
+Start the standalone picker or the resident with the same
+`WAYSPOT_CLIPBOARD_DIR` environment variable. For an existing trial,
+run the updated watcher once first to upgrade the database. The picker
+never creates history or starts a watcher. The resident uses the directory
+from its own startup environment.
+
+- Click **Clipboard** in the toolbar or type `/clipboard`. Use
+  `/clipboard term` to filter the snapshot. Search matches the first
+  512 bytes of each text copy, normalized to one line, or the PNG label
+  and dimensions. Matching ignores ASCII case. Searching for `pinned`
+  also includes every pin.
+- **Refresh** or F5 reloads the snapshot. Opening or changing history
+  also loads a fresh snapshot. The view covers at most 4,096 entries
+  (a + after the count indicates more). Only visible PNGs are decoded.
+  Images above 16 MiB encoded, 8,192 pixels per side or 12,582,912 pixels
+  total keep a metadata preview. Invalid images also fall back to metadata.
+- Click **Pin** or **Unpin**, or press F2 on the selected row.
+  Click **Delete** or press Delete, then click **Confirm** or press Enter.
+  Escape cancels confirmation. A stale action fails without retargeting.
+  Refresh after a conflict or storage error to see the current state.
+- Click **Apps** to go back. Escape dismisses the picker.
+
+Browsing, pinning and deleting never set or clear the active selection.
+The watcher never republishes on startup, app exit or clear. Restoration
+requires an explicit action and remains outside this trial, along with
+primary selection history.
 
 ### Unified resident
 
@@ -138,8 +166,8 @@ rejected. Disabling tray also disables picker tray discovery. A hidden picker
 retains no application catalogue, surface, renderer or tray textures. The
 on-demand native UI connection opens on the first graphical role and retires
 on the last. Wallpaper
-and D-Bus owners advance on their own readiness or deadlines; the only
-application-owned worker is the bounded visible-picker tray fetcher.
+and D-Bus owners advance on their own readiness or deadlines.
+Tray fetches and clipboard history jobs run on demand off the UI thread.
 
 Status reports the resident PID, enabled capabilities and currently owned
 surfaces. Summon and dismiss are idempotent; disabled operations refuse with an

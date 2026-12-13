@@ -27,27 +27,32 @@ used: usize = 0,
 chunk: [64 * 1024]u8 = undefined,
 oversized: u64 = 0,
 
-fn check(rc: c_int) !void {
+/// Translate SQLite status without including any user data.
+pub fn check(rc: c_int) !void {
     if (rc != sql.SQLITE_OK) return error.ClipboardDatabase;
 }
 
-fn exec(db: *sql.sqlite3, query: [:0]const u8) !void {
+/// Execute fixed transaction and schema statements.
+pub fn exec(db: *sql.sqlite3, query: [:0]const u8) !void {
     try check(sql.sqlite3_exec(db, query, null, null, null));
 }
 
-fn prepare(db: *sql.sqlite3, query: [:0]const u8) !*sql.sqlite3_stmt {
+/// Prepare a single owned statement for either history connection.
+pub fn prepare(db: *sql.sqlite3, query: [:0]const u8) !*sql.sqlite3_stmt {
     var stmt: ?*sql.sqlite3_stmt = null;
     try check(sql.sqlite3_prepare_v2(db, query, -1, &stmt, null));
     return stmt orelse error.EmptyStatement;
 }
 
-fn finalize(stmt: *sql.sqlite3_stmt) void {
+/// Release a prepared statement after its result was checked.
+pub fn finalize(stmt: *sql.sqlite3_stmt) void {
     // zig-audit: acknowledge discard
     // reason: Every statement checks its own step result before destruction.
     _ = sql.sqlite3_finalize(stmt);
 }
 
-fn close(db: *sql.sqlite3) void {
+/// Close a history connection after releasing all statements.
+pub fn close(db: *sql.sqlite3) void {
     if (sql.sqlite3_close(db) != sql.SQLITE_OK) std.log.err("clipboard database busy at close", .{});
 }
 
@@ -59,6 +64,8 @@ pub fn open(path: [:0]const u8, limits: Limits, now: i64) !Self {
     const db = handle orelse return error.ClipboardDatabase;
     errdefer close(db);
     try check(rc);
+    // Let a short picker read finish before dropping a capture on contention.
+    try check(sql.sqlite3_busy_timeout(db, 150));
     try exec(db,
         \\PRAGMA trusted_schema=OFF;
         \\PRAGMA foreign_keys=ON;
@@ -80,10 +87,31 @@ pub fn open(path: [:0]const u8, limits: Limits, now: i64) !Self {
             else => return error.ClipboardSchemaFailed,
         }
     }
+    // Upgrade only on watcher startup. A picker must never create history.
+    try exec(db, "BEGIN IMMEDIATE");
+    {
+        const column = try prepare(db, "SELECT 1 FROM pragma_table_info('copies') WHERE name='token'");
+        defer finalize(column);
+        switch (sql.sqlite3_step(column)) {
+            sql.SQLITE_ROW => {},
+            sql.SQLITE_DONE => try exec(db,
+                \\ALTER TABLE copies ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+                \\ALTER TABLE copies ADD COLUMN token BLOB;
+                \\UPDATE copies SET token=randomblob(16);
+                \\CREATE TABLE retention(singleton INTEGER PRIMARY KEY CHECK(singleton=1), seconds INTEGER NOT NULL);
+            ),
+            else => return error.ClipboardSchemaFailed,
+        }
+    }
+    const policy = try prepare(db, "INSERT OR REPLACE INTO retention VALUES(1,?1)");
+    defer finalize(policy);
+    try check(sql.sqlite3_bind_int64(policy, 1, @as(i64, limits.days) * 86400));
+    if (sql.sqlite3_step(policy) != sql.SQLITE_DONE) return error.ClipboardSchemaFailed;
     const insert = try prepare(db, "INSERT INTO chunks VALUES(?1,?2,?3)");
     errdefer finalize(insert);
     var self: Self = .{ .db = db, .limits = limits, .insert = insert };
     try self.prune(now);
+    try exec(db, "COMMIT");
     return self;
 }
 
@@ -95,13 +123,14 @@ pub fn deinit(self: *Self) void {
     std.crypto.secureZero(u8, std.mem.asBytes(&self.hash));
 }
 
-/// Delete oldest entries until all three retention bounds hold, even after a restart.
+/// Expire both groups. Keep newest pins first, then newest ordinary entries.
+/// Even pins can be evicted if the operator tightens the limits.
 pub fn prune(self: *Self, now: i64) !void {
     const stmt = try prepare(self.db,
         \\DELETE FROM copies WHERE created <= ?1 OR id IN (
         \\ SELECT id FROM (
         \\   SELECT id,row_number() OVER w AS n,sum(bytes) OVER w AS total
-        \\   FROM copies WHERE created > ?1 WINDOW w AS (ORDER BY id DESC)
+        \\   FROM copies WHERE created > ?1 WINDOW w AS (ORDER BY pinned DESC,id DESC)
         \\ ) WHERE n > ?2 OR total > ?3);
     );
     defer finalize(stmt);
@@ -126,7 +155,7 @@ pub fn expiryDelay(self: *Self, now: i64) !i64 {
 pub fn begin(self: *Self, mime: [:0]const u8, now: i64) !void {
     try exec(self.db, "BEGIN IMMEDIATE");
     errdefer self.cancel() catch |err| std.log.err("clipboard rollback failed: {s}", .{@errorName(err)});
-    const stmt = try prepare(self.db, "INSERT INTO copies(created,mime,bytes) VALUES(?1,?2,0)");
+    const stmt = try prepare(self.db, "INSERT INTO copies(created,mime,bytes,token) VALUES(?1,?2,0,randomblob(16))");
     defer finalize(stmt);
     try check(sql.sqlite3_bind_int64(stmt, 1, now));
     try check(sql.sqlite3_bind_text(stmt, 2, mime.ptr, -1, null));
@@ -198,7 +227,7 @@ pub fn finish(self: *Self, now: i64) !void {
         \\     LEFT JOIN chunks AS prior ON prior.copy = old.id AND prior.part = fresh.part
         \\     WHERE fresh.copy = ?1 AND prior.data IS NOT fresh.data
         \\   )
-        \\ RETURNING created;
+        \\ RETURNING created,pinned;
     );
     defer finalize(repeats);
     try check(sql.sqlite3_bind_int64(repeats, 1, self.id));
@@ -206,17 +235,22 @@ pub fn finish(self: *Self, now: i64) !void {
     try check(sql.sqlite3_bind_int64(repeats, 3, now -| @as(i64, self.limits.days) * 86400));
     try check(sql.sqlite3_bind_int64(repeats, 4, fingerprint));
     var oldest = now;
+    var pinned = false;
     while (true) switch (sql.sqlite3_step(repeats)) {
-        sql.SQLITE_ROW => oldest = @min(oldest, sql.sqlite3_column_int64(repeats, 0)),
+        sql.SQLITE_ROW => {
+            oldest = @min(oldest, sql.sqlite3_column_int64(repeats, 0));
+            pinned = pinned or sql.sqlite3_column_int(repeats, 1) != 0;
+        },
         sql.SQLITE_DONE => break,
         else => return error.ClipboardComparisonFailed,
     };
-    const stmt = try prepare(self.db, "UPDATE copies SET bytes=?1,created=min(created,?2),xxh64=?4 WHERE id=?3");
+    const stmt = try prepare(self.db, "UPDATE copies SET bytes=?1,created=min(created,?2),xxh64=?4,pinned=?5 WHERE id=?3");
     defer finalize(stmt);
     try check(sql.sqlite3_bind_int64(stmt, 1, self.bytes));
     try check(sql.sqlite3_bind_int64(stmt, 2, oldest));
     try check(sql.sqlite3_bind_int64(stmt, 3, self.id));
     try check(sql.sqlite3_bind_int64(stmt, 4, fingerprint));
+    try check(sql.sqlite3_bind_int(stmt, 5, @intFromBool(pinned)));
     if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardUpdateFailed;
     try self.prune(now);
     try exec(self.db, "COMMIT");
@@ -356,4 +390,36 @@ test "clipboard SQLite full during chunk write preserves prior history and recov
     try std.testing.expect(try h.append(&chunk));
     try h.finish(3);
     try h.expectRows(2, 65541, 1);
+}
+
+test "pins outlive ordinary copies under pressure but preserve expiry and obey both limits" {
+    var h = try open(":memory:", .{ .entries = 2, .total_bytes = 6, .copy_bytes = 6 }, 0);
+    defer h.deinit();
+    for ([_][]const u8{ "aa", "b", "cc", "aa", "dddd", "eeeee" }, 1..) |data, t| {
+        try h.begin("text/plain", @intCast(t));
+        try std.testing.expect(try h.append(data));
+        try h.finish(@intCast(t));
+        switch (t) {
+            1 => try exec(h.db, "UPDATE copies SET pinned=1"),
+            3, 4 => try h.expectRows(2, 4, 1),
+            5 => try h.expectRows(2, 6, 1),
+            6 => try h.expectRows(1, 2, 1),
+            else => {},
+        }
+    }
+    try h.prune(30 * 86400 + 1);
+    try h.expectRows(0, 0, 0);
+    for ([_][]const u8{ "aa", "bbb" }, 1..) |data, t| {
+        try h.begin("text/plain", @intCast(t));
+        try std.testing.expect(try h.append(data));
+        try h.finish(@intCast(t));
+    }
+    try exec(h.db, "UPDATE copies SET pinned=1");
+    h.limits.entries = 1;
+    try h.prune(3);
+    try h.expectRows(1, 3, 2);
+    h.limits.total_bytes = 2;
+    h.limits.copy_bytes = 2;
+    try h.prune(4);
+    try h.expectRows(0, 0, 0);
 }

@@ -6,6 +6,7 @@ const clock = @import("clock.zig");
 const icon_path = @import("icon.zig");
 const image = @import("image.zig");
 const navigator = @import("navigator.zig");
+const Clipboard = @import("../clipboard/browser.zig");
 const picker = @import("root.zig");
 const pixels = @import("geometry.zig");
 const render = @import("wattle_render");
@@ -65,6 +66,11 @@ pub const Native = struct {
     };
 
     ui_owner: *UiOwner,
+    model: ?*picker.State = null,
+    clip_mode: bool = false,
+    clip_rows: [picker.visible_row_capacity]?Clipboard.Key = @splat(null),
+    drawn_confirm: ?Clipboard.Key = null,
+    pressed_control: ?picker.Event = null,
     native_display: ?*shm.Display = null,
     native_surface: ?*shm.Surface = null,
     canvas: ?render.Target = null,
@@ -135,6 +141,15 @@ pub const Native = struct {
 
     fn keyAction(native: *Native, key: u32) picker.Event {
         native.pressed_row = null;
+        native.pressed_control = null;
+        if (native.clip_mode and native.menu == null) switch (key) {
+            xkb.XKB_KEY_F2 => return .clipboard_pin,
+            xkb.XKB_KEY_F5 => return .clipboard_refresh,
+            xkb.XKB_KEY_Delete => return .clipboard_delete,
+            xkb.XKB_KEY_Return, xkb.XKB_KEY_KP_Enter => if (native.drawn_confirm) |id|
+                return .{ .clipboard_button = .{ .key = id, .action = .confirm } },
+            else => {},
+        };
         return switch (key) {
             xkb.XKB_KEY_Escape => if (native.menu != null) blk: {
                 native.menu = null;
@@ -165,15 +180,35 @@ pub const Native = struct {
         const text = try picker.Text.init(bytes);
         native.closeMenu();
         native.pressed_row = null;
+        native.pressed_control = null;
         return .{ .text = text };
     }
     fn motionAction(native: *Native, x: f32, y: f32) picker.Event {
         if (native.menu) |*menu| return if (menu.widget.hover(x, y)) .redraw else .ignored;
         return if (pixels.results.at(x, y)) |row| .{ .hover = row } else .ignored;
     }
+    fn clipControl(native: *const Native, x: f32, y: f32) ?picker.Event {
+        if (y >= 8 and y < 38 and x >= 8) {
+            if (native.clip_mode) {
+                if (x < 84) return .clipboard_back;
+                if (x >= 88 and x < 186) return .clipboard_refresh;
+            } else if (native.model != null and native.model.?.clipboard_dir != null and x < 132) return .clipboard_open;
+        }
+        if (!native.clip_mode) return null;
+        const row = pixels.results.at(x, y) orelse return null;
+        const key = native.clip_rows[row] orelse return null;
+        if (x >= 562 and x < 622) return .{ .clipboard_button = .{ .key = key, .action = .pin } };
+        if (x >= 624 and x < 704) {
+            const confirm = if (native.drawn_confirm) |id| key.same(id) else false;
+            return .{ .clipboard_button = .{ .key = key, .action = if (confirm) .confirm else .remove } };
+        }
+        return null;
+    }
+
     fn buttonDown(native: *Native, button: u8, x: f32, y: f32) picker.Event {
         return blk: {
             native.pressed_row = null;
+            native.pressed_control = null;
             if (native.menu) |*menu| {
                 if (menu.widget.at(x, y)) |index| {
                     if (button == button_left)
@@ -186,6 +221,7 @@ pub const Native = struct {
                 break :blk native.openTray(index, button, x, y);
             }
             if (button == button_left) {
+                native.pressed_control = native.clipControl(x, y);
                 native.pressed_row = pixels.results.at(x, y);
                 if (native.pressed_row) |row| break :blk .{ .hover = row };
             }
@@ -199,13 +235,22 @@ pub const Native = struct {
             // release selects; tray/menu actions retain their own path.
             if (button != button_left) break :blk .ignored;
             const pressed = native.pressed_row;
+            const control = native.pressed_control;
             native.pressed_row = null;
+            native.pressed_control = null;
+            if (control) |target| {
+                const released = native.clipControl(x, y) orelse break :blk .ignored;
+                if (native.menu != null or !std.meta.eql(target, released)) break :blk .ignored;
+                break :blk target;
+            }
+            if (native.clipControl(x, y) != null) break :blk .ignored;
             if (pressed == null or native.menu != null or pixels.results.at(x, y) != pressed) break :blk .ignored;
             break :blk .{ .click = pressed.? };
         };
     }
     fn scrollAction(native: *Native, rows: i8) picker.Event {
         native.pressed_row = null;
+        native.pressed_control = null;
         return if (native.menu != null) .ignored else .{ .scroll = rows };
     }
 
@@ -338,6 +383,9 @@ pub const Native = struct {
 
     fn drawContents(native: *Native, root: Canvas, frame: *const picker.Frame) !render.FractionalRect {
         native.evict(frame);
+        native.clip_mode = frame.table == .clipboard;
+        native.clip_rows = @splat(null);
+        native.drawn_confirm = null;
 
         var clock_bytes: [32]u8 = undefined;
         try native.drawToolbar(root, localClock(&clock_bytes) catch "--:--");
@@ -358,11 +406,17 @@ pub const Native = struct {
                 .unavailable => "Windows unavailable   ·   Tab: applications",
             },
             .notifications => "Notification history",
+            .clipboard => "Search clipboard",
         } else frame.query;
         const query_caret = try native.drawQuery(root, frame, query);
         const results = try root.child(pixels.results.bounds);
+        if (frame.clipboard) |browser| try native.drawClipboardStatus(root, frame, browser);
         for (frame.rowSlice(), 0..) |row, index| {
             const cell = try results.child(pixels.results.row(index) orelse return error.PickerRowOutOfBounds);
+            if (row == .clipboard) {
+                native.clip_rows[index] = row.clipboard.entry.key;
+                if (row.clipboard.confirm) native.drawn_confirm = row.clipboard.entry.key;
+            }
             try native.drawRow(cell, row, index == frame.selected_row);
         }
         try drawScrollbar(root, frame);
@@ -404,6 +458,7 @@ pub const Native = struct {
                 const metadata = try cell.child(.{ .x = 562, .y = 0, .width = 126, .height = cell.bounds.height });
                 try painter.draw(metadata, try formatWindowMetadata(window_row, &meta_buffer), secondary, 0, 5);
             },
+            .clipboard => |item| try native.drawClip(cell, item, selected, color),
             .notification => |record| {
                 const secondary: render.Rgb = if (selected) .{ .red = 180, .green = 190, .blue = 205 } else .{ .red = 135, .green = 140, .blue = 150 };
                 const fields = [_][]const u8{ record.app_name, record.summary, record.body };
@@ -415,6 +470,67 @@ pub const Native = struct {
                 }
             },
         }
+    }
+
+    fn drawClipboardStatus(native: *Native, root: Canvas, frame: *const picker.Frame, browser: *const Clipboard) !void {
+        const painter = native.text orelse return error.TextNotInitialized;
+        const muted: render.Rgb = .{ .red = 162, .green = 177, .blue = 201 };
+        if (frame.row_count == 0) {
+            const message: []const u8 = switch (browser.status) {
+                .disabled => "Set WAYSPOT_CLIPBOARD_DIR to your private history directory.",
+                .loading, .busy => "Loading clipboard history…",
+                .changed => "This copy changed. Refresh to see the latest history.",
+                .unavailable => "History unavailable. Check the watcher or refresh to retry.",
+                .ready => if (frame.query.len > "/clipboard ".len) "No matching previews" else "No copies in history yet",
+            };
+            try painter.draw(root, message, muted, 22, 114);
+        }
+        if (frame.query.len <= "/clipboard ".len and frame.preedit.len == 0) {
+            var buf: [72]u8 = undefined;
+            const hint: []const u8 = if (browser.confirm != null) "Enter to delete   ·   Esc to cancel" else if (browser.status == .busy) "Saving…" else if (browser.status == .loading) "Loading…" else if (browser.status == .ready)
+                try std.fmt.bufPrint(&buf, "Search previews   ·   {d}{s}   ·   F2 pin   ·   Del remove", .{ frame.total_count, if (browser.truncated()) "+" else "" })
+            else
+                "";
+            try painter.draw(root, hint, muted, 286, 54);
+        }
+    }
+
+    fn drawClip(native: *Native, cell: Canvas, item: Clipboard.Row, selected: bool, color: render.Rgb) !void {
+        const painter = native.text orelse return error.TextNotInitialized;
+        const entry = item.entry;
+        const secondary: render.Rgb = if (selected) .{ .red = 188, .green = 203, .blue = 224 } else .{ .red = 143, .green = 157, .blue = 178 };
+        const gold: render.Rgb = .{ .red = 244, .green = 197, .blue = 120 };
+        if (entry.key.pinned) try cell.fillRect(.{ .x = 0, .y = 2, .width = 3, .height = 24 }, gold);
+        if (item.thumbnail != null and item.thumbnail.?.width != 0) {
+            const thumb = item.thumbnail.?;
+            const source = try render.PixelView.init(&thumb.pixels, .{
+                .extent = .{ .width = thumb.width, .height = thumb.height },
+                .stride_bytes = thumb.width * 4,
+                .max_bytes = thumb.pixels.len,
+                .format = .rgba8,
+            });
+            const w = @as(f32, @floatFromInt(thumb.width)) / 2;
+            const h = @as(f32, @floatFromInt(thumb.height)) / 2;
+            try cell.drawImage(source, .{ .destination = .{ .x = 21 - w / 2, .y = 14 - h / 2, .width = w, .height = h }, .filter = .linear });
+        } else {
+            try cell.fillRect(.{ .x = 10, .y = 3, .width = 22, .height = 22 }, .{ .red = 46, .green = 63, .blue = 80 });
+            try painter.draw(cell, if (entry.image) "P" else "T", .{ .red = 142, .green = 202, .blue = 232 }, 16, 4);
+        }
+        const title = try cell.child(.{ .x = 42, .y = 0, .width = 366, .height = 28 });
+        try painter.draw(title, displayText(entry.title()), color, 0, 5);
+        var size_buf: [32]u8 = undefined;
+        const size = if (entry.bytes >= 1024 * 1024)
+            try std.fmt.bufPrint(&size_buf, "{d} MiB", .{@divTrunc(entry.bytes, 1024 * 1024)})
+        else if (entry.bytes >= 1024)
+            try std.fmt.bufPrint(&size_buf, "{d} KiB", .{@divTrunc(entry.bytes, 1024)})
+        else
+            try std.fmt.bufPrint(&size_buf, "{d} B", .{entry.bytes});
+        var age_buf: [32]u8 = undefined;
+        try painter.draw(try cell.child(.{ .x = 416, .y = 0, .width = 82, .height = 28 }), size, secondary, 0, 5);
+        try painter.draw(try cell.child(.{ .x = 500, .y = 0, .width = 51, .height = 28 }), try Clipboard.age(entry, &age_buf), secondary, 0, 5);
+        try painter.draw(cell, if (entry.key.pinned) "Unpin" else "Pin", if (entry.key.pinned) gold else secondary, 560, 5);
+        if (item.confirm) try cell.fillRect(.{ .x = 616, .y = 1, .width = 80, .height = 26 }, .{ .red = 130, .green = 48, .blue = 64 });
+        try painter.draw(cell, if (item.confirm) "Confirm" else "Delete", if (selected) .{ .red = 255, .green = 194, .blue = 194 } else secondary, 623, 5);
     }
 
     /// Retires the tray worker, renderer and surface, including its input focus.
@@ -491,6 +607,11 @@ pub const Native = struct {
         return native.clock_deadline;
     }
 
+    /// Borrow the current worker fd for the standalone poll set.
+    fn clipboardFd(native: *const Native) i32 {
+        return if (native.model) |model| model.clipboardFd() else -1;
+    }
+
     /// Milliseconds until the next useful turn, shared by both event loops.
     pub fn waitTimeout(native: *const Native) u64 {
         if (native.native_surface.?.drawBlocker() == null) return 0;
@@ -524,6 +645,12 @@ pub const Native = struct {
         }
         batch.more = display.input.hasFor(surface.surface.?.id);
         if (try native.trayReady()) surface.invalidate();
+        if (native.model) |model| {
+            if (model.clipboardReady() and batch.count < batch.items.len) {
+                batch.items[batch.count] = .redraw;
+                batch.count += 1;
+            }
+        }
         const now = native.ticks();
         if (now >= native.clock_deadline) {
             native.clock_deadline = now +| clockTimeout();
@@ -549,6 +676,7 @@ pub const Native = struct {
                 .{ .fd = native.ui_owner.nativeFd(), .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = native.tray_wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = native.stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = native.clipboardFd(), .events = std.posix.POLL.IN, .revents = 0 },
             };
             const ready = try std.posix.poll(&fds, @intCast(native.waitTimeout()));
             if (ready == 0) continue;
@@ -590,10 +718,13 @@ pub const Native = struct {
             .keyboard_enter => .redraw,
             .keyboard_leave, .ime_cancel => blk: {
                 native.pressed_row = null;
+                native.pressed_control = null;
                 break :blk .cancel_preedit;
             },
             .key => |key| blk: {
                 if (!key.pressed) break :blk .ignored;
+                if (key.repeated and key.symbol == xkb.XKB_KEY_Delete) break :blk .ignored;
+                native.pressed_control = null;
                 native.pressed_row = null;
                 if (key.text_len != 0) break :blk try native.textAction(key.utf8());
                 if (key.compose_consumed) break :blk .ignored;
@@ -604,6 +735,7 @@ pub const Native = struct {
                 const preedit = try picker.Text.init(edit.preedit.slice());
                 native.closeMenu();
                 native.pressed_row = null;
+                native.pressed_control = null;
                 break :blk .{ .edit = .{ .commit = commit, .preedit = preedit, .delete_before = edit.delete_before, .delete_after = edit.delete_after, .cursor_begin = edit.cursor_begin, .cursor_end = edit.cursor_end } };
             },
             .pointer_enter, .motion => |point| blk: {
@@ -612,6 +744,7 @@ pub const Native = struct {
             },
             .pointer_leave => blk: {
                 native.pressed_row = null;
+                native.pressed_control = null;
                 break :blk .ignored;
             },
             .button => |button| blk: {
@@ -888,6 +1021,13 @@ pub const Native = struct {
         const bar = try root.child(pixels.toolbar);
         try bar.fill(.{ .red = 29, .green = 33, .blue = 43 });
         const painter = native.text orelse return error.TextNotInitialized;
+        const accent: render.Rgb = .{ .red = 148, .green = 202, .blue = 247 };
+        if (native.clip_mode) {
+            try painter.draw(bar, "‹ Apps", accent, 10, 4);
+            try painter.draw(bar, "Refresh", accent, 87, 4);
+        } else if (native.model != null and native.model.?.clipboard_dir != null) {
+            try painter.draw(bar, "Clipboard", accent, 10, 4);
+        }
         const clock_region = try bar.child(pixels.clock_clip);
         try painter.draw(clock_region, label, .{ .red = 164, .green = 178, .blue = 198 }, 11, 3);
         for (native.tray_snapshot.entries[0..native.tray_snapshot.count], 0..) |*entry, index| {
@@ -1197,7 +1337,7 @@ fn rowApp(row: picker.Row) ?u16 {
     return switch (row) {
         .app => |index| index,
         .window => |window| window.app_index,
-        .table, .notification => null,
+        .table, .notification, .clipboard => null,
     };
 }
 
@@ -1643,6 +1783,7 @@ test "result canvas preserves all four row forms and contains overflowing app la
                     var buffer: [128]u8 = undefined;
                     try text(root, painter, try formatWindowMetadata(window_row, &buffer), secondary, 570, top, 126);
                 },
+                .clipboard => return error.UnexpectedFixtureRow,
                 .notification => |record| {
                     const secondary: render.Rgb = if (selected) .{ .red = 180, .green = 190, .blue = 205 } else .{ .red = 135, .green = 140, .blue = 150 };
                     try text(root, painter, displayText(record.app_name), secondary, 14, top, 150);
@@ -2014,4 +2155,21 @@ test "real picker presentation retains IME geometry and exact original query" {
     try std.testing.expectEqual(empty, error_anchor);
     try std.testing.expect(work.value == null);
     try std.testing.expectEqualStrings("abc", diagnostic.query);
+}
+
+test "clipboard controls require a matching rendered key and a separate confirm" {
+    var owner: UiOwner = .{};
+    var view = Native{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .clip_mode = true };
+    const key: Clipboard.Key = .{ .id = 5, .token = @splat(1), .pinned = true };
+    view.clip_rows[0] = key;
+    try std.testing.expectEqual(picker.Event.clipboard_pin, view.keyAction(xkb.XKB_KEY_F2));
+    try std.testing.expectEqual(picker.Event.clipboard_delete, view.keyAction(xkb.XKB_KEY_Delete));
+    try std.testing.expectEqual(picker.Event.enter, view.keyAction(xkb.XKB_KEY_Return));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, view.buttonDown(button_left, 650, 100));
+    try std.testing.expectEqual(picker.Event{ .clipboard_button = .{ .key = key, .action = .remove } }, view.buttonUp(button_left, 650, 100));
+    view.drawn_confirm = key;
+    try std.testing.expectEqual(picker.Event{ .clipboard_button = .{ .key = key, .action = .confirm } }, view.keyAction(xkb.XKB_KEY_Return));
+    try std.testing.expectEqual(picker.Event{ .hover = 0 }, view.buttonDown(button_left, 650, 100));
+    view.clip_rows[0].?.token = @splat(2);
+    try std.testing.expectEqual(picker.Event.ignored, view.buttonUp(button_left, 650, 100));
 }

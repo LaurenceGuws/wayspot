@@ -6,6 +6,7 @@ const grapheme_editor = @import("wattle_ui_grapheme_editor");
 const builtin = @import("builtin");
 const apps = @import("../apps/catalog.zig");
 const notification = @import("../notifications/history.zig");
+const Clipboard = @import("../clipboard/browser.zig");
 const navigator = @import("navigator.zig");
 
 /// Maximum committed query bytes, excluding the terminating zero.
@@ -22,6 +23,7 @@ pub const Table = enum {
     apps,
     windows,
     notifications,
+    clipboard,
 };
 
 /// Borrows one window and its independently established desktop application identity.
@@ -37,10 +39,11 @@ pub const Row = union(enum) {
     app: u16,
     window: WindowRow,
     notification: *const notification.Record,
+    clipboard: Clipboard.Row,
 };
 
 const Rows = union(Table) {
-    root: u2,
+    root: u3,
     apps: struct {
         applications: []const apps.App,
         matches: apps.Matches,
@@ -52,6 +55,7 @@ const Rows = union(Table) {
     },
     // Keep the 4096-record history out of every application search and window switch.
     notifications: *notification.History,
+    clipboard: *Clipboard,
 
     fn initApps(applications: []const apps.App, query: []const u8) !Rows {
         if (applications.len > apps.app_capacity) return error.TooManyApplications;
@@ -89,6 +93,10 @@ const Rows = union(Table) {
     fn deinit(rows: *Rows, allocator: std.mem.Allocator) void {
         switch (rows.*) {
             .root, .apps, .windows => {},
+            .clipboard => |browser| {
+                browser.deinit();
+                allocator.destroy(browser);
+            },
             .notifications => |history| {
                 history.deinit(allocator);
                 allocator.destroy(history);
@@ -97,11 +105,11 @@ const Rows = union(Table) {
     }
 
     fn initRoot(prefix: []const u8) Rows {
-        var matched: u2 = 0;
+        var matched: u3 = 0;
         for (root_rows, 0..) |root_row, index| {
             const name = tableName(root_row.table);
             if (prefix.len <= name.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) {
-                matched |= @as(u2, 1) << @intCast(index);
+                matched |= @as(u3, 1) << @intCast(index);
             }
         }
         return .{ .root = matched };
@@ -113,6 +121,7 @@ const Rows = union(Table) {
             .apps => |app_rows| app_rows.matches.count,
             .windows => |window_rows| window_rows.matches.count,
             .notifications => |history| history.count,
+            .clipboard => |browser| browser.count,
         };
     }
 
@@ -121,7 +130,7 @@ const Rows = union(Table) {
             .root => |matched| {
                 var found: usize = 0;
                 for (root_rows, 0..) |root_row, root_index| {
-                    if (matched & (@as(u2, 1) << @intCast(root_index)) == 0) continue;
+                    if (matched & (@as(u3, 1) << @intCast(root_index)) == 0) continue;
                     if (found == index) return root_row;
                     found += 1;
                 }
@@ -144,6 +153,7 @@ const Rows = union(Table) {
                     .workspace_position = window_rows.snapshot.workspacePosition(window_index),
                 } };
             },
+            .clipboard => |browser| .{ .clipboard = browser.row(index) orelse return null },
             .notifications => |history| {
                 if (index >= history.count) return null;
                 return .{ .notification = &history.records[history.count - 1 - index].? };
@@ -152,9 +162,10 @@ const Rows = union(Table) {
     }
 };
 
-const root_rows = [2]Row{
+const root_rows = [3]Row{
     .{ .table = .apps },
     .{ .table = .notifications },
+    .{ .table = .clipboard },
 };
 
 /// Returns the stable label and slash-route name for a table.
@@ -164,6 +175,7 @@ pub fn tableName(table: Table) [:0]const u8 {
         .apps => "apps",
         .windows => "windows",
         .notifications => "notifications",
+        .clipboard => "clipboard",
     };
 }
 
@@ -186,13 +198,14 @@ fn desktopIdMatchesAppId(desktop_id: []const u8, app_id: []const u8) bool {
 }
 
 comptime {
-    std.debug.assert(std.meta.fieldNames(Table).len == 4);
-    std.debug.assert(std.meta.fieldNames(Row).len == 4);
-    std.debug.assert(std.meta.fieldNames(Rows).len == 4);
+    std.debug.assert(std.meta.fieldNames(Table).len == 5);
+    std.debug.assert(std.meta.fieldNames(Row).len == 5);
+    std.debug.assert(std.meta.fieldNames(Rows).len == 5);
     std.debug.assert(apps.app_capacity <= std.math.maxInt(u16) + 1);
-    std.debug.assert(root_rows.len == 2);
+    std.debug.assert(root_rows.len == 3);
     std.debug.assert(root_rows[0].table == .apps);
     std.debug.assert(root_rows[1].table == .notifications);
+    std.debug.assert(root_rows[2].table == .clipboard);
 }
 
 /// Text owns bounded event bytes; the query owner validates their contents.
@@ -223,6 +236,12 @@ pub const Event = union(enum) {
     up,
     down,
     enter,
+    clipboard_open,
+    clipboard_back,
+    clipboard_refresh,
+    clipboard_pin,
+    clipboard_delete,
+    clipboard_button: struct { key: Clipboard.Key, action: enum { pin, remove, confirm } },
     text: Text,
     edit: struct { commit: Text, preedit: Text, delete_before: u32, delete_after: u32, cursor_begin: i32 = -1, cursor_end: i32 = -1 },
     cancel_preedit,
@@ -262,6 +281,7 @@ pub const WindowStatus = enum {
 /// Borrows the current model until the next successful state mutation.
 pub const Frame = struct {
     table: Table = .apps,
+    clipboard: ?*const Clipboard = null,
     query: [:0]const u8,
     preedit: []const u8 = "",
     preedit_cursor: [2]i32 = .{ -1, -1 },
@@ -427,6 +447,7 @@ pub const Action = union(enum) {
 pub const State = struct {
     allocator: std.mem.Allocator,
     self_pid: i64 = -1,
+    clipboard_dir: ?[]const u8 = null,
     window_backend: ?navigator.Backend = null,
     applications: []const apps.App,
     query: Query = .{},
@@ -442,6 +463,16 @@ pub const State = struct {
     window_snapshot: navigator.Snapshot = .{},
     events_since_draw: usize = 0,
     changed_since_draw: bool = false,
+
+    /// Both picker loops wake only when the current background job completes.
+    pub fn clipboardFd(state: *const State) i32 {
+        return if (state.rows == .clipboard) state.rows.clipboard.fd() else -1;
+    }
+
+    /// A completed fetch is adopted by advance, after queued input is handled.
+    pub fn clipboardReady(state: *const State) bool {
+        return state.rows == .clipboard and state.rows.clipboard.ready();
+    }
 
     /// Initializes the application table before the first frame.
     pub fn begin(state: *State) !void {
@@ -474,7 +505,37 @@ pub const State = struct {
         if (events.count > events.items.len) return error.PickerEventLimit;
         for (events.slice()) |event| {
             switch (event) {
-                .quit, .escape => return .dismiss,
+                .quit => return .dismiss,
+                .escape => {
+                    if (state.rows != .clipboard or state.rows.clipboard.confirm == null) return .dismiss;
+                    state.rows.clipboard.confirm = null;
+                },
+                .clipboard_open => {
+                    if (state.finder == .windows) try state.enterApplications();
+                    var query: Query = .{};
+                    try query.append("/clipboard ");
+                    try state.setQuery(history_reader, query);
+                },
+                .clipboard_back => try state.enterApplications(),
+                .clipboard_refresh => {
+                    if (state.rows != .clipboard) continue;
+                    state.rows.clipboard.submitRequest(.list);
+                },
+                .clipboard_pin, .clipboard_delete, .clipboard_button => {
+                    if (state.rows != .clipboard) continue;
+                    const browser = state.rows.clipboard;
+                    if (browser.status != .ready) continue;
+                    const target = browser.row(state.selected) orelse continue;
+                    const key = target.entry.key;
+                    if (event == .clipboard_button and !key.same(event.clipboard_button.key)) continue;
+                    if (event == .clipboard_pin or (event == .clipboard_button and event.clipboard_button.action == .pin)) {
+                        browser.submitRequest(.{ .pin = key });
+                    } else if (event == .clipboard_button and event.clipboard_button.action == .confirm) {
+                        if (target.confirm) browser.submitRequest(.{ .remove = key });
+                    } else {
+                        browser.confirm = key;
+                    }
+                },
                 .tab => {
                     if (state.finder == .windows) {
                         try state.enterApplications();
@@ -548,7 +609,30 @@ pub const State = struct {
                 .redraw => {},
                 .ignored => continue,
             }
+            if (state.rows == .clipboard) {
+                const browser = state.rows.clipboard;
+                if (browser.confirm) |key| {
+                    const current = browser.row(state.selected);
+                    if (current == null or !key.same(current.?.entry.key)) browser.confirm = null;
+                }
+            }
             state.changed_since_draw = true;
+        }
+        if (state.rows == .clipboard) {
+            const browser = state.rows.clipboard;
+            if (browser.ready()) {
+                if (browser.receive(clipTerm(state.query.text()))) {
+                    state.selected = 0;
+                    state.first = 0;
+                }
+                state.changed_since_draw = true;
+            }
+            if (browser.retireExpired()) {
+                state.selected = 0;
+                state.first = 0;
+                state.changed_since_draw = true;
+            }
+            browser.thumbnails(state.first, visible_row_capacity);
         }
         state.events_since_draw += events.count;
         if (events.more and state.events_since_draw < events_before_draw_capacity) return .wait;
@@ -575,9 +659,25 @@ pub const State = struct {
     }
 
     // zig-audit: acknowledge anytype
-    // reason: Only the notification route invokes the concrete history reader.
+    // reason: Only the notification route invokes the concrete notification reader.
     fn setQuery(state: *State, history_reader: anytype, query: Query) !void {
         const text = query.text();
+        if (state.finder == .applications and (std.mem.eql(u8, text, "/clipboard") or std.mem.startsWith(u8, text, "/clipboard "))) {
+            if (state.rows != .clipboard) {
+                const browser = try state.allocator.create(Clipboard);
+                browser.* = .{ .directory = state.clipboard_dir };
+                state.publishRows(.{ .clipboard = browser }, query);
+                browser.submitRequest(.list);
+            } else {
+                state.query = query;
+                state.clearPreedit();
+                state.query_from_ime = false;
+                state.selected = 0;
+                state.first = 0;
+            }
+            state.rows.clipboard.filter(clipTerm(text));
+            return;
+        }
         const rows = if (state.finder == .windows)
             try Rows.initWindows(state.applications, &state.window_snapshot, text)
         else if (text.len == 0 or text[0] != '/')
@@ -618,12 +718,13 @@ pub const State = struct {
                 std.debug.assert(table != .root and table != .windows);
                 try query.append("/");
                 try query.append(tableName(table));
+                if (table == .clipboard) try query.append(" ");
                 try state.setQuery(history_reader, query);
                 return null;
             },
             .app => |index| @intCast(index),
             .window => error.WindowRowUnexpected,
-            .notification => null,
+            .notification, .clipboard => null,
         };
     }
 
@@ -671,10 +772,15 @@ pub const State = struct {
     }
 };
 
+fn clipTerm(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text["/clipboard".len..], " ");
+}
+
 fn makeFrame(state: *const State) !Frame {
     const total = state.rows.count();
     var frame = Frame{
         .table = std.meta.activeTag(state.rows),
+        .clipboard = if (state.rows == .clipboard) state.rows.clipboard else null,
         .query = state.query.text(),
         .preedit = state.preedit.slice(),
         .preedit_cursor = state.preedit_cursor,
@@ -889,7 +995,8 @@ test "failed rows transition preserves query rows and selection" {
 
 test "root rows are static ordered and prefix filtered" {
     const root = Rows.initRoot("");
-    try std.testing.expectEqual(@as(usize, 2), root.count());
+    try std.testing.expectEqual(@as(usize, 3), root.count());
+    try std.testing.expectEqual(Row{ .table = .clipboard }, root.row(2).?);
     try std.testing.expectEqual(Row{ .table = .apps }, root.row(0).?);
     try std.testing.expectEqual(Row{ .table = .notifications }, root.row(1).?);
     const apps_root = Rows.initRoot("AP");
@@ -985,7 +1092,7 @@ fn fuzzRoutes(_: void, smith: *std.testing.Smith) !void {
     defer state.rows.deinit(std.testing.allocator);
     var history_reader: TestHistoryReader = .{};
     const edits = [_][]const u8{
-        "", "/", "/a", "/apps", "/apps alpha", "/n", "/notifications", "/unknown", "alpha",
+        "", "/", "/a", "/apps", "/apps alpha", "/n", "/notifications", "/c", "/clipboard", "/clipboard test", "/unknown", "alpha",
     };
     const count = smith.valueRangeAtMost(u8, 1, 32);
     for (0..count) |_| {
@@ -1008,7 +1115,7 @@ fn fuzzRoutes(_: void, smith: *std.testing.Smith) !void {
             },
             .app => |index| try std.testing.expectEqual(@as(?usize, index), result),
             .window => return error.UnexpectedWindowRow,
-            .notification => {
+            .notification, .clipboard => {
                 try std.testing.expectEqual(@as(?usize, null), result);
                 try std.testing.expectEqual(before, std.meta.activeTag(state.rows));
             },
@@ -1220,7 +1327,7 @@ test "failed history click preserves the previous route and selection" {
     try std.testing.expectEqualStrings("/", frame.query);
     try std.testing.expectEqualStrings("λ", frame.preedit);
     try std.testing.expectEqual(@as(usize, 0), frame.selected_row);
-    try std.testing.expectEqual(@as(usize, 2), frame.row_count);
+    try std.testing.expectEqual(root_rows.len, frame.row_count);
     try std.testing.expectEqual(@as(usize, 1), history.reads);
 }
 

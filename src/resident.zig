@@ -23,6 +23,7 @@ const PollSet = std.enums.EnumArray(enum {
     wallpaper,
     display,
     tray_worker,
+    clipboard_worker,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
@@ -236,6 +237,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
             .display = pollFd(ui_owner.nativeFd()),
+            .clipboard_worker = pollFd(if (current) |session| session.state.clipboardFd() else -1),
             .tray_worker = pollFd(if (current) |session| session.view.tray_wake_fd else -1),
         });
         const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;

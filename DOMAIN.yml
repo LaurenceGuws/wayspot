@@ -47,7 +47,11 @@ scope:
       scope: Snowman seat0 regular selection via ext-data-control v1
       storage: private SQLite directory with bounded age, count and payload bytes
       initial_selection: ignored
-      repeats: exact MIME and bytes, preserve first expiry
+      repeats: exact MIME and bytes, preserve first expiry and pin
+      picker: on-demand /clipboard snapshot via WAYSPOT_CLIPBOARD_DIR
+      actions: [search previews, refresh, pin, unpin, confirm deletion]
+      ordering: pinned first, newest first within each group, ordinary entries evicted first
+      pins: same age, count and payload limits
       publication: none
     apps:
       default: true
@@ -114,7 +118,7 @@ scope:
     commands: [wayspot resident status, wayspot picker, wayspot picker dismiss, wayspot wallpaper rotate]
     lifecycle: one sequential owner; individually enabled capabilities; no derived picker state while hidden
     graphical_lifetime: one native Wayland UI connection, independent surface leases; native Wattle picker/notification/wallpaper drawing; no SDL runtime or build dependency
-    external_effects: bounded tray fetch worker; synchronous image and CLI/menu effects remain
+    external_effects: bounded tray fetch and clipboard history jobs; synchronous image and CLI/menu effects remain
     compatibility: standalone commands retained; competing owners refused
   process_lifecycle:
     - the foreground session child owns and asserts its lifecycle

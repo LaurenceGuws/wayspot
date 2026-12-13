@@ -58,12 +58,14 @@ fn prepare(self: *Self, init: std.process.Init, ui_owner: *UiOwner, tray_enabled
     self.process = init;
     self.state = .{
         .allocator = init.gpa,
+        .clipboard_dir = init.environ_map.get("WAYSPOT_CLIPBOARD_DIR"),
         .self_pid = @intCast(std.os.linux.getpid()),
         .window_backend = navigator.backendForSession(init.environ_map.get("XDG_SESSION_DESKTOP")),
         .applications = self.discovery.list.slice(),
     };
     self.view = .{
         .ui_owner = ui_owner,
+        .model = &self.state,
         .applications = self.discovery.list.slice(),
         .allocator = init.gpa,
         .io = init.io,

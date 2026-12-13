@@ -88,8 +88,17 @@ block the shared resident or picker. Capture is opt-in and read-only with
 respect to the Wayland selection. Each transaction becomes history only
 after EOF and successful retention checks. The initial regular selection
 is a snapshot. Ignore it on every bind. Repeated copies change recency,
-preserving the original expiry. A clear cancels any in-flight transfer.
+preserving the pin and original expiry. A clear cancels any in-flight transfer.
 Only an explicit user action may ever restore a saved entry.
+
+The clipboard picker opens an existing private history on demand. Pins
+precede ordinary copies and both groups obey expiry, count and byte limits.
+An edit checks the displayed identity, generation, pin state and age in
+one SQLite statement. A stale or busy operation cannot target another row.
+The UI owns one bounded snapshot and a page of thumbnails. Workers own
+their connection, input and wake descriptor, and hold no picker pointers.
+Dismissal releases the UI interest immediately. An accepted edit may finish
+after dismissal. No read transaction crosses input, image decode or drawing.
 
 Wayspot has four established product modes:
 

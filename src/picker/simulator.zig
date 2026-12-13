@@ -826,7 +826,7 @@ test "slash root transitions to apps without reading history" {
         .{ .draw = .{
             .table = .root,
             .query = "/",
-            .rows = .{ .root = &.{ .apps, .notifications } },
+            .rows = .{ .root = &.{ .apps, .notifications, .clipboard } },
         } },
         .{ .wait = .{ .event = .{ .click = 0 } } },
         .{ .draw = .{
@@ -1142,4 +1142,23 @@ test "transcript refuses each incorrect viewport and editor witness" {
         try std.testing.expectEqual(expected.len, transcript.index);
         try std.testing.expectError(error.TranscriptMismatch, transcript.done());
     }
+}
+
+test "clipboard slash route stays open on Enter and returns to apps without capture" {
+    try simulate(&.{
+        .{ .init = .ok },
+        .{ .create = .ok },
+        .{ .draw = .{ .query = "" } },
+        .{ .wait = .{ .event = .{ .text = try picker.Text.init("/c") } } },
+        .{ .draw = .{ .table = .root, .query = "/c", .rows = .{ .root = &.{.clipboard} } } },
+        .{ .wait = .{ .event = .enter } },
+        .{ .draw = .{ .table = .clipboard, .query = "/clipboard " } },
+        .{ .wait = .{ .event = .enter } },
+        .{ .draw = .{ .table = .clipboard, .query = "/clipboard " } },
+        .{ .wait = .{ .event = .clipboard_back } },
+        .{ .draw = .{ .query = "" } },
+        .{ .wait = .{ .event = .quit } },
+        .destroy,
+        .quit,
+    });
 }
