@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const render = @import("wattle_render");
 const native_ui = @import("wattle_ui");
 const UiOwner = @import("../ui/owner.zig");
-const shm = @import("../ui/native_surface.zig");
+const shm = @import("../ui/surface.zig");
 
 const history = @import("history.zig");
 const Key = history.Key;

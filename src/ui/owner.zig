@@ -1,7 +1,7 @@
 //! Main-thread native display lifetime shared by the two graphical roles.
 const std = @import("std");
 const Self = @This();
-const shm = @import("native_surface.zig");
+const shm = @import("surface.zig");
 
 // One visible-session owner. Standalone and resident roles borrow the same
 // API; the resident retains no native connection while both roles are cold.

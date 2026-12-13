@@ -25,7 +25,7 @@ const button_left: u8 = 1;
 const button_middle: u8 = 2;
 const button_right: u8 = 3;
 const time = @import("time_c");
-const shm = @import("../ui/native_surface.zig");
+const shm = @import("../ui/surface.zig");
 const Input = shm.Input;
 const xkb = @import("xkb_c");
 

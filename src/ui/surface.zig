@@ -12,7 +12,7 @@ const zwlr = @import("wayland-protocols").zwlr;
 const wp = @import("wayland-protocols").wp;
 const Allocator = std.mem.Allocator;
 /// Input owner shared by native graphical roles.
-pub const Input = @import("native_input.zig");
+pub const Input = @import("input.zig");
 
 /// The two independently owned native layer roles.
 pub const Role = enum { picker, notification };
