@@ -48,7 +48,7 @@ scope:
       storage: private SQLite directory with bounded age, count and payload bytes
       initial_selection: ignored
       sensitive_offers: skip recognized markers before reading any representation
-      session_lock: unqualified with clipboard data control, synthetic trials only
+      session_lock: restricted Snowman headless trial only, clear both selections and close picker, explicit restore after unlock
       repeats: exact MIME and bytes, preserve first expiry and pin
       picker: on-demand /clipboard snapshot via resident directory or WAYSPOT_CLIPBOARD_DIR
       actions: [search previews, refresh, pin, unpin, confirm deletion, explicit restore]

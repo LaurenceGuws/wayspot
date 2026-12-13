@@ -73,12 +73,18 @@ ignores case and MIME parameters. This does not remove earlier copies.
 **Unmarked secrets can persist in plaintext**, including copies whose marker
 was lost in transit.
 
-Keep the trial off the live desktop. Snowman's private session lock rejects
-clipboard data control. Its ordinary selection tests cannot establish how
-a privileged watcher, history picker or restored selection behaves under
-lock. Wayspot has no independent lock signal. Replacing a restored copy
-stops its readers on source cancellation. Bytes already delivered or
-buffered in a pipe cannot be recalled.
+Keep the trial off the live desktop. On Snowman's restricted headless
+lock fixture with clipboard control enabled, locking clears both current
+selections, closes the picker and leaves saved history intact. Unlock
+leaves the clipboard empty until an explicit Restore or new copy. The
+compositor refuses restoration during lock and after locker abandonment.
+Cancellation stops the watcher's paste writers. Bytes already delivered
+or buffered in a pipe cannot be recalled.
+
+The ordinary Wattle desktop has no production session lock. Wayspot has
+no independent lock signal. The private test covers Wayland selections
+and picker presentation. It does not protect history from other processes
+running as your user.
 
 #### Resident capture
 
