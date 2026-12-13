@@ -43,16 +43,16 @@ scope:
 
   modes:
     clipboard:
-      activation: explicit foreground watch
+      activation: explicit foreground watch or opt-in resident clipboard object
       scope: Snowman seat0 regular selection via ext-data-control v1
       storage: private SQLite directory with bounded age, count and payload bytes
       initial_selection: ignored
       repeats: exact MIME and bytes, preserve first expiry and pin
-      picker: on-demand /clipboard snapshot via WAYSPOT_CLIPBOARD_DIR
+      picker: on-demand /clipboard snapshot via resident directory or WAYSPOT_CLIPBOARD_DIR
       actions: [search previews, refresh, pin, unpin, confirm deletion, explicit restore]
       ordering: pinned first, newest first within each group, ordinary entries evicted first
       pins: same age, count and payload limits
-      publication: explicit picker action only, foreground watcher owns regular selection until replaced, cleared or stopped
+      publication: explicit picker action only, watcher owns regular selection until replaced, cleared or stopped
       restore: per-publication echo suppression, no automatic retry, no simulated paste
     apps:
       default: true
@@ -114,11 +114,12 @@ scope:
 
   resident:
     entry: wayspot resident CONFIG
-    configuration: strict startup JSON; picker, notifications, tray booleans; wallpaper absolute directory or null
+    configuration: strict startup JSON; picker, notifications, tray booleans; wallpaper absolute directory or null, clipboard directory and optional limits object or null
     control: same-UID session-scoped bounded seqpacket listener
     commands: [wayspot resident status, wayspot picker, wayspot picker dismiss, wayspot wallpaper rotate]
     lifecycle: one sequential owner; individually enabled capabilities; no derived picker state while hidden
     graphical_lifetime: one native Wayland UI connection, independent surface leases; native Wattle picker/notification/wallpaper drawing; no SDL runtime or build dependency
+    clipboard: optional dedicated watcher thread, no UI lease, readiness and failures exposed in clipboard_state
     external_effects: bounded tray fetch and clipboard history jobs; synchronous image and CLI/menu effects remain
     compatibility: standalone commands retained; competing owners refused
   process_lifecycle:

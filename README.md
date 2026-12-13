@@ -61,13 +61,57 @@ not just an implementation detail.
 
 ### Clipboard history trial
 
-Run the watcher explicitly in a trusted Snowman session with
+Enable capture only in a trusted Snowman session with
 `features.clipboard_data_control` enabled. Use synthetic data for trials.
 The watcher ignores the initial seat0 selection and records only subsequent
 regular copies. This prevents a restart from re-importing expired or cleared
 history. It skips offers carrying a recognized sensitive marker, including
 the KDE password manager hint, before requesting any payload. It can still
 persist **unmarked secrets in plaintext**.
+
+#### Resident capture
+
+Capture is off by default. To enable it, create an owner-only directory
+(mode 0700) and add a `clipboard` object to the resident configuration.
+Use a literal absolute path. For example, a picker with background capture
+and the other services disabled can use this configuration.
+
+```json
+{
+  "picker": true,
+  "notifications": false,
+  "tray": false,
+  "clipboard": {
+    "directory": "/absolute/path/to/private-history",
+    "limits": {"entries": 2000, "days": 30}
+  }
+}
+```
+
+The resident starts one watcher on its own thread and uses the same directory
+for the picker. Capture continues while the picker is closed or disabled.
+Omit `clipboard` or set it to `null` to disable capture. The environment alone
+never enables it. The watcher needs a separate Wayland connection, so an
+inherited `WAYLAND_SOCKET` cannot be used with resident capture.
+
+`wayspot resident status` reports the configured `clipboard` flag and
+`clipboard_state`. Wait for `ready` before testing a copy.
+
+| State | Meaning |
+| --- | --- |
+| `disabled` | No resident capture was requested. |
+| `starting` | Waiting for the initial seat selection, which is ignored. |
+| `ready` | Listening for regular copies. |
+| `degraded` | A storage operation failed this run. The watcher keeps listening and the warning stays visible until restart. |
+| `failed` | The watcher stopped. Check the resident log for the cause. The other services remain available. |
+
+Status omits history content and paths. Invalid configuration fails at
+startup. A directory already in use, unavailable data control or a lost
+watcher connection leaves capture stopped until the resident is restarted.
+
+#### Standalone capture
+
+For a standalone trial, run one watcher in the foreground.
 
 ```bash
 export WAYSPOT_CLIPBOARD_DIR="$HOME/wayspot-clipboard-trial"
@@ -77,8 +121,8 @@ wayspot clipboard watch "$WAYSPOT_CLIPBOARD_DIR"
 
 The existing directory must be absolute, private and owned by the caller.
 Only one watcher may own that directory at a time. Stop with Ctrl+C.
-The optional final argument is a JSON object. Omitted
-fields use these defaults.
+The optional final argument and the resident's optional `limits` field
+accept the same JSON object. Omitted fields use these defaults.
 
 ```json
 {"total_bytes":2147483648,"copy_bytes":134217728,"entries":2000,"days":30}
@@ -110,11 +154,11 @@ watcher. After a crash SQLite recovers incomplete transactions on open.
 
 #### Browse the trial history
 
-Start the standalone picker or the resident with the same
-`WAYSPOT_CLIPBOARD_DIR` environment variable. For an existing trial,
-run the updated watcher once first to upgrade the database. The picker
-never creates history or starts a watcher. The resident uses the directory
-from its own startup environment.
+The resident picker uses its configured clipboard directory when present.
+Otherwise, a standalone picker or resident can use `WAYSPOT_CLIPBOARD_DIR`
+from its own startup environment to browse existing history. Use the
+same absolute directory spelling as the watcher. Start the updated watcher
+once to upgrade older trial databases. Browsing never starts capture.
 
 - Click **Clipboard** in the toolbar or type `/clipboard`. Use
   `/clipboard term` to filter the snapshot. Search matches the first
@@ -171,7 +215,8 @@ explicit JSON configuration file:
   "picker": true,
   "notifications": true,
   "tray": true,
-  "wallpaper": "/absolute/path/to/wallpapers"
+  "wallpaper": "/absolute/path/to/wallpapers",
+  "clipboard": null
 }
 ```
 
@@ -185,8 +230,9 @@ wayspot wallpaper rotate
 
 The first three capabilities default to enabled; set any to `false` to disable
 it. Wallpaper defaults to `null` (disabled) and otherwise requires an absolute
-image-directory path. Configuration is read at startup; unknown fields are
-rejected. Disabling tray also disables picker tray discovery. A hidden picker
+image-directory path. Clipboard capture defaults to `null`. See the
+clipboard trial above for its opt-in settings. Configuration is read at
+startup and unknown fields are rejected. Disabling tray also disables picker tray discovery. A hidden picker
 retains no application catalogue, surface, renderer or tray textures. The
 on-demand native UI connection opens on the first graphical role and retires
 on the last. Wallpaper
@@ -226,6 +272,9 @@ private D-Bus session and two headless outputs; the fixture requires Python
 with dbus-python and PyGObject, gdbus, grim, and a matching Snowman build.
 Provide the matching source-built `SNOWMAN_SIM_CLIENT` to also exercise the
 window finder using real private Wayland keyboard and pointer events.
+When `wl-copy` and `wl-paste` are available, this gate also checks opt-in
+capture, ownership, limits, contention, idle cost and restart on the private
+seat. Its receipt records a skip if wl-clipboard is unavailable.
 
 The opt-in `zig build native-surface-live` gate exercises the candidate
 native SHM surface owner on a disposable single-output Snowman session. Set

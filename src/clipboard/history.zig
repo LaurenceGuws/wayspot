@@ -25,7 +25,8 @@ pub const Limits = struct {
     entries: u32 = 2000,
     days: u32 = 30,
 
-    fn validate(l: Limits) !void {
+    /// Reject invalid bounds before starting either kind of watcher.
+    pub fn validate(l: Limits) !void {
         if (l.copy_bytes <= 0 or l.copy_bytes > l.total_bytes or l.entries == 0 or l.days == 0)
             return error.InvalidClipboardLimits;
     }

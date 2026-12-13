@@ -82,16 +82,22 @@ memory when evaluating a resident rather than optimizing a misleading number.
 
 ## 4. Scope does not define mission
 
-The clipboard retention trial is an explicit foreground command with its
-own connection. A slow producer or a synchronous SQLite commit must not
-block the shared resident or picker. Capture is opt-in and read-only with
+The clipboard retention trial uses one watcher loop for the foreground
+command and opt-in resident capture. A directory lock admits one owner.
+The resident starts a single joinable thread with its own Wayland
+connection, SQLite handle, restore endpoint and transfer state. The main
+loop observes only atomic capture status and remains responsive to input
+and commands during slow transfers and synchronous commits. Only the main
+thread consumes process signals. Closing its private stop pipe wakes the
+watcher before join. The configuration outlives both the picker and watcher.
+No clipboard connection is opened when capture is disabled. Capture is opt-in and read-only with
 respect to the Wayland selection. Each transaction becomes history only
 after EOF and successful retention checks. The initial regular selection
 is a snapshot. Ignore it on every bind. Repeated copies change recency,
 preserving the pin and original expiry. A clear cancels any in-flight transfer.
 Only an explicit user action may ever restore a saved entry.
 
-The foreground watcher owns the regular selection after restoration.
+The watcher owns the regular selection after restoration.
 The picker sends a displayed row key and monotonic click time over a
 separate same-UID socket scoped to the display and private directory.
 A stale click, changed row, busy capture or disconnected requester cancels
@@ -432,7 +438,7 @@ change. Keep the present immediate path as the correctness reference.
 
 ## 8. Shared resident ownership
 
-The picker, notifications, wallpaper and tray watcher can now share one
+The picker, notifications, wallpaper, tray watcher and optional clipboard watcher share one
 individually configurable Zig resident. This supersedes the fresh-process-only
 requirement; the standalone entrypoints remain for compatibility. Preserve fresh application discovery and
 independent capability lifecycles. Prefer one sequential state owner, native
@@ -462,7 +468,7 @@ buffer proxy does not require a release wait. Bound work and retained
 resources, not the lifetime count of valid events. The real Wayland gate
 checks zero publications on unrelated toplevel and layer-shell churn,
 continued surface identity and correct pixels after rotation/fullscreen exit.
-The resident uses one authenticated seqpacket command listener, explicit
+The resident uses an authenticated seqpacket command listener, explicit
 configuration and one primary thread. A legacy wallpaper identity reservation
 prevents a competing standalone publisher. The existing tray fetch worker
 returns completion through an eventfd; its lifetime is bounded by the picker.

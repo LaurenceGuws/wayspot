@@ -109,6 +109,7 @@ for i, color in enumerate(sorted(colors)):
             "schema": "snowman-config/v2",
             "backend": {"driver": "headless", "input": "none", "headless_outputs": 2},
             "private": {"display_control": True, "second_seat": actor is not None},
+            "features": {"clipboard_data_control": True},
             "workspaces": {"initial_count": 3},
             "layout": {"default_mode": "monocle"},
             "session": {"publish_environment": False, "children": []},
@@ -787,6 +788,88 @@ def new_attach(name, role, offset=0):
     return m and re.search(
         r"wl_surface[#@]" + m.group(2) + r"\.attach\(wl_buffer", text[m.end() :]
     )
+
+
+def verify_clipboard():
+    """Exercise capture with no visible UI, using only the disposable seat."""
+    import sqlite3
+    from contextlib import closing
+
+    if not all(shutil.which(name, path=env["PATH"]) for name in ("wl-copy", "wl-paste")):
+        return {"skipped": "wl-clipboard unavailable"}
+    directory = root / "history"
+    directory.mkdir(mode=0o700)
+    config = root / "capture.json"
+    combined = json.loads((root / "resident.json").read_text())
+    combined["clipboard"] = {
+        "directory": str(directory),
+        "limits": {"entries": 2, "copy_bytes": 32},
+    }
+    config.write_text(json.dumps(combined))
+
+    def publish(value):
+        source = start(
+            ["wl-copy", "--foreground", "--seat", "seat0", "--type", "text/plain", value],
+            "copy-" + str(len(children)),
+        )
+        wait(
+            lambda: source.poll() is None and run(
+                "wl-paste", "--seat", "seat0", "--no-newline", "--type", "text/plain"
+            ).stdout == value,
+            "synthetic regular selection",
+        )
+        return source
+
+    def rows():
+        with closing(sqlite3.connect(directory / "clipboard.sqlite3")) as db:
+            return db.execute("SELECT data FROM chunks ORDER BY copy").fetchall()
+
+    publish("already present")
+    owner = start([candidate, "resident", config], "capture")
+    wait(
+        lambda: status()["clipboard_state"] == "ready" and status()["wallpaper_outputs"] == 2,
+        "clipboard and wallpaper ready",
+    )
+    state = status()
+    assert state["pid"] == owner.pid and state["clipboard"]
+    assert owner_pid("org.freedesktop.Notifications") == owner.pid
+    assert owner_pid("org.kde.StatusNotifierWatcher") == owner.pid
+    assert state["native_ui_users"] == 0 and not state["picker_visible"]
+    assert str(directory) not in json.dumps(state) and rows() == []
+    duplicate = run(candidate, "clipboard", "watch", directory, check=False)
+    assert duplicate.returncode != 0 and "ClipboardHistoryAlreadyOwned" in duplicate.stderr
+    publish("first")
+    wait(lambda: rows() == [(b"first",)], "first background copy")
+    publish("x" * 33)
+    publish("second")
+    wait(lambda: rows() == [(b"first",), (b"second",)], "oversize skip")
+    with closing(sqlite3.connect(directory / "clipboard.sqlite3")) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        publish("locked")
+        wait(lambda: status()["clipboard_state"] == "degraded", "storage failure visible")
+        run(candidate, "picker")
+        wait(lambda: status()["picker_visible"], "picker usable under storage contention")
+        run(candidate, "picker", "dismiss")
+        db.rollback()
+    assert rows() == [(b"first",), (b"second",)]
+    last = publish("third")
+    wait(lambda: rows() == [(b"second",), (b"third",)], "configured retention")
+    idle = sample([owner])
+    assert idle["cpu_ticks_delta"] <= 1 and idle["threads"] == 2, idle
+    assert stop(owner) == 0
+    again = start([candidate, "resident", config], "capture-restart")
+    wait(lambda: status()["clipboard_state"] == "ready", "history lock released")
+    assert rows() == [(b"second",), (b"third",)]
+    assert stop(again) == 0
+    stop(last)
+    return {
+        "background": True,
+        "limits": True,
+        "exclusive": True,
+        "contention_recovery": True,
+        "restart": True,
+        "idle": idle,
+    }
 
 
 def verify_window_finder(resident):
@@ -1488,6 +1571,8 @@ try:
     assert state == {
         "schema": "wayspot-resident/v1",
         "pid": disabled.pid,
+        "clipboard": False,
+        "clipboard_state": "disabled",
         "picker": False,
         "picker_visible": False,
         "notifications": False,
@@ -1513,6 +1598,7 @@ try:
         == 0
     )
     assert stop(disabled) == 0
+    capture_result = verify_clipboard()
     picker_ab = None
     full_ab = None
     notification_acceptance = None
@@ -1573,6 +1659,7 @@ try:
         "notification_acceptance": notification_acceptance,
         "wallpaper_rotations": 4,
         "disabled_pass": True,
+        "clipboard": capture_result,
         "tray_fetch_pass": True,
         "detached_launch_mask_pass": True,
         "window_finder": finder,

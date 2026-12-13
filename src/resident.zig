@@ -8,6 +8,7 @@ const Picker = @import("picker/session.zig");
 const picker = @import("picker/root.zig");
 const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/wayland.zig").Service;
+const Clipboard = @import("clipboard/watch.zig");
 const Watcher = @import("tray/watcher.zig").Watcher;
 
 const config_capacity = 16 * 1024;
@@ -32,6 +33,7 @@ pub const Config = struct {
     notifications: bool = true,
     tray: bool = true,
     wallpaper: ?[]const u8 = null,
+    clipboard: ?Clipboard.Config = null,
 };
 
 /// Derives the session identity from its exact runtime and display names.
@@ -84,6 +86,11 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     defer parsed.deinit();
     const config = parsed.value;
     if (config.wallpaper) |root| if (!std.fs.path.isAbsolute(root)) return error.WallpaperRootInvalid;
+    if (config.clipboard) |capture| {
+        try capture.validate();
+        // An inherited single connection cannot be consumed by two owners.
+        if (init.environ_map.get("WAYLAND_SOCKET") != null) return error.ClipboardNeedsDedicatedConnection;
+    }
     const stop = try Stop.open();
     defer stop.close();
     const identity = try signature(init);
@@ -103,6 +110,10 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     var tray: ?Watcher = if (config.tray) .{} else null;
     defer if (tray) |*service| service.close();
     if (tray) |*service| try service.open();
+    var clipboard: Clipboard.Resident = .{};
+    defer clipboard.deinit();
+    if (config.clipboard) |capture| try clipboard.start(init, capture);
+    const picker_directory = if (config.clipboard) |capture| capture.directory else init.environ_map.get("WAYSPOT_CLIPBOARD_DIR");
     var current: ?*Picker = null;
     defer closePicker(&current, .dismiss);
     var rotating = false;
@@ -155,7 +166,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         control.reject(error.PickerDisabled);
                     } else if (current != null) {
                         control.reply("ok\n");
-                    } else if (Picker.open(init, &ui_owner, config.tray)) |session| {
+                    } else if (Picker.open(init, &ui_owner, config.tray, picker_directory)) |session| {
                         current = session;
                         control.reply("ok\n");
                     } else |err| control.reject(err);
@@ -183,6 +194,8 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         .pid = std.os.linux.getpid(),
                         .picker = config.picker,
                         .picker_visible = current != null,
+                        .clipboard = config.clipboard != null,
+                        .clipboard_state = clipboard.status(),
                         .notifications = config.notifications,
                         .notification_visible = if (notifications) |*service| service.visible() else false,
                         .wallpaper = wallpaper != null,
@@ -390,4 +403,34 @@ test "resident poll distinguishes timeout from actual descriptor readiness" {
     try file.writeStreamingAll(io, std.mem.asBytes(&value));
     try std.testing.expectEqual(@as(?usize, 1), try pollTurn(io, &fds, 0));
     try std.testing.expect(fds[0].revents & posix.POLL.IN != 0);
+}
+
+test "clipboard capture requires explicit private path and validated limits" {
+    const t = std.testing;
+    const defaults = try std.json.parseFromSlice(Config, t.allocator, "{}", .{});
+    defer defaults.deinit();
+    try t.expect(defaults.value.clipboard == null);
+    const off = try std.json.parseFromSlice(Config, t.allocator, "{\"clipboard\":null}", .{});
+    defer off.deinit();
+    try t.expect(off.value.clipboard == null);
+    const enabled = try std.json.parseFromSlice(Config, t.allocator,
+        \\{"picker":false,"clipboard":{"directory":"/private/history","limits":{"days":7,"entries":12}}}
+    , .{});
+    defer enabled.deinit();
+    const capture = enabled.value.clipboard.?;
+    try capture.validate();
+    try t.expectEqual(7, capture.limits.days);
+    try t.expectEqual(12, capture.limits.entries);
+    try t.expectEqual(128 * 1024 * 1024, capture.limits.copy_bytes);
+    try t.expectEqual(2 * 1024 * 1024 * 1024, capture.limits.total_bytes);
+    try t.expectError(error.MissingField, std.json.parseFromSlice(Config, t.allocator, "{\"clipboard\":{}}", .{}));
+    try t.expectError(error.UnknownField, std.json.parseFromSlice(Config, t.allocator,
+        \\{"clipboard":{"directory":"/private/history","limits":{"day":3}}}
+    , .{}));
+    for ([_][]const u8{ "", "relative", "/private\x00other" }) |directory| {
+        const invalid: Clipboard.Config = .{ .directory = directory };
+        try t.expectError(error.PrivateClipboardDirectoryRequired, invalid.validate());
+    }
+    const invalid: Clipboard.Config = .{ .directory = "/private", .limits = .{ .total_bytes = 1 } };
+    try t.expectError(error.InvalidClipboardLimits, invalid.validate());
 }

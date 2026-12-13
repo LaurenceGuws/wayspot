@@ -20,7 +20,7 @@ view: View,
 pub fn run(init: std.process.Init) !u8 {
     var ui_owner: UiOwner = .{ .env = init.environ_map };
     var self: Self = undefined;
-    try self.prepare(init, &ui_owner, true);
+    try self.prepare(init, &ui_owner, true, init.environ_map.get("WAYSPOT_CLIPBOARD_DIR"));
     defer self.deinit();
     self.discovery.log();
     self.runStandalone() catch |err| {
@@ -43,20 +43,19 @@ fn runStandalone(self: *Self) !void {
 }
 
 /// Opens one resident invocation on the shared display, rolling back partial startup.
-pub fn open(init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool) !*Self {
+pub fn open(init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool, directory: ?[]const u8) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
-    try self.prepare(init, ui_owner, tray_enabled);
+    try self.prepare(init, ui_owner, tray_enabled, directory);
     errdefer self.deinit();
     try picker.open(&self.state, &self.view);
     return self;
 }
 
 // Initialise in place because state and view borrow slices into this session.
-fn prepare(self: *Self, init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool) !void {
+fn prepare(self: *Self, init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool, directory: ?[]const u8) !void {
     self.discovery = try desktop_files.discover(init.gpa, init.io, init.environ_map);
     self.process = init;
-    const directory = init.environ_map.get("WAYSPOT_CLIPBOARD_DIR");
     self.state = .{
         .allocator = init.gpa,
         .clipboard_dir = directory,

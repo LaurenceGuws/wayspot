@@ -1,4 +1,4 @@
-//! Explicit foreground clipboard history trial. Explicit restore only. No primary selection,
+//! Opt-in resident or foreground clipboard history. Explicit restore only. No primary selection,
 //! UI connection, or access to any seat other than Snowman's seat0.
 const std = @import("std");
 const linux = std.os.linux;
@@ -10,6 +10,63 @@ const History = @import("history.zig");
 const Control = @import("../control.zig");
 const Restore = @import("restore.zig");
 const Self = @This();
+
+/// Resident configuration is independent of the standalone picker environment.
+pub const Config = struct {
+    directory: []const u8,
+    limits: History.Limits = .{},
+
+    /// Path and policy errors in the startup JSON are configuration failures.
+    pub fn validate(config: Config) !void {
+        if (!std.fs.path.isAbsolute(config.directory) or std.mem.indexOfScalar(u8, config.directory, 0) != null or
+            config.directory.len + "/clipboard.sqlite3".len >= std.fs.max_path_bytes) return error.PrivateClipboardDirectoryRequired;
+        try config.limits.validate();
+    }
+};
+
+/// The UI reads only this state. The watcher owns its connection, SQLite
+/// transactions, restore sources and all transfers until it exits.
+pub const Resident = struct {
+    const State = enum(u8) { disabled, starting, ready, degraded, failed };
+    state: std.atomic.Value(State) = .init(.disabled),
+    thread: ?std.Thread = null,
+    stop: [2]i32 = .{ -1, -1 },
+
+    /// Start after the main thread blocks process signals. The parsed config
+    /// and environment remain immutable and alive until deinit joins the thread.
+    pub fn start(self: *Resident, init: std.process.Init, config: Config) !void {
+        std.debug.assert(self.thread == null);
+        if (linux.errno(linux.pipe2(&self.stop, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.ClipboardPipe;
+        errdefer {
+            Restore.closeFd(self.stop[0]);
+            Restore.closeFd(self.stop[1]);
+        }
+        self.state.store(.starting, .release);
+        self.thread = try std.Thread.spawn(.{}, worker, .{ self, init, config });
+    }
+
+    fn worker(self: *Resident, init: std.process.Init, config: Config) void {
+        serve(init, config, self.stop[0], self) catch |err| {
+            self.state.store(.failed, .release);
+            std.log.err("resident clipboard stopped ({s})", .{@errorName(err)});
+        };
+    }
+
+    /// Only the first regular selection event establishes capture readiness.
+    pub fn status(self: *const Resident) []const u8 {
+        return @tagName(self.state.load(.acquire));
+    }
+
+    /// Closing the only writer wakes the watcher's blocking poll, including
+    /// during an empty transfer. The resident alone consumes process signals.
+    pub fn deinit(self: *Resident) void {
+        const thread = self.thread orelse return;
+        Restore.closeFd(self.stop[1]);
+        thread.join();
+        Restore.closeFd(self.stop[0]);
+        self.* = .{};
+    }
+};
 
 const Offer = struct {
     object: ext.DataControlOfferV1,
@@ -31,6 +88,7 @@ const Offer = struct {
 
 io: std.Io,
 history: *History,
+resident: ?*Resident = null,
 manager: ?ext.DataControlManagerV1 = null,
 manager_global: ?u32 = null,
 seats: [16]?struct { global: u32, object: wl.Seat } = @splat(null),
@@ -124,6 +182,9 @@ fn onDevice(self: *Self, conn: *Connection, _: ext.DataControlDeviceV1, event: e
             // The first event reports state at bind, even if empty. A restart
             // must never capture a stale, expired or deliberately removed copy.
             self.initial_selection = false;
+            if (initial) {
+                if (self.resident) |resident| resident.state.store(if (self.storage_failures == 0) .ready else .degraded, .release);
+            }
             self.selection_at = self.tick();
             // Any newer selection, including a clear, supersedes unfinished staging.
             if (self.staging != null and self.staging.?.source == null) self.discardStage();
@@ -192,6 +253,9 @@ fn storageFailure(self: *Self, reason: []const u8) void {
     // Do not emit payloads, MIME strings, database details or a log per copy.
     if (self.storage_failures == 0) std.log.warn("clipboard history operation skipped ({s}), further failures suppressed", .{reason});
     self.storage_failures +|= 1;
+    if (!self.initial_selection) {
+        if (self.resident) |resident| resident.state.store(.degraded, .release);
+    }
 }
 
 fn nextPrune(self: *Self, now: i64) i64 {
@@ -297,7 +361,16 @@ fn command(self: *Self, directory: i32) !void {
 pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !void {
     const limits = try std.json.parseFromSlice(History.Limits, init.gpa, options, .{});
     defer limits.deinit();
-    if (!std.fs.path.isAbsolute(directory)) return error.PrivateClipboardDirectoryRequired;
+    const config: Config = .{ .directory = directory, .limits = limits.value };
+    try config.validate();
+    const stop = try Stop.open();
+    defer stop.close();
+    try serve(init, config, stop.fd, null);
+    try Stop.consume(init.io, stop.fd);
+}
+
+fn serve(init: std.process.Init, config: Config, stop_fd: i32, resident: ?*Resident) !void {
+    const directory = config.directory;
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const dir: std.Io.File = .{
         .handle = try std.posix.openat(linux.AT.FDCWD, directory, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0),
@@ -311,15 +384,13 @@ pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !
     if (!try dir.tryLock(init.io, .exclusive)) return error.ClipboardHistoryAlreadyOwned;
     defer dir.unlock(init.io);
     const path = try std.mem.printSentinel(&path_buffer, "{s}/clipboard.sqlite3", .{directory}, 0);
-    const stop = try Stop.open();
-    defer stop.close();
-    var conn = try Connection.connect(init.gpa, init.io, init.environ_map);
+    var conn = try Connection.connect(std.heap.c_allocator, init.io, init.environ_map);
     defer conn.deinit();
     const timeout: linux.timeval = .{ .sec = 2, .usec = 0 };
     if (linux.errno(linux.setsockopt(conn.fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval))) != .SUCCESS) return error.NativeSendTimeoutSetup;
-    var history = try History.open(path, limits.value, std.Io.Clock.real.now(init.io).toSeconds());
+    var history = try History.open(path, config.limits, std.Io.Clock.real.now(init.io).toSeconds());
     defer history.deinit();
-    var self: Self = .{ .io = init.io, .history = &history };
+    var self: Self = .{ .io = init.io, .history = &history, .resident = resident };
     self.control = try Control.open(&(try Restore.endpoint(init, directory)));
     defer self.control.deinit();
     defer if (self.staging) |*stage| stage.deinit();
@@ -355,7 +426,7 @@ pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !
             wake = if (stage.chunks != null) at else self.control.deadline orelse at + 30_000;
         }
         var fds: [5 + Restore.capacity]std.posix.pollfd = @splat(.{ .fd = -1, .events = std.posix.POLL.IN, .revents = 0 });
-        fds[0].fd = stop.fd;
+        fds[0].fd = stop_fd;
         fds[1].fd = conn.fd;
         fds[2].fd = if (self.transfer) |t| t.reader.handle else -1;
         fds[3].fd = self.control.listener;
@@ -364,7 +435,7 @@ pub fn run(init: std.process.Init, directory: []const u8, options: []const u8) !
         // zig-audit: acknowledge discard
         // reason: A timeout can advance staging too. Each owner checks its own revents and deadline.
         _ = try std.posix.poll(&fds, @intCast(wake -| at));
-        if (fds[0].revents != 0) return Stop.consume(init.io, stop.fd);
+        if (fds[0].revents != 0) return;
         if (fds[1].revents != 0) {
             try conn.read();
             // zig-audit: acknowledge discard
@@ -411,7 +482,10 @@ test "clipboard initial, marked and primary offers only send destroy, clear abor
     const testing = std.testing;
     var h = try History.open(":memory:", .{}, 0);
     defer h.deinit();
-    var self: Self = .{ .io = testing.io, .history = &h };
+    var owner: Resident = .{};
+    try testing.expectEqualStrings("disabled", owner.status());
+    owner.state.store(.starting, .release);
+    var self: Self = .{ .io = testing.io, .history = &h, .resident = &owner };
     defer if (self.transfer) |t| t.reader.close(testing.io);
     var fds: [2]i32 = undefined;
     try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
@@ -431,6 +505,7 @@ test "clipboard initial, marked and primary offers only send destroy, clear abor
         try self.onMime(&conn, object, .{ .offer = .{ .mime_type = "text/plain" } });
         if (kind == .sensitive) try self.onMime(&conn, object, .{ .offer = .{ .mime_type = "x-kde-passwordManagerHint" } });
         try self.onDevice(&conn, device, if (kind == .primary) .{ .primary_selection = .{ .id = object } } else .{ .selection = .{ .id = object } });
+        try testing.expectEqualStrings("ready", owner.status());
         try testing.expect(self.pending == null);
         try testing.expectEqual(kind == .ordinary, self.transfer != null);
         if (kind == .ordinary) break;
