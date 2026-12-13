@@ -80,17 +80,16 @@ pub const Native = struct {
     query_presentation: ?*QueryPresentation = null,
     icons: [picker.visible_row_capacity]Icon = undefined,
     icon_count: usize = 0,
-    pending_icons: bool = false,
+    clock_deadline: u64 = 0,
     initialized: bool = false,
     text_started: bool = false,
     tray_enabled: bool = true,
     tray_wake_fd: std.posix.fd_t = -1,
-    tray_fetched: bool = false,
     tray_threads_initialized: bool = false,
     tray_worker: ?std.Thread = null,
     tray_worker_ready: std.atomic.Value(bool) = .init(false),
     tray_stop: std.atomic.Value(bool) = .init(false),
-    tray_next_refresh: u64 = 0,
+    tray_next_refresh: ?u64 = null,
     tray_worker_snapshot: ?tray.Snapshot = null,
     tray_snapshot: tray.Snapshot = .{},
     tray_textures: [tray.capacity]?render.Texture = @splat(null),
@@ -379,19 +378,15 @@ pub const Native = struct {
     }
 
     fn afterDraw(native: *Native, frame: *const picker.Frame) !void {
+        native.clock_deadline = native.ticks() +| clockTimeout();
         if (try native.firstMissing(frame)) |app_index| {
-            native.pending_icons = true;
             try native.load(app_index);
+            // The frame callback and buffer release drive the next icon.
             native.native_surface.?.invalidate();
-        } else {
-            native.pending_icons = false;
         }
         // Give application icons priority over tray setup. Both follow the
         // first useful frame; a slow D-Bus item never delays picker results.
-        if (native.tray_enabled and !native.tray_fetched and native.tray_worker == null) {
-            native.tray_fetched = true;
-            native.startTrayFetch();
-        }
+        if (native.tray_enabled and native.tray_next_refresh == null) native.startTrayFetch();
     }
 
     // Row semantics (application lookup, title and workspace metadata,
@@ -494,7 +489,7 @@ pub const Native = struct {
         native.initialized = false;
     }
 
-    fn ticks(native: *Native) u64 {
+    fn ticks(native: *const Native) u64 {
         return @intCast(std.Io.Clock.awake.now(native.io).toMilliseconds());
     }
 
@@ -502,46 +497,35 @@ pub const Native = struct {
         try UiOwner.readBefore(native.native_display.?, native.io, start);
     }
 
-    /// Borrows the current display descriptor, or -1 after release.
-    pub fn fd(native: *const Native) std.posix.fd_t {
-        return if (native.native_display) |display| display.fd() else -1;
+    // A running worker owns the eventfd wake. Reconsider the refresh time as
+    // soon as it finishes, including when no new snapshot was available.
+    fn timerDeadline(native: *const Native) u64 {
+        if (native.tray_worker == null) {
+            if (native.tray_next_refresh) |next| return @min(native.clock_deadline, next);
+        }
+        return native.clock_deadline;
     }
 
-    /// Reports that the active native role can no longer accept input.
-    pub fn closed(native: *const Native) bool {
-        return native.native_surface.?.closed or native.native_display.?.failed;
+    /// Milliseconds until the next useful turn, shared by both event loops.
+    pub fn waitTimeout(native: *const Native) u64 {
+        if (native.native_surface.?.drawBlocker() == null) return 0;
+        const now = std.Io.Clock.awake.now(native.io);
+        const timer = native.timerDeadline() -| @as(u64, @intCast(now.toMilliseconds()));
+        const deadline = native.native_display.?.input.repeatDeadline() orelse return timer;
+        const delta = @max(0, now.durationTo(deadline).toNanoseconds());
+        const repeat: u64 = @intCast(@divTrunc(delta + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+        return @min(timer, repeat);
     }
 
-    /// Returns the remaining monotonic delay until the next eligible key repeat.
-    pub fn repeatWake(native: *const Native) ?u64 {
-        const deadline = native.native_display.?.input.repeatDeadline() orelse return null;
-        const delta = @max(0, std.Io.Clock.awake.now(native.io).durationTo(deadline).toNanoseconds());
-        return @intCast(@divTrunc(delta + std.time.ns_per_ms - 1, std.time.ns_per_ms));
-    }
-
-    /// Reports a dirty surface whose presentation fences admit another frame.
-    pub fn hasPendingDraw(native: *const Native) bool {
-        return native.native_surface.?.dirty and native.canDraw();
-    }
-
-    fn canDraw(native: *const Native) bool {
-        const surface = native.native_surface orelse return false;
-        if (surface.closed or surface.extent == null or !surface.presenter.?.ready()) return false;
-        var busy: usize = 0;
-        for (surface.pool.?.buffers.items) |buffer| if (buffer.state == .busy) {
-            busy += 1;
-        };
-        return busy < shm.max_buffers;
-    }
-
-    /// Drains a bounded portion of this role's input and redraw readiness.
+    /// Consume one bounded batch without waiting. A dirty surface retains
+    /// redraw work when the batch is full or presentation is still fenced.
     pub fn nativeEvents(native: *Native, batch: *picker.Events) !void {
+        std.debug.assert(batch.count == 0 and !batch.more);
         const display = native.native_display.?;
-        if (native.closed()) {
-            if (batch.count < batch.items.len) {
-                batch.items[batch.count] = .quit;
-                batch.count += 1;
-            }
+        const surface = native.native_surface.?;
+        if (surface.closed or display.failed) {
+            batch.items[0] = .quit;
+            batch.count = 1;
             return;
         }
         if (display.input.count == 0) {
@@ -549,12 +533,23 @@ pub const Native = struct {
             std.debug.assert(!repeated or display.input.count == 1);
         }
         while (batch.count < batch.items.len) {
-            const event = display.input.popFor(native.native_surface.?.surface.?.id) orelse break;
+            const event = display.input.popFor(surface.surface.?.id) orelse break;
             batch.items[batch.count] = try native.translateShm(event);
             batch.count += 1;
         }
-        batch.more = batch.more or display.input.hasFor(native.native_surface.?.surface.?.id);
-        if (batch.count < batch.items.len and native.native_surface.?.dirty and native.canDraw()) {
+        batch.more = display.input.hasFor(surface.surface.?.id);
+        if (try native.trayReady()) surface.invalidate();
+        const now = native.ticks();
+        if (now >= native.clock_deadline) {
+            native.clock_deadline = now +| clockTimeout();
+            surface.invalidate();
+        }
+        if (native.tray_worker == null) {
+            if (native.tray_next_refresh) |next| {
+                if (now >= next) native.startTrayFetch();
+            }
+        }
+        if (batch.count < batch.items.len and surface.drawBlocker() == null) {
             batch.items[batch.count] = .redraw;
             batch.count += 1;
         }
@@ -565,44 +560,36 @@ pub const Native = struct {
             var batch: picker.Events = .{};
             try native.ui_owner.pumpNative();
             try native.nativeEvents(&batch);
-            if (try native.trayReady()) {
-                if (batch.count < batch.items.len) {
-                    batch.items[batch.count] = .redraw;
-                    batch.count += 1;
-                } else native.native_surface.?.invalidate();
-            }
             if (batch.count != 0 or batch.more) return batch;
-            const timeout: u64 = @intCast(native.waitTimeout());
-            const wait = if (native.repeatWake()) |repeat| @min(timeout, repeat) else timeout;
-            var fds = [_]std.posix.pollfd{ .{ .fd = native.fd(), .events = std.posix.POLL.IN, .revents = 0 }, .{ .fd = native.tray_wake_fd, .events = std.posix.POLL.IN, .revents = 0 }, .{ .fd = native.stop_fd, .events = std.posix.POLL.IN, .revents = 0 } };
-            const ready = try std.posix.poll(&fds, @intCast(wait));
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = native.ui_owner.nativeFd(), .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = native.tray_wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = native.stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const ready = try std.posix.poll(&fds, @intCast(native.waitTimeout()));
+            if (ready == 0) continue;
             if (fds[2].revents != 0) {
                 try @import("../stop.zig").consume(native.io, native.stop_fd);
                 batch.items[0] = .quit;
                 batch.count = 1;
                 return batch;
             }
-            if (ready == 0 and wait == timeout) {
-                batch.items[0] = native.onDeadline();
-                batch.count = 1;
-                return batch;
-            }
         }
     }
 
-    /// Drains the owned wake descriptor and adopts a completed worker result.
-    pub fn trayReady(native: *Native) !bool {
-        if (native.tray_wake_fd < 0) return false;
+    // Join before draining the eventfd. The worker publishes its ready flag
+    // just before writing, so reading first could leave a stale wake behind.
+    fn trayReady(native: *Native) !bool {
+        if (native.tray_worker == null or !native.tray_worker_ready.load(.acquire)) return false;
+        const changed = native.receiveTray();
         var value: u64 = undefined;
         const bytes = std.mem.asBytes(&value);
-        const result = std.os.linux.read(native.tray_wake_fd, bytes.ptr, bytes.len);
-        switch (std.os.linux.errno(result)) {
-            .SUCCESS => if (result != bytes.len) return error.TrayWakeReadFailed,
-            .AGAIN, .INTR => {},
+        const len = std.posix.read(native.tray_wake_fd, bytes) catch |err| switch (err) {
+            error.WouldBlock => return changed, // Worker logged a failed signal.
             else => return error.TrayWakeReadFailed,
-        }
-        if (!native.tray_worker_ready.load(.acquire) or native.tray_worker == null) return false;
-        return native.receiveTray();
+        };
+        if (len != bytes.len) return error.TrayWakeReadFailed;
+        return changed;
     }
 
     fn coordinates(native: *const Native, point: Input.Point) struct { x: f32, y: f32 } {
@@ -757,7 +744,6 @@ pub const Native = struct {
             native.icon_count -= 1;
             native.destroyIcon(native.icons[native.icon_count]);
         }
-        native.pending_icons = false;
     }
 
     fn clearText(native: *Native) void {
@@ -769,8 +755,7 @@ pub const Native = struct {
     }
 
     fn receiveTray(native: *Native) bool {
-        const worker = native.tray_worker orelse return false;
-        worker.join();
+        native.tray_worker.?.join();
         native.tray_worker = null;
         native.tray_worker_ready.store(false, .release);
         // A failed fetch is not evidence of an empty tray. Adopt only a
@@ -812,31 +797,12 @@ pub const Native = struct {
             native.tray_threads_initialized = true;
         }
         native.tray_stop.store(false, .release);
-        native.tray_worker_ready.store(false, .release);
+        std.debug.assert(!native.tray_worker_ready.load(.acquire));
         native.tray_next_refresh = native.ticks() +| 7000;
         native.tray_worker = std.Thread.spawn(.{}, trayFetch, .{native}) catch |err| {
             std.log.warn("tray fetch thread unavailable: {s}", .{@errorName(err)});
             return;
         };
-    }
-
-    /// A visible picker supplies a relative wake bound to its caller.
-    /// There is no picker deadline while its window is absent.
-    pub fn waitTimeout(native: *Native) c_int {
-        if (native.hasPendingDraw() or (native.pending_icons and native.canDraw())) return 1;
-        const next_clock = clockTimeout();
-        if (!native.tray_fetched or native.tray_worker != null) return next_clock;
-        const remaining = native.tray_next_refresh -| native.ticks();
-        return @intCast(@min(@as(u64, @intCast(next_clock)), @max(1, remaining)));
-    }
-
-    /// Services deferred icon work, tray refresh or clock redraw.
-    pub fn onDeadline(native: *Native) picker.Event {
-        if (native.pending_icons and native.canDraw()) return .idle;
-        const tray_due = native.tray_fetched and native.tray_worker == null and
-            native.ticks() >= native.tray_next_refresh;
-        if (tray_due) native.startTrayFetch();
-        return if (tray_due) .ignored else .redraw;
     }
 
     fn destroyTrayTextures(native: *Native) void {
@@ -1150,10 +1116,10 @@ fn signalTrayCompletion(wake_fd: std.posix.fd_t) void {
     std.log.warn("tray completion wake interrupted repeatedly", .{});
 }
 
-fn clockTimeout() c_int {
+fn clockTimeout() u64 {
     const epoch = time.time(null);
     if (epoch < 0) return 60_000;
-    return clock.nextMinuteMilliseconds(@intCast(epoch));
+    return @intCast(clock.nextMinuteMilliseconds(@intCast(epoch)));
 }
 
 fn localClock(bytes: *[32]u8) ![]const u8 {
@@ -1895,7 +1861,10 @@ test "tray fetch failure retains the prior snapshot but successful empty fetch r
     native.tray_snapshot.entries[0] = .{};
     native.tray_snapshot.count = 1;
     native.menu = Native.OpenMenu.init(0, .{});
+    native.clock_deadline = 60_000;
+    native.tray_next_refresh = 7_000;
     native.tray_worker = try std.Thread.spawn(.{}, failedTrayFixture, .{&native});
+    try std.testing.expectEqual(@as(u64, 60_000), native.timerDeadline());
     // The actual eventfd supplies completion readiness. No polling delay.
     var fds = [_]std.posix.pollfd{.{ .fd = native.tray_wake_fd, .events = std.posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 2000));
@@ -1903,9 +1872,14 @@ test "tray fetch failure retains the prior snapshot but successful empty fetch r
     try std.testing.expect(native.tray_worker == null and native.tray_worker_snapshot == null);
     try std.testing.expectEqual(@as(usize, 1), native.tray_snapshot.count);
     try std.testing.expect(native.menu != null);
+    try std.testing.expectEqual(@as(u64, 7_000), native.timerDeadline());
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+    native.clock_deadline = 5_000;
+    try std.testing.expectEqual(@as(u64, 5_000), native.timerDeadline());
     native.tray_worker = try std.Thread.spawn(.{}, emptyTrayFixture, .{&native});
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 2000));
     try std.testing.expect(try native.trayReady());
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
     try std.testing.expect(native.tray_worker == null and native.tray_worker_snapshot == null);
     try std.testing.expectEqual(@as(usize, 0), native.tray_snapshot.count);
     try std.testing.expect(native.menu == null);

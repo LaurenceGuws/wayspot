@@ -216,7 +216,6 @@ pub const Event = union(enum) {
     click: usize,
     scroll: i8,
     redraw,
-    idle,
     ignored,
 };
 
@@ -496,7 +495,7 @@ pub const State = struct {
                     if (try state.acceptSelection(history_reader)) |action| return action;
                 },
                 .scroll => |rows| scroll(state, state.rows.count(), rows),
-                .redraw, .idle => {},
+                .redraw => {},
                 .ignored => continue,
             }
             state.changed_since_draw = true;

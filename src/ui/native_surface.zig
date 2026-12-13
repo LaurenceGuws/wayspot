@@ -426,6 +426,24 @@ pub const Surface = struct {
         self.dirty = true;
     }
 
+    /// The event loop and draw path must agree on which fence still blocks a frame.
+    /// Call outside paint on a live display. Null means a dirty frame can proceed.
+    pub fn drawBlocker(self: *const Surface) ?Draw {
+        std.debug.assert(!self.painting);
+        if (self.closed) return .closed;
+        if (self.extent == null) return .not_configured;
+        if (!self.dirty) return .clean;
+        if (!self.presenter.?.ready()) return .frame_pending;
+        const pool = self.pool.?;
+        var held: usize = 0;
+        for (pool.buffers.items) |buffer| {
+            std.debug.assert(buffer.state != .acquired);
+            if (buffer.state == .busy) held += 1;
+        }
+        if (held >= max_buffers) return .buffers_busy;
+        return null;
+    }
+
     /// One paint and commit at most. Frame readiness and buffer release are
     /// distinct fences; neither substitutes for the other. The upstream
     /// pool bounds *current-shape* buffers only, so count all held shapes
@@ -441,17 +459,9 @@ pub const Surface = struct {
     ) !Draw {
         if (self.painting) return error.NativePaintInProgress;
         if (self.display.failed) return error.NativeConnectionFailed;
-        if (self.closed) return .closed;
-        const extent = self.extent orelse return .not_configured;
-        if (!self.dirty) return .clean;
-        if (!self.presenter.?.ready()) return .frame_pending;
+        if (self.drawBlocker()) |reason| return reason;
+        const extent = self.extent.?;
         const pool = self.pool.?;
-        var held: usize = 0;
-        for (pool.buffers.items) |buffer| {
-            std.debug.assert(buffer.state != .acquired);
-            if (buffer.state == .busy) held += 1;
-        }
-        if (held >= max_buffers) return .buffers_busy;
         const pixels = try extent.scaled(self.scale_120);
         const buffer = (pool.acquire(pixels.width, pixels.height, .xrgb8888) catch |err| {
             self.display.failed = true;

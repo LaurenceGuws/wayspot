@@ -301,6 +301,41 @@ fn expectInitialCommit(requests: *const Requests, surface: *const native.Surface
     try testing.expectEqual(@as(usize, 0), try requests.count(id, 1));
 }
 
+test "picker clock invalidation waits for the frame fence and wakes without another input" {
+    const picker = @import("../picker/root.zig");
+    var f = try Fixture.open();
+    defer f.close();
+    const surface = try native.Surface.create(f.display, .picker, size, null);
+    try f.configure(surface, 1, size);
+    var paint: Paint = .{};
+    const first = try submitted(&f, surface, &paint);
+    var owner: @import("owner.zig") = .{ .native = f.display, .native_users = 1 };
+    var view: @import("../picker/view.zig").Native = .{
+        .ui_owner = &owner,
+        .native_display = f.display,
+        .native_surface = surface,
+        .applications = &.{},
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .home = "",
+        .tray_enabled = false,
+        .clock_deadline = 0,
+    };
+    var events: picker.Events = .{};
+    try view.nativeEvents(&events);
+    try testing.expect(surface.dirty);
+    try testing.expectEqual(@as(usize, 0), events.count);
+    try testing.expect(view.waitTimeout() > 0);
+    try f.release(first.wl_buffer.id);
+    try testing.expect(view.waitTimeout() > 0);
+    try f.frame(surface);
+    try testing.expectEqual(@as(u64, 0), view.waitTimeout());
+    try view.nativeEvents(&events);
+    try testing.expectEqual(@as(usize, 1), events.count);
+    try testing.expectEqual(picker.Event.redraw, events.items[0]);
+    try surface.destroy();
+}
+
 test "configure before pixels; frame and release are separate fences across resize" {
     var f = try Fixture.open();
     defer f.close();

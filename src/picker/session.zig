@@ -17,7 +17,6 @@ terminal: ?[]const u8,
 home: []const u8,
 state: picker.State,
 view: View,
-deadline: u64 = 0,
 
 /// Acquires one fresh catalogue, state and visible native role, rolling back partial startup.
 pub fn open(init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool) !*Self {
@@ -98,10 +97,8 @@ pub fn readHistory(self: *Self) !notification.History {
     return notification.inspect(self.process.gpa, self.process.io, self.process.environ_map.get("XDG_STATE_HOME"), self.home);
 }
 
-/// Publishes the current borrowed frame and refreshes the visible wake deadline.
-pub fn draw(self: *Self) !void {
+fn draw(self: *Self) !void {
     try self.view.draw(&(try self.state.frame()));
-    self.refreshDeadline();
 }
 
 /// Consumes one input batch and draws only when the picker requests it.
@@ -109,18 +106,4 @@ pub fn advance(self: *Self, events: *const picker.Events) !picker.Action {
     const action = try self.state.advance(self, navigator.Native{ .io = self.process.io, .environ_map = self.process.environ_map }, events);
     if (action == .draw) try self.draw();
     return action;
-}
-
-/// Establishes the next visible wake from the current view readiness policy.
-pub fn refreshDeadline(self: *Self) void {
-    self.deadline = now(self.process.io) +| @as(u64, @intCast(self.view.waitTimeout()));
-}
-
-/// A held native key supplies its exact repeat deadline; none while idle.
-pub fn repeatWake(self: *const Self) ?u64 {
-    return self.view.repeatWake();
-}
-
-fn now(io: std.Io) u64 {
-    return @intCast(std.Io.Clock.awake.now(io).toMilliseconds());
 }

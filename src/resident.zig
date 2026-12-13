@@ -197,8 +197,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 }
             }
         } else wallpaper_ready = false;
-        const ui_more = try pump(&current, init.io);
-        more = more or ui_more;
+        if (pump(&current)) more = true;
         if (notifications) |*service| {
             try service.expire(now(init.io));
             try service.nativeTurn();
@@ -209,11 +208,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
         if (control.deadline) |end| shorten(&timeout, end -| time);
-        if (current) |session| {
-            shorten(&timeout, session.deadline -| time);
-            if (session.view.hasPendingDraw()) shorten(&timeout, 0);
-            if (session.repeatWake()) |delay| shorten(&timeout, delay);
-        }
+        if (current) |session| shorten(&timeout, session.view.waitTimeout());
         var fds = [_]posix.pollfd{
             pollFd(stop.fd),
             pollFd(control.listener),
@@ -259,46 +254,27 @@ fn pollTurn(io: std.Io, fds: []posix.pollfd, timeout: ?u64) !?usize {
     }
 }
 
-fn pump(current: *?*Picker, io: std.Io) !bool {
+fn pump(current: *?*Picker) bool {
+    const session = current.* orelse return false;
     var batch: picker.Events = .{};
-    var more = false;
-    if (current.*) |session| {
-        session.view.nativeEvents(&batch) catch |err| {
-            std.log.warn("native picker input failed: {s}", .{@errorName(err)});
-            closePicker(current, .dismiss);
-            return more;
-        };
-        more = more or batch.more;
-        if (session.view.closed()) {
-            closePicker(current, .dismiss);
-            return more;
-        }
-        batch.more = more;
-        const ready = if (batch.count < batch.items.len) session.view.trayReady() catch |err| {
-            std.log.warn("picker tray wake failed: {s}", .{@errorName(err)});
-            closePicker(current, .dismiss);
-            return more;
-        } else false;
-        const timer_due = now(io) >= session.deadline;
-        if (batch.count < batch.items.len and (ready or timer_due)) {
-            batch.items[batch.count] = if (ready) .redraw else session.view.onDeadline();
-            batch.count += 1;
-        }
-        const action = session.advance(&batch) catch |err| {
-            std.log.warn("picker transition failed: {s}", .{@errorName(err)});
-            closePicker(current, .dismiss);
-            return more;
-        };
-        switch (action) {
-            .wait => if (timer_due) {
-                session.refreshDeadline();
-            },
-            .draw => {},
-            .dismiss => closePicker(current, .dismiss),
-            .launch, .focus => closePicker(current, action),
-        }
+    session.view.nativeEvents(&batch) catch |err| {
+        std.log.warn("picker input failed: {s}", .{@errorName(err)});
+        closePicker(current, .dismiss);
+        return false;
+    };
+    if (batch.count == 0) return false;
+    const action = session.advance(&batch) catch |err| {
+        std.log.warn("picker transition failed: {s}", .{@errorName(err)});
+        closePicker(current, .dismiss);
+        return false;
+    };
+    switch (action) {
+        .wait, .draw => return batch.more,
+        .dismiss, .launch, .focus => {
+            closePicker(current, action);
+            return false;
+        },
     }
-    return more;
 }
 
 fn finishPicker(current: *?*Picker, selected: picker.Action) !void {
