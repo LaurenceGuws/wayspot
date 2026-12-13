@@ -86,7 +86,10 @@ The clipboard retention trial is an explicit foreground command with its
 own connection. A slow producer or a synchronous SQLite commit must not
 block the shared resident or picker. Capture is opt-in and read-only with
 respect to the Wayland selection. Each transaction becomes history only
-after EOF and successful retention checks.
+after EOF and successful retention checks. The initial regular selection
+is a snapshot. Ignore it on every bind. Repeated copies change recency,
+preserving the original expiry. A clear cancels any in-flight transfer.
+Only an explicit user action may ever restore a saved entry.
 
 Wayspot has four established product modes:
 

@@ -20,6 +20,8 @@ pub const Limits = struct {
 db: *sql.sqlite3,
 limits: Limits,
 insert: *sql.sqlite3_stmt,
+id: i64 = 0,
+hash: std.hash.XxHash64 = .init(0),
 bytes: i64 = 0,
 used: usize = 0,
 chunk: [64 * 1024]u8 = undefined,
@@ -63,11 +65,22 @@ pub fn open(path: [:0]const u8, limits: Limits, now: i64) !Self {
         \\PRAGMA secure_delete=ON;
         \\PRAGMA mmap_size=0;
         \\PRAGMA cache_size=-1024;
-        \\CREATE TABLE IF NOT EXISTS copies(id INTEGER PRIMARY KEY,created INTEGER NOT NULL,mime TEXT NOT NULL,bytes INTEGER NOT NULL);
+        \\CREATE TABLE IF NOT EXISTS copies(id INTEGER PRIMARY KEY,created INTEGER NOT NULL,mime TEXT NOT NULL,bytes INTEGER NOT NULL,xxh64 INTEGER);
         \\CREATE TABLE IF NOT EXISTS chunks(copy INTEGER NOT NULL REFERENCES copies(id) ON DELETE CASCADE,
         \\  part INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(copy,part)) WITHOUT ROWID;
     );
-    const insert = try prepare(db, "INSERT INTO chunks VALUES((SELECT max(id) FROM copies),?1,?2)");
+    // Existing trial rows have no fingerprint. Compare those exactly until
+    // they expire or are recopied, without reading the entire database at startup.
+    {
+        const column = try prepare(db, "SELECT 1 FROM pragma_table_info('copies') WHERE name='xxh64'");
+        defer finalize(column);
+        switch (sql.sqlite3_step(column)) {
+            sql.SQLITE_ROW => {},
+            sql.SQLITE_DONE => try exec(db, "ALTER TABLE copies ADD COLUMN xxh64 INTEGER"),
+            else => return error.ClipboardSchemaFailed,
+        }
+    }
+    const insert = try prepare(db, "INSERT INTO chunks VALUES(?1,?2,?3)");
     errdefer finalize(insert);
     var self: Self = .{ .db = db, .limits = limits, .insert = insert };
     try self.prune(now);
@@ -79,6 +92,7 @@ pub fn deinit(self: *Self) void {
     finalize(self.insert);
     close(self.db);
     std.crypto.secureZero(u8, &self.chunk);
+    std.crypto.secureZero(u8, std.mem.asBytes(&self.hash));
 }
 
 /// Delete oldest entries until all three retention bounds hold, even after a restart.
@@ -117,6 +131,8 @@ pub fn begin(self: *Self, mime: [:0]const u8, now: i64) !void {
     try check(sql.sqlite3_bind_int64(stmt, 1, now));
     try check(sql.sqlite3_bind_text(stmt, 2, mime.ptr, -1, null));
     if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardInsertFailed;
+    self.id = sql.sqlite3_last_insert_rowid(self.db);
+    self.hash = .init(0);
     self.bytes = 0;
     self.used = 0;
 }
@@ -124,6 +140,7 @@ pub fn begin(self: *Self, mime: [:0]const u8, now: i64) !void {
 /// Abandon the entire transfer including chunks already spilled to disk.
 pub fn cancel(self: *Self) !void {
     std.crypto.secureZero(u8, self.chunk[0..self.used]);
+    std.crypto.secureZero(u8, std.mem.asBytes(&self.hash));
     self.used = 0;
     if (sql.sqlite3_get_autocommit(self.db) == 0) try exec(self.db, "ROLLBACK");
 }
@@ -131,13 +148,15 @@ pub fn cancel(self: *Self) !void {
 fn flush(self: *Self) !void {
     std.debug.assert(self.used > 0);
     const offset = self.bytes - @as(i64, @intCast(self.used));
-    try check(sql.sqlite3_bind_int64(self.insert, 1, @divExact(offset, self.chunk.len)));
-    try check(sql.sqlite3_bind_blob(self.insert, 2, &self.chunk, @intCast(self.used), null));
+    try check(sql.sqlite3_bind_int64(self.insert, 1, self.id));
+    try check(sql.sqlite3_bind_int64(self.insert, 2, @divExact(offset, self.chunk.len)));
+    try check(sql.sqlite3_bind_blob(self.insert, 3, &self.chunk, @intCast(self.used), null));
     const result = sql.sqlite3_step(self.insert);
     const reset = sql.sqlite3_reset(self.insert);
     try check(sql.sqlite3_clear_bindings(self.insert));
     try check(reset);
     if (result != sql.SQLITE_DONE) return error.ClipboardWriteFailed;
+    self.hash.update(self.chunk[0..self.used]);
     std.crypto.secureZero(u8, self.chunk[0..self.used]);
     self.used = 0;
 }
@@ -165,9 +184,39 @@ pub fn append(self: *Self, data: []const u8) !bool {
 pub fn finish(self: *Self, now: i64) !void {
     if (self.bytes == 0) return self.cancel();
     if (self.used > 0) try self.flush();
-    const stmt = try prepare(self.db, "UPDATE copies SET bytes=?1 WHERE id=(SELECT max(id) FROM copies)");
+    // Filter by size and hash before touching blobs. Only identical bytes
+    // qualify, even on a collision. Promote before eviction and preserve age.
+    const fingerprint: i64 = @bitCast(self.hash.final());
+    std.crypto.secureZero(u8, std.mem.asBytes(&self.hash));
+    const repeats = try prepare(self.db,
+        \\DELETE FROM copies AS old
+        \\ WHERE old.id != ?1 AND old.bytes = ?2 AND old.created > ?3
+        \\   AND (old.xxh64 IS NULL OR old.xxh64 = ?4)
+        \\   AND old.mime = (SELECT mime FROM copies WHERE id = ?1)
+        \\   AND NOT EXISTS (
+        \\     SELECT 1 FROM chunks AS fresh
+        \\     LEFT JOIN chunks AS prior ON prior.copy = old.id AND prior.part = fresh.part
+        \\     WHERE fresh.copy = ?1 AND prior.data IS NOT fresh.data
+        \\   )
+        \\ RETURNING created;
+    );
+    defer finalize(repeats);
+    try check(sql.sqlite3_bind_int64(repeats, 1, self.id));
+    try check(sql.sqlite3_bind_int64(repeats, 2, self.bytes));
+    try check(sql.sqlite3_bind_int64(repeats, 3, now -| @as(i64, self.limits.days) * 86400));
+    try check(sql.sqlite3_bind_int64(repeats, 4, fingerprint));
+    var oldest = now;
+    while (true) switch (sql.sqlite3_step(repeats)) {
+        sql.SQLITE_ROW => oldest = @min(oldest, sql.sqlite3_column_int64(repeats, 0)),
+        sql.SQLITE_DONE => break,
+        else => return error.ClipboardComparisonFailed,
+    };
+    const stmt = try prepare(self.db, "UPDATE copies SET bytes=?1,created=min(created,?2),xxh64=?4 WHERE id=?3");
     defer finalize(stmt);
     try check(sql.sqlite3_bind_int64(stmt, 1, self.bytes));
+    try check(sql.sqlite3_bind_int64(stmt, 2, oldest));
+    try check(sql.sqlite3_bind_int64(stmt, 3, self.id));
+    try check(sql.sqlite3_bind_int64(stmt, 4, fingerprint));
     if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardUpdateFailed;
     try self.prune(now);
     try exec(self.db, "COMMIT");
@@ -227,7 +276,7 @@ test "clipboard default count and age bounds survive a full history" {
     defer h.deinit();
     try exec(h.db,
         \\WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2000)
-        \\INSERT INTO copies SELECT i,i,'text/plain',1 FROM seq;
+        \\INSERT INTO copies(id,created,mime,bytes) SELECT i,i,'text/plain',1 FROM seq;
         \\INSERT INTO chunks SELECT id,0,x'61' FROM copies;
     );
     try h.begin("text/plain", 2001);
@@ -238,4 +287,73 @@ test "clipboard default count and age bounds survive a full history" {
     try h.expectRows(1999, 1999, 3);
     try h.prune(30 * 86400 + 2001);
     try h.expectRows(0, 0, 0);
+}
+
+test "clipboard repeat promotes exact representation without extending its original lifetime" {
+    var h = try open(":memory:", .{ .entries = 3, .days = 1 }, 0);
+    defer h.deinit();
+    const prefix: [65536]u8 = @splat('a');
+    for ([_][]const u8{ "x", "y", "x", "x" }, 1..) |suffix, tick| {
+        // Force a collision on the unequal tail and exercise the original
+        // trial schema's missing fingerprint on the equal row.
+        if (tick == 4) {
+            try exec(h.db, "UPDATE copies SET xxh64=(SELECT xxh64 FROM copies WHERE id=1) WHERE id=2");
+            try exec(h.db, "UPDATE copies SET xxh64=NULL WHERE id=1");
+        }
+        try h.begin(if (tick == 3) "image/png" else "text/plain", @intCast(tick));
+        try std.testing.expect(try h.append(prefix[0..tick]));
+        try std.testing.expect(try h.append(prefix[tick..]));
+        try std.testing.expect(try h.append(suffix));
+        try h.finish(@intCast(tick));
+    }
+    try h.expectRows(3, 3 * 65537, 1);
+    const stmt = try prepare(h.db, "SELECT id,created FROM copies ORDER BY id");
+    defer finalize(stmt);
+    for ([_]i64{ 2, 3, 1 }, 2..) |created, id| {
+        try std.testing.expectEqual(sql.SQLITE_ROW, sql.sqlite3_step(stmt));
+        try std.testing.expectEqual(@as(i64, @intCast(id)), sql.sqlite3_column_int64(stmt, 0));
+        try std.testing.expectEqual(created, sql.sqlite3_column_int64(stmt, 1));
+    }
+    try std.testing.expectEqual(sql.SQLITE_DONE, sql.sqlite3_step(stmt));
+    try h.prune(86401);
+    try h.expectRows(2, 2 * 65537, 2);
+}
+
+test "clipboard failure after duplicate deletion rolls back promotion and permits another copy" {
+    var h = try open(":memory:", .{}, 0);
+    defer h.deinit();
+    try h.begin("text/plain", 1);
+    try std.testing.expect(try h.append("first"));
+    try h.finish(1);
+    try exec(h.db, "CREATE TEMP TRIGGER fail_update BEFORE UPDATE ON copies BEGIN SELECT RAISE(ABORT,'write failure'); END");
+    try h.begin("text/plain", 2);
+    try std.testing.expect(try h.append("first"));
+    try std.testing.expectError(error.ClipboardUpdateFailed, h.finish(2));
+    try h.cancel();
+    try h.expectRows(1, 5, 1);
+    try exec(h.db, "DROP TRIGGER fail_update");
+    try h.begin("text/plain", 3);
+    try std.testing.expect(try h.append("next"));
+    try h.finish(3);
+    try h.expectRows(2, 9, 1);
+}
+
+test "clipboard SQLite full during chunk write preserves prior history and recovers" {
+    var h = try open(":memory:", .{}, 0);
+    defer h.deinit();
+    try h.begin("text/plain", 1);
+    try std.testing.expect(try h.append("prior"));
+    try h.finish(1);
+    try exec(h.db, "PRAGMA max_page_count=1");
+    const chunk: [65536]u8 = @splat('x');
+    try h.begin("text/plain", 2);
+    try std.testing.expectError(error.ClipboardDatabase, h.append(&chunk));
+    try std.testing.expectEqual(sql.SQLITE_FULL, sql.sqlite3_errcode(h.db));
+    try h.cancel();
+    try h.expectRows(1, 5, 1);
+    try exec(h.db, "PRAGMA max_page_count=1000");
+    try h.begin("text/plain", 3);
+    try std.testing.expect(try h.append(&chunk));
+    try h.finish(3);
+    try h.expectRows(2, 65541, 1);
 }

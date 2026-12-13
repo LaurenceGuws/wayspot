@@ -63,9 +63,11 @@ not just an implementation detail.
 
 Run the watcher explicitly in a trusted Snowman session with
 `features.clipboard_data_control` enabled. Use synthetic data for trials.
-The watcher sees the current regular selection on seat0 when it starts.
-It can persist **unmarked secrets in plaintext**. It skips the KDE password
-manager hint before requesting data. A missing hint proves nothing.
+The watcher ignores the initial seat0 selection and records only subsequent
+regular copies. This prevents a restart from re-importing expired or cleared
+history. It skips offers carrying a recognized sensitive marker, including
+the KDE password manager hint, before requesting any payload. It can still
+persist **unmarked secrets in plaintext**.
 
 ```bash
 mkdir -m 700 "$HOME/wayspot-clipboard-trial"
@@ -73,7 +75,8 @@ wayspot clipboard watch "$HOME/wayspot-clipboard-trial"
 ```
 
 The existing directory must be absolute, private and owned by the caller.
-Stop with Ctrl+C. The optional final argument is a JSON object. Omitted
+Only one watcher may own that directory at a time. Stop with Ctrl+C.
+The optional final argument is a JSON object. Omitted
 fields use these defaults.
 
 ```json
@@ -86,11 +89,25 @@ count retained payload bytes. Allow extra disk space for SQLite pages,
 the current transaction, free pages and a rollback journal. Expiry runs
 at startup, on admission and on a timer while running. Stopping the
 watcher leaves the database in place. Entries expire after 30 days by
-default. Oldest entries leave first under byte or count pressure.
-An empty, interrupted, replaced, timed out (30 seconds) or oversized
-transfer produces no history entry. Overflows produce no notification
-and no retry. The watcher never sets a selection. Primary selection,
-picker integration and restoration are outside this trial.
+default. A new copy with the same MIME type and identical bytes moves
+the entry to the front while keeping its original expiry. Byte and count
+limits evict the least recently copied entries first. On opening a database
+from the first trial, Wayspot adds a nullable XXH64 column. A hash mismatch
+can rule out a duplicate. Matching or missing hashes require an exact
+chunk comparison. Existing duplicates consolidate on the next matching copy.
+Large evictions can block other database readers while SQLite commits.
+
+Empty, replaced, cleared, timed out (30 seconds) and oversized transfers
+leave no history entry. A sender closing its pipe signals completion.
+Wayland supplies no expected length to detect a sender that closes early.
+Overflows are silent. A failed write or commit drops that transfer and
+rolls back before the next copy. The watcher reports the first storage
+failure once per run. Startup errors or failure to roll back stop the
+watcher. After a crash SQLite recovers incomplete transactions on open.
+
+The watcher never sets a selection, including on startup, app exit or
+clear. Restoration requires explicit user action and is outside this
+trial, as are primary selection history and picker integration.
 
 ### Unified resident
 

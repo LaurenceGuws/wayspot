@@ -46,6 +46,8 @@ scope:
       activation: explicit foreground watch
       scope: Snowman seat0 regular selection via ext-data-control v1
       storage: private SQLite directory with bounded age, count and payload bytes
+      initial_selection: ignored
+      repeats: exact MIME and bytes, preserve first expiry
       publication: none
     apps:
       default: true
