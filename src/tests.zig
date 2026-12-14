@@ -19,6 +19,7 @@ test {
         @import("notifications/bus.zig"),
         @import("notifications/history.zig"),
         @import("notifications/root.zig"),
+        @import("notifications/sound.zig"),
         @import("picker/clock.zig"),
         @import("picker/geometry.zig"),
         @import("picker/icon.zig"),

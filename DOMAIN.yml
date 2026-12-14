@@ -86,6 +86,8 @@ scope:
         persistent_derived_state: false
     notifications:
       purpose: receive, show, close, and retain desktop notifications
+      capabilities: [body, sound]
+      audio: newest generation only; native libcanberra theme/file playback, suppress-sound precedence, no retained audio state after retirement
       presentation: noninteractive top-right layer without exclusive zone
       retention: 30 days
       resident_process: true

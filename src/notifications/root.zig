@@ -16,6 +16,7 @@ const Key = admission.Key;
 const Owner = admission.Owner;
 const Request = admission.Request;
 const Presentation = admission.Presentation;
+const Audio = @import("sound.zig").Player;
 
 const intake_batch_max = 64;
 const reconnect_wait_milliseconds: i64 = 250;
@@ -258,6 +259,7 @@ pub const Service = struct {
     retry_at: u64 = 0,
     pending: Pending,
     ui: Ui = .{},
+    audio: Audio = .{},
 
     /// Creates the history directory owner, without claiming the bus or writer lease.
     pub fn init(
@@ -276,6 +278,7 @@ pub const Service = struct {
 
     /// Retires graphical, pending, bus and history resources; caller flushes first.
     pub fn deinit(self: *Service) void {
+        self.audio.stop(self.owner.io);
         self.ui.clear(self.ui_owner, self.owner.allocator);
         self.pending.clear();
         self.dbus_owner.close();
@@ -292,6 +295,7 @@ pub const Service = struct {
     }
 
     fn disconnect(self: *Service) !void {
+        self.audio.stop(self.owner.io);
         self.dbus_owner.close();
         // Keep the writer lease through final durability even if the bus name
         // has disappeared. A successor cannot overwrite this transaction.
@@ -355,7 +359,15 @@ pub const Service = struct {
         const more = try intake(&self.dbus_owner, self);
         try self.flush();
         if (self.pending.take()) |desired| {
+            // Only the newest admitted notification from this intake
+            // turn plays. Never replay on repaint or history browsing.
             self.ui.apply(self.ui_owner, self.owner.allocator, self.owner.io, desired) catch |err| self.bannerFailed(@errorName(err));
+            switch (desired) {
+                .shown => |item| self.audio.play(self.owner.io, item.sound) catch |err| {
+                    std.log.warn("notification sound unavailable: {s}", .{@errorName(err)});
+                },
+                .hidden => if (self.ui.visible == null) self.audio.stop(self.owner.io),
+            }
         }
         return more;
     }
@@ -396,6 +408,7 @@ pub const Service = struct {
 
     fn complete(self: *Service, closed: Closed) !void {
         if (!self.owner.close(closed.key)) return;
+        self.audio.stop(self.owner.io);
         self.ui.clear(self.ui_owner, self.owner.allocator);
         try self.dbus_owner.signalClosed(closed.key.id, closed.reason);
         try self.flush();

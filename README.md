@@ -450,6 +450,26 @@ wayspot notifications history
 Notification history is durable product state. It is not a cache of an
 external authority.
 
+The notification service advertises `body` and `sound`. By default the
+newest admitted notification in an intake turn plays the desktop theme's
+`message-new-instant` event through libcanberra. A valid `sound-name` hint
+selects another theme event; `sound-file` selects a local absolute regular
+file (up to 16 MiB). Boolean `suppress-sound` takes precedence over both,
+so applications that play their own alerts can avoid double playback.
+Invalid explicit audio is silent, not an unexpected default chime.
+Malformed or duplicate supported audio hints are refused. Unknown
+optional hints remain ignorable.
+
+Sound belongs to the notification generation, not to a redraw or history
+record. The next notification, close, expiry or service retirement releases
+the old context and any borrowed sound-file descriptor. There is no new
+resident, external sound command or sound queue. Playback is asynchronous;
+initial audio-driver connection and decode admission are native library
+calls, not a proven bound against a stalled audio server. Audio failure is
+logged without refusing the accepted visual notification. No claim of
+action buttons, body markup or other unimplemented optional capabilities.
+
+
 ### Wallpaper
 
 Run one wallpaper resident over a directory of PNG/JPEG images:
@@ -540,7 +560,8 @@ Wattle dependency is explicitly native-only; its legacy comparison graph
 is not a Wayspot build or test dependency.
 System FreeType and HarfBuzz provide text support. Wayspot keeps native
 Wayland surface/input ownership, libxkbcommon and D-Bus dependencies.
-The clipboard trial also links system SQLite 3.
+The clipboard trial also links system SQLite 3. Notifications link system libcanberra
+and use the freedesktop sound theme.
 `zig build test` runs product and Wattle tests. No sibling checkout is
 required. The build uses LLVM for the Wayspot executable,
 source tests and tray canary.

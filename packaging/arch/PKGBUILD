@@ -7,12 +7,12 @@ pkgdesc='Fast application picker and small Hyprland desktop tools'
 arch=('x86_64')
 url='https://github.com/LaurenceGuws/wayspot'
 license=('MIT')
-depends=('dbus' 'glibc' 'wayland' 'freetype2' 'harfbuzz' 'libxkbcommon' 'sqlite')
+depends=('dbus' 'glibc' 'wayland' 'freetype2' 'harfbuzz' 'libxkbcommon' 'sqlite' 'libcanberra' 'sound-theme-freedesktop')
 makedepends=('git')
 provides=('wayspot')
 conflicts=('wayspot')
 
-_wattle_commit='066be72db300a734c5b0a9a45d787634b81f9143'
+_wattle_commit='5780272ce1e3866807b482d01882191a85afda2c'
 _zig_version='0.17.0'
 
 source=(

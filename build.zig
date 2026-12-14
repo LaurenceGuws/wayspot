@@ -115,6 +115,14 @@ fn addDependencies(
     });
     sql.linkSystemLibrary("sqlite3", .{});
     const sqlite = sql.createModule();
+    const sound_header = headers.add("wayspot-canberra.h", "#include <canberra.h>\n");
+    const sound_translate = b.addTranslateC(.{
+        .root_source_file = sound_header,
+        .target = target,
+        .optimize = optimize,
+    });
+    sound_translate.linkSystemLibrary("libcanberra", .{});
+    const sound_c = sound_translate.createModule();
     const time_header = headers.add("wayspot-time.h", "#include <time.h>\n");
     const time_translate = b.addTranslateC(.{
         .root_source_file = time_header,
@@ -141,6 +149,8 @@ fn addDependencies(
         }) |name| root.addImport(name, wattle.module(name));
         root.addImport("wayland-wire", native_wayland.module("protocol"));
         root.addImport("time_c", time_c);
+        root.addImport("canberra_c", sound_c);
+        root.linkSystemLibrary("libcanberra", .{});
         root.addImport("sqlite", sqlite);
         root.linkSystemLibrary("sqlite3", .{});
         root.addImport("xkb_c", xkb_c);

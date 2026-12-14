@@ -453,7 +453,14 @@ before the corresponding lease is released. Every external application and CLI r
 original entrypoint environment. Picker input advances in bounded batches
 with a draw/finish action. Notification D-Bus intake, newest-only presentation,
 history and expiry share one sequential service owner; hidden notifications
-need no UI lease or periodic bus polling. Standalone entrypoints drive the
+need no UI lease or periodic bus polling.
+The same newest-only generation owns advisory audio. Retain only its
+bounded selected sound name/file, honor suppression first, and release
+the native libcanberra context and regular-file descriptor on retirement.
+No sound survives into history or replays on rendering. Report only
+implemented notification capabilities. Driver connection/decode admission
+remain library operations on the existing service turn; do not claim
+stall immunity without evidence. Standalone entrypoints drive the
 same service turns; the combined loop routes actual readiness and deadlines,
 not generic broadcasts to every capability. The `video_users` field in the
 resident/v1 status stays zero for existing consumers; `native_ui_users`

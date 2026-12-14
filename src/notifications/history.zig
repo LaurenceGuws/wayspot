@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const audio = @import("sound.zig");
 
 const app_name_capacity = 256;
 const app_icon_capacity = 1024;
@@ -16,6 +17,7 @@ pub const Request = struct {
     summary: []const u8,
     body: []const u8,
     expire_timeout: i32,
+    sound: audio.Hints = .{},
 };
 
 const timeout_default_ms: u32 = 5_000;
@@ -37,18 +39,27 @@ pub const Presentation = struct {
     summary: []const u8,
     body: []const u8,
     timeout_ms: u32,
+    sound: audio.Choice = .silent,
 
     /// Copy the visible fields of a validated request for independent display.
     pub fn init(allocator: std.mem.Allocator, key: Key, source: Request) error{OutOfMemory}!Presentation {
-        const storage = try allocator.alloc(u8, source.summary.len + source.body.len);
+        const choice = source.sound.choose();
+        const visible_len = source.summary.len + source.body.len;
+        const storage = try allocator.alloc(u8, visible_len + choice.text().len);
         @memcpy(storage[0..source.summary.len], source.summary);
-        @memcpy(storage[source.summary.len..], source.body);
+        @memcpy(storage[source.summary.len..visible_len], source.body);
+        @memcpy(storage[visible_len..], choice.text());
         return .{
             .id = key.id,
             .generation = key.generation,
             .storage = storage,
             .summary = storage[0..source.summary.len],
-            .body = storage[source.summary.len..],
+            .body = storage[source.summary.len..visible_len],
+            .sound = switch (choice) {
+                .silent => .silent,
+                .theme => .{ .theme = storage[visible_len..] },
+                .file => .{ .file = storage[visible_len..] },
+            },
             .timeout_ms = if (source.expire_timeout < 0)
                 timeout_default_ms
             else if (source.expire_timeout == 0)
@@ -2042,4 +2053,16 @@ test "a failed history write prevents later flush attempts" {
     try std.testing.expect(try durability.begin());
     durability.failed(error.HistoryWriteFailed);
     try std.testing.expectError(error.HistoryWriteFailed, durability.begin());
+}
+
+test "admitted audio hint survives borrowed message release independently of history" {
+    var name = "dialog-warning".*;
+    var request = testRequest(0, "summary");
+    request.sound.name = &name;
+    var presentation = try Presentation.init(std.testing.allocator, .{ .id = 1, .generation = 1 }, request);
+    defer presentation.deinit(std.testing.allocator);
+    @memset(&name, 'x');
+    try std.testing.expectEqualStrings("dialog-warning", presentation.sound.theme);
+    try std.testing.expectEqualStrings("summary", presentation.summary);
+    try std.testing.expectEqualStrings("body", presentation.body);
 }

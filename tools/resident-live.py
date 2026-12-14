@@ -77,6 +77,8 @@ env = {
     "XDG_CURRENT_DESKTOP": "Snowman",
     "DBUS_SESSION_BUS_ADDRESS": bus_address,
     "LANG": "C.UTF-8",
+    # The ordinary graphics/clipboard gate must never play on the login audio server.
+    "CANBERRA_DRIVER": "null",
     "GIO_USE_VFS": "local",
     "NO_AT_BRIDGE": "1",
     "GTK_A11Y": "none",

@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const dbus = @import("dbus_c");
 const Request = @import("history.zig").Request;
+const SoundHints = @import("sound.zig").Hints;
 
 /// Wire values for NotificationClosed.
 pub const CloseReason = enum(u32) {
@@ -149,7 +150,7 @@ pub const Dbus = struct {
         defer dbus.dbus_message_unref(reply);
         var root: dbus.DBusMessageIter = undefined;
         dbus.dbus_message_iter_init_append(reply, &root);
-        try appendEmptyCapabilities(&root);
+        try appendCapabilities(&root);
         try native.send(reply);
     }
 
@@ -288,9 +289,11 @@ fn appendString(iter: *dbus.DBusMessageIter, value: [*:0]const u8) !void {
         return error.OutOfMemory;
 }
 
-fn appendEmptyCapabilities(root: *dbus.DBusMessageIter) !void {
+fn appendCapabilities(root: *dbus.DBusMessageIter) !void {
     var array = try openContainer(root, dbus.DBUS_TYPE_ARRAY, "s");
     errdefer dbus.dbus_message_iter_abandon_container_if_open(root, &array);
+    try appendString(&array, "body");
+    try appendString(&array, "sound");
     try closeContainer(root, &array);
 }
 
@@ -324,7 +327,8 @@ fn parseNotify(message: *dbus.DBusMessage) Event {
     if (!advanceArg(&iter)) return invalid;
     if (countActions(&iter)) |err| return .{ .reject = err };
     if (!advanceArg(&iter)) return invalid;
-    if (countHints(&iter)) |err| return .{ .reject = err };
+    var sound: SoundHints = .{};
+    if (readHints(&iter, &sound)) |err| return .{ .reject = err };
     if (!advanceArg(&iter)) return invalid;
     const expire_timeout = readI32(&iter) orelse return invalid;
     if (dbus.dbus_message_iter_has_next(&iter) != 0) return invalid;
@@ -335,6 +339,7 @@ fn parseNotify(message: *dbus.DBusMessage) Event {
         .summary = summary,
         .body = body,
         .expire_timeout = expire_timeout,
+        .sound = sound,
     } } };
 }
 
@@ -393,7 +398,8 @@ fn countActions(iter: *dbus.DBusMessageIter) ?ReplyError {
     return if (count % 2 != 0) .invalid_signature else null;
 }
 
-fn countHints(iter: *dbus.DBusMessageIter) ?ReplyError {
+fn readHints(iter: *dbus.DBusMessageIter, sound: *SoundHints) ?ReplyError {
+    var suppress_seen = false;
     if (dbus.dbus_message_iter_get_arg_type(iter) != dbus.DBUS_TYPE_ARRAY or
         dbus.dbus_message_iter_get_element_type(iter) != dbus.DBUS_TYPE_DICT_ENTRY)
         return .invalid_signature;
@@ -410,6 +416,24 @@ fn countHints(iter: *dbus.DBusMessageIter) ?ReplyError {
         if (!advanceArg(&entry) or
             dbus.dbus_message_iter_get_arg_type(&entry) != dbus.DBUS_TYPE_VARIANT or
             dbus.dbus_message_iter_has_next(&entry) != 0) return .invalid_signature;
+        // Unknown optional hints remain ignorable. Supported audio hints
+        // must be typed exactly and occur only once.
+        var variant: dbus.DBusMessageIter = undefined;
+        dbus.dbus_message_iter_recurse(&entry, &variant);
+        if (std.mem.eql(u8, key, "suppress-sound")) {
+            if (suppress_seen or dbus.dbus_message_iter_get_arg_type(&variant) != dbus.DBUS_TYPE_BOOLEAN)
+                return .invalid_signature;
+            suppress_seen = true;
+            var value: dbus.dbus_bool_t = 0;
+            dbus.dbus_message_iter_get_basic(&variant, &value);
+            sound.suppress = value != 0;
+        } else if (std.mem.eql(u8, key, "sound-name")) {
+            if (sound.name != null) return .invalid_signature;
+            sound.name = readString(&variant) orelse return .invalid_signature;
+        } else if (std.mem.eql(u8, key, "sound-file")) {
+            if (sound.file != null) return .invalid_signature;
+            sound.file = readString(&variant) orelse return .invalid_signature;
+        }
         if (!advanceArg(&hints)) return null;
     }
     return if (dbus.dbus_message_iter_get_arg_type(&hints) == dbus.DBUS_TYPE_INVALID)
@@ -502,7 +526,8 @@ fn hintError(keys: []const []const u8) !?ReplyError {
     try appendHintsTest(&root, keys);
     var read: dbus.DBusMessageIter = undefined;
     try std.testing.expect(dbus.dbus_message_iter_init(message, &read) != 0);
-    return countHints(&read);
+    var sound: SoundHints = .{};
+    return readHints(&read, &sound);
 }
 
 fn appendHintsTest(root: *dbus.DBusMessageIter, keys: []const []const u8) !void {
@@ -622,8 +647,42 @@ test "typed collection decoders accept exact limits and reject wrong element sha
     var iter: dbus.DBusMessageIter = undefined;
     try std.testing.expect(dbus.dbus_message_iter_init(message, &iter) != 0);
     try std.testing.expectEqual(ReplyError.invalid_signature, countActions(&iter));
-    try std.testing.expectEqual(ReplyError.invalid_signature, countHints(&iter));
+    var sound: SoundHints = .{};
+    try std.testing.expectEqual(ReplyError.invalid_signature, readHints(&iter, &sound));
     try std.testing.expectEqual(@as(?[]const u8, null), readString(&iter));
     try std.testing.expectEqual(@as(?u32, null), readU32(&iter));
     try std.testing.expectEqual(@as(?i32, null), readI32(&iter));
+}
+
+test "sound hints use exact variant types and reject duplicate audio keys" {
+    try std.testing.expectEqual(ReplyError.invalid_signature, try hintError(&.{"suppress-sound"}));
+    try std.testing.expectEqual(ReplyError.invalid_signature, try hintError(&.{ "sound-name", "sound-name" }));
+    try std.testing.expectEqual(null, try hintError(&.{ "sound-name", "sound-file", "unknown" }));
+
+    const message = dbus.dbus_message_new_signal(dbus_path, dbus_interface, "Test") orelse return error.OutOfMemory;
+    defer dbus.dbus_message_unref(message);
+    var root: dbus.DBusMessageIter = undefined;
+    dbus.dbus_message_iter_init_append(message, &root);
+    var array = try openContainer(&root, dbus.DBUS_TYPE_ARRAY, "{sv}");
+    errdefer dbus.dbus_message_iter_abandon_container_if_open(&root, &array);
+    try appendHint(&array, "sound-name");
+    {
+        var entry = try openContainer(&array, dbus.DBUS_TYPE_DICT_ENTRY, null);
+        errdefer dbus.dbus_message_iter_abandon_container_if_open(&array, &entry);
+        try appendString(&entry, "suppress-sound");
+        var variant = try openContainer(&entry, dbus.DBUS_TYPE_VARIANT, "b");
+        errdefer dbus.dbus_message_iter_abandon_container_if_open(&entry, &variant);
+        var yes: dbus.dbus_bool_t = 1;
+        if (dbus.dbus_message_iter_append_basic(&variant, dbus.DBUS_TYPE_BOOLEAN, &yes) == 0)
+            return error.OutOfMemory;
+        try closeContainer(&entry, &variant);
+        try closeContainer(&array, &entry);
+    }
+    try closeContainer(&root, &array);
+    var read: dbus.DBusMessageIter = undefined;
+    try std.testing.expect(dbus.dbus_message_iter_init(message, &read) != 0);
+    var sound: SoundHints = .{};
+    try std.testing.expectEqual(null, readHints(&read, &sound));
+    try std.testing.expectEqualStrings("sound-name", sound.name.?);
+    try std.testing.expect(sound.suppress and sound.choose() == .silent);
 }
