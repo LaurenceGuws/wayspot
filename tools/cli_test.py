@@ -220,10 +220,32 @@ def offline(root, env, marker, recorder, baseline):
             assert actual == success(run(baseline, env, root, *argv)), argv
     for argv in invalid:
         actual = run(EXE, env, root, *argv)
-        assert (actual.returncode, actual.stdout, actual.stderr) == (2, b"", b""), (argv, actual)
+        assert actual.returncode == 2 and actual.stdout == b"", (argv, actual)
+        assert actual.stderr.startswith(b"error: ") and actual.stderr.endswith(b"\n"), (argv, actual.stderr)
         if baseline:
             old = run(baseline, env, root, *argv)
-            assert (actual.returncode, actual.stdout, actual.stderr) == (old.returncode, old.stdout, old.stderr), argv
+            # Preserve admission and status, intentionally improve the old
+            # silent stderr contract for human-facing syntax failures.
+            assert (actual.returncode, actual.stdout) == (old.returncode, old.stdout), argv
+    diagnostics = (
+        (("completion",), b"missing required argument SHELL", b"wayspot completion --help"),
+        (("completion", "sh"), b"invalid value for SHELL", b"wayspot completion --help"),
+        (("clipboard", "watch"), b"missing required argument PRIVATE_DIRECTORY", b"wayspot help clipboard watch"),
+        (("resident",), b"missing required argument CONFIG", b"wayspot help resident"),
+        (("apps", *("x",) * 64), b"too many arguments", None),
+    )
+    for argv, message, hint in diagnostics:
+        actual = run(EXE, env, root, *argv)
+        assert actual.returncode == 2 and not actual.stdout, (argv, actual)
+        assert message in actual.stderr, (argv, actual.stderr)
+        if hint is not None:
+            assert hint in actual.stderr, (argv, actual.stderr)
+    secret = "not-a-shell-DO-NOT-ECHO"
+    actual = run(EXE, env, root, "completion", secret)
+    assert actual.returncode == 2 and not actual.stdout and secret.encode() not in actual.stderr
+    for argv in (("__cli_complete_v1",), ("__cli_complete_v1", "completion", "sh", ""), ("__cli_describe_v1", "extra")):
+        actual = run(EXE, env, root, *argv)
+        assert (actual.returncode, actual.stdout, actual.stderr) == (2, b"", b""), (argv, actual)
     for argv in (("Duplicate",), ("missing application",), ("apps", "x" * 257), ("apps", os.fsdecode(b"\xff"))):
         result = run(EXE, env, root, *argv)
         assert result.returncode == 2 and b"Usage:" in result.stdout

@@ -23,6 +23,16 @@ pub fn writeHelp(init: std.process.Init, scope: cmd.G.Scope) !void {
     try stdout.interface.flush();
 }
 
+/// Public syntax errors belong on stderr, without echoing supplied values.
+/// The caller retains the usage exit status; offline completion stays silent.
+pub noinline fn writeDiagnostic(init: std.process.Init, failure: cmd.G.Failure) !void {
+    var buffer: [1024]u8 = undefined;
+    const file = std.Io.File.stderr();
+    var stderr = file.writer(init.io, &buffer);
+    try cmd.G.writeDiagnostic(failure, &stderr.interface, try shared.fileStyle(file, init.io, init.environ_map));
+    try stderr.interface.flush();
+}
+
 /// Publish the immutable public grammar without desktop discovery or UI.
 pub fn writeSchema(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;

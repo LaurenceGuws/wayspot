@@ -545,6 +545,10 @@ The zero-argument picker remains direct, and unreserved root arguments still
 select an exact application name or desktop-file ID. The root now reserves
 `help`, `-h` and `--help` for help; use the desktop-file ID if an application
 has a reserved name. Contextual help is available through `wayspot help PATH`.
+Invalid public command syntax returns exit status 2 with a diagnostic on
+stderr and a contextual help hint where applicable. Successful help, scripts
+and data remain on stdout. The private discovery/completion wire failure
+contract remains separate.
 Literal positional commands retain their input exactly: for example
 `wayspot apps --help` searches for the text `--help`.
 

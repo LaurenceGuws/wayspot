@@ -53,11 +53,13 @@ noinline fn dispatch(init: std.process.Init, argv: []const []const u8) !u8 {
         cli.writeCompletion(init, argv[1 .. argv.len - 1], argv[argv.len - 1]) catch return 2;
         return 0;
     }
-    if (argv.len > cmd.argument_capacity) return 2;
     var scratch: [cmd.argument_capacity]cli.Binding = undefined;
     const parsed = cmd.admit(argv, &scratch);
     switch (parsed) {
-        .failure => return 2,
+        .failure => |failure| {
+            try cli.writeDiagnostic(init, failure);
+            return 2;
+        },
         .version => return 2,
         .help => |scope| {
             try cli.writeHelp(init, scope);
