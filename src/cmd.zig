@@ -7,78 +7,99 @@ const apps = @import("apps/catalog.zig");
 /// Maximum public command arguments, excluding the executable name.
 pub const argument_capacity = 64;
 const query_capacity = apps.query_capacity;
-/// Top-level words offered by Bash completion; hidden helpers are not included.
-pub const modes = [_][]const u8{
-    "apps", "notifications", "wallpaper", "tray", "resident", "picker", "clipboard",
-};
-/// Notification subcommands offered by Bash completion.
-pub const notification_operations = [_][]const u8{"history"};
-/// Wallpaper subcommands offered alongside directory completion.
-pub const wallpaper_operations = [_][]const u8{"rotate"};
+const cli = @import("cli");
 
-/// Resolved commands for the shared capability dispatcher.
-/// Paths and queries borrow caller storage; application indexes refer to the supplied list.
-pub const Cmd = union(enum) {
-    completion: enum { bash },
-    wallpaper: union(enum) { run: []const u8, rotate },
-    apps: union(enum) {
-        list: []const u8,
-        open: u16,
-    },
-    notifications: union(enum) {
-        run,
-        history,
-    },
+/// Private exact-argv launch helper spelling; excluded from the public grammar.
+pub const launch_endpoint = "--launch-plan";
+
+/// Whether a token at argv[0] is reserved for an out-of-grammar entrypoint.
+pub fn privateEntrypoint(word: []const u8) bool {
+    return std.mem.eql(u8, word, launch_endpoint) or
+        std.mem.eql(u8, word, cli.introspection.endpoint) or
+        std.mem.eql(u8, word, cli.shell.endpoint);
+}
+
+/// Product-owned shell selection.
+pub const Shell = enum { bash, fish, zsh, nu, pwsh };
+
+/// Product execution routes. Grammar admission never executes them.
+pub const Action = enum {
+    open_app,
+    list_apps,
+    notifications,
+    history,
+    wallpaper,
+    rotate,
+    tray,
+    resident,
+    status,
+    picker,
+    dismiss,
+    clipboard_watch,
+    completion,
 };
+
+/// The single immutable Wayspot command catalogue.
+pub const G = cli.Grammar(Action);
+
+/// Public argv bounds preserve the existing 64-token admission limit.
+pub const limits: cli.Limits = .{ .tokens = argument_capacity, .bytes = std.math.maxInt(usize) };
+
+/// Product grammar; the default action opens the picker when no name is supplied.
+pub const root: G.Command = .{
+    .name = "wayspot",
+    .description = "Fresh desktop application picker and desktop tools",
+    .action = .open_app,
+    .literal_arguments = true,
+    .version_options = &.{},
+    .arguments = &.{.{ .name = "APP", .description = "Exact application name or desktop id; omit for the picker", .min = 0, .max = argument_capacity }},
+    .children = &.{
+        .{ .name = "apps", .description = "List ranked matching applications, one name per line", .action = .list_apps, .literal_arguments = true, .arguments = &.{
+            .{ .name = "TERM", .description = "Search terms joined with spaces", .min = 0, .max = argument_capacity - 1 },
+        } },
+        .{ .name = "notifications", .description = "Run the notification service", .action = .notifications, .delimiter = .forbidden, .help_standalone = true, .children = &.{
+            .{ .name = "history", .description = "Print retained notification history", .action = .history, .delimiter = .forbidden },
+        } },
+        .{ .name = "wallpaper", .description = "Run the wallpaper service for a directory", .action = .wallpaper, .literal_arguments = true, .arguments = &.{
+            .{ .name = "ROOT", .description = "Wallpaper directory" },
+        }, .children = &.{.{ .name = "rotate", .description = "Request wallpaper rotation", .action = .rotate, .delimiter = .forbidden }} },
+        .{ .name = "tray", .description = "Run the status notifier watcher", .action = .tray, .delimiter = .forbidden },
+        .{ .name = "resident", .description = "Run the unified desktop resident", .action = .resident, .literal_arguments = true, .arguments = &.{
+            .{ .name = "CONFIG", .description = "Resident JSON configuration path" },
+        }, .children = &.{.{ .name = "status", .description = "Query the resident status", .action = .status, .delimiter = .forbidden }} },
+        .{ .name = "picker", .description = "Summon the resident picker", .action = .picker, .delimiter = .forbidden, .help_standalone = true, .children = &.{
+            .{ .name = "dismiss", .description = "Dismiss the resident picker", .action = .dismiss, .delimiter = .forbidden },
+        } },
+        .{ .name = "clipboard", .description = "Explicit clipboard history capture", .require_child = true, .children = &.{
+            .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
+                .{ .name = "PRIVATE_DIRECTORY", .description = "Existing owner-only history directory" },
+                .{ .name = "LIMITS_JSON", .description = "Optional retention limits JSON object", .min = 0 },
+            } },
+        } },
+        .{ .name = "completion", .description = "Generate a sourceable shell completion script", .action = .completion, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{
+            .{ .name = "SHELL", .description = "Native shell adapter", .choices = cli.enumChoices(Shell) },
+        } },
+    },
+    .examples = &.{ "wayspot", "wayspot apps terminal", "wayspot help wallpaper" },
+};
+
+/// Resolved application operation, borrowing query storage or a catalogue index.
+pub const AppCommand = union(enum) { list: []const u8, open: u16 };
 
 comptime {
-    std.debug.assert(std.meta.fieldNames(Cmd).len == 4);
-    std.debug.assert(std.meta.fieldNames(@FieldType(Cmd, "wallpaper")).len == 2);
-    std.debug.assert(std.meta.fieldNames(@FieldType(Cmd, "apps")).len == 2);
-    std.debug.assert(std.meta.fieldNames(@FieldType(Cmd, "notifications")).len == 2);
-    std.debug.assert(modes.len == 7);
     std.debug.assert(apps.app_capacity <= std.math.maxInt(u16) + 1);
+    G.validate(&root);
 }
 
-/// Returns null outside completion mode; rejects anything except completion bash.
-pub fn resolveCompletion(argv: []const []const u8) !?Cmd {
-    if (argv.len == 0 or !std.mem.eql(u8, argv[0], "completion")) return null;
-    if (argv.len == 2 and std.mem.eql(u8, argv[1], "bash")) return .{ .completion = .bash };
-    return error.CompletionArgumentsInvalid;
+/// Admit public command syntax without invoking any product capability.
+pub fn admit(argv: []const []const u8, scratch: []cli.Binding) G.Result {
+    return G.parse(&root, argv, scratch, limits);
 }
 
-/// Returns null outside wallpaper mode; borrows one root or selects exact rotate.
-pub fn resolveWallpaper(argv: []const []const u8) !?Cmd {
-    if (argv.len == 0 or !std.mem.eql(u8, argv[0], "wallpaper")) return null;
-    if (argv.len != 2) return error.WallpaperArgumentsInvalid;
-    if (std.mem.eql(u8, argv[1], "rotate")) return .{ .wallpaper = .rotate };
-    return .{ .wallpaper = .{ .run = argv[1] } };
-}
-
-/// Returns null outside notification mode; admits only run and history.
-pub fn resolveNotifications(argv: []const []const u8) !?Cmd {
-    if (argv.len > argument_capacity) return error.TooManyArguments;
-    if (argv.len == 0 or !std.mem.eql(u8, argv[0], "notifications")) return null;
-    if (argv.len == 1) return .{ .notifications = .run };
-    if (argv.len == 2 and std.mem.eql(u8, argv[1], "history")) {
-        return .{ .notifications = .history };
-    }
-    return error.NotificationArgumentsInvalid;
-}
-
-/// Joins valid arguments into the bounded caller buffer, then resolves list or exact launch.
-/// Invalid UTF-8, argument count and query length leave the buffer unchanged.
-/// A list borrows the buffer; an exact launch returns an index into applications.
-pub fn resolveApps(
-    argv: []const []const u8,
-    applications: []const apps.App,
-    query_bytes: *[query_capacity]u8,
-) !Cmd {
-    if (argv.len == 0) return error.ArgumentsInvalid;
-    if (argv.len > argument_capacity) return error.TooManyArguments;
-    if (applications.len > apps.app_capacity) return error.TooManyApplications;
-
-    const values = if (std.mem.eql(u8, argv[0], "apps")) argv[1..] else argv;
+/// Join literal query tokens in the existing bounded query format. Failure
+/// leaves caller storage unchanged; success borrows that storage.
+pub fn joinQuery(values: []const []const u8, query_bytes: *[query_capacity]u8) ![]const u8 {
+    if (values.len > argument_capacity) return error.TooManyArguments;
     var next: [query_capacity]u8 = undefined;
     var length: usize = 0;
     for (values, 0..) |value, index| {
@@ -93,71 +114,69 @@ pub fn resolveApps(
         length += value.len;
     }
     @memcpy(query_bytes[0..length], next[0..length]);
-    const query = query_bytes[0..length];
-    if (std.mem.eql(u8, argv[0], "apps")) return .{ .apps = .{ .list = query } };
+    return query_bytes[0..length];
+}
 
+/// Joins valid arguments into the bounded caller buffer, then resolves list or exact launch.
+/// Invalid UTF-8, argument count and query length leave the buffer unchanged.
+/// A list borrows the buffer; an exact launch returns an index into applications.
+pub fn resolveApps(
+    values: []const []const u8,
+    list: bool,
+    applications: []const apps.App,
+    query_bytes: *[query_capacity]u8,
+) !AppCommand {
+    if (values.len == 0 and !list) return error.ArgumentsInvalid;
+    if (applications.len > apps.app_capacity) return error.TooManyApplications;
+    const query = try joinQuery(values, query_bytes);
+    if (list) return .{ .list = query };
     const index = try apps.exact(applications, query);
     if (index > std.math.maxInt(u16)) return error.ApplicationIndexTooLarge;
-    return .{ .apps = .{ .open = @intCast(index) } };
+    return .{ .open = @intCast(index) };
 }
 
-test "notification meanings resolve before applications exist" {
-    try expectNotifications(&.{"notifications"}, .run);
-    try expectNotifications(&.{ "notifications", "history" }, .history);
-    try std.testing.expectEqual(@as(?Cmd, null), try resolveNotifications(&.{"apps"}));
-    try std.testing.expectError(
-        error.NotificationArgumentsInvalid,
-        resolveNotifications(&.{ "notifications", "unknown" }),
-    );
-}
-
-test "Bash completion resolves before applications exist" {
-    try std.testing.expectEqual(
-        .bash,
-        (try resolveCompletion(&.{ "completion", "bash" })).?.completion,
-    );
-    try std.testing.expectEqual(@as(?Cmd, null), try resolveCompletion(&.{"apps"}));
-    try std.testing.expectError(
-        error.CompletionArgumentsInvalid,
-        resolveCompletion(&.{"completion"}),
-    );
-    try std.testing.expectError(
-        error.CompletionArgumentsInvalid,
-        resolveCompletion(&.{ "completion", "unknown" }),
-    );
-}
-
-test "wallpaper borrows one root or resolves exact rotate before applications exist" {
-    const path = "/wallpapers";
-    const meaning = (try resolveWallpaper(&.{ "wallpaper", path })).?;
-    try std.testing.expectEqualStrings(path, meaning.wallpaper.run);
-    try std.testing.expectEqual(@intFromPtr(path.ptr), @intFromPtr(meaning.wallpaper.run.ptr));
-    try std.testing.expectEqual(
-        .rotate,
-        (try resolveWallpaper(&.{ "wallpaper", "rotate" })).?.wallpaper,
-    );
-    try std.testing.expectEqual(@as(?Cmd, null), try resolveWallpaper(&.{"apps"}));
-    try std.testing.expectEqual(@as(?Cmd, null), try resolveWallpaper(&.{"notifications"}));
-    try std.testing.expectError(error.WallpaperArgumentsInvalid, resolveWallpaper(&.{"wallpaper"}));
-    try std.testing.expectError(
-        error.WallpaperArgumentsInvalid,
-        resolveWallpaper(&.{ "wallpaper", path, "extra" }),
-    );
+test "grammar preserves capability routing and literal argument boundaries" {
+    var scratch: [argument_capacity]cli.Binding = undefined;
+    const Case = struct { argv: []const []const u8, action: Action };
+    for ([_]Case{
+        .{ .argv = &.{}, .action = .open_app },
+        .{ .argv = &.{ "Alpha", "apps", "--help" }, .action = .open_app },
+        .{ .argv = &.{ "apps", "--help", "--" }, .action = .list_apps },
+        .{ .argv = &.{"notifications"}, .action = .notifications },
+        .{ .argv = &.{ "notifications", "history" }, .action = .history },
+        .{ .argv = &.{ "wallpaper", "rotate" }, .action = .rotate },
+        .{ .argv = &.{ "wallpaper", "--" }, .action = .wallpaper },
+        .{ .argv = &.{"tray"}, .action = .tray },
+        .{ .argv = &.{ "resident", "status" }, .action = .status },
+        .{ .argv = &.{ "resident", "-config" }, .action = .resident },
+        .{ .argv = &.{"picker"}, .action = .picker },
+        .{ .argv = &.{ "picker", "dismiss" }, .action = .dismiss },
+        .{ .argv = &.{ "clipboard", "watch", "/private", "{}" }, .action = .clipboard_watch },
+        .{ .argv = &.{ "completion", "bash" }, .action = .completion },
+        .{ .argv = &.{ "completion", "pwsh" }, .action = .completion },
+    }) |case| try std.testing.expectEqual(case.action, admit(case.argv, &scratch).invoke.action);
+    for ([_][]const []const u8{
+        &.{"wallpaper"},          &.{"resident"},                      &.{"clipboard"},            &.{"completion"},
+        &.{ "tray", "extra" },    &.{ "resident", "status", "extra" }, &.{ "clipboard", "watch" }, &.{ "notifications", "unknown" },
+        &.{ "completion", "sh" }, &.{ "picker", "unknown" },
+    }) |argv| try std.testing.expect(admit(argv, &scratch) == .failure);
+    try std.testing.expect(admit(&.{"--help"}, &scratch) == .help);
+    try std.testing.expectEqualStrings("apps", admit(&.{ "help", "apps" }, &scratch).help.current().name);
 }
 
 test "apps list borrows one exact bounded query" {
     var bytes: [query_capacity]u8 = @splat(0xaa);
-    const command = try resolveApps(&.{ "apps", "terminal", "editor" }, &.{}, &bytes);
-    try std.testing.expectEqualStrings("terminal editor", command.apps.list);
+    const command = try resolveApps(&.{ "terminal", "editor" }, true, &.{}, &bytes);
+    try std.testing.expectEqualStrings("terminal editor", command.list);
 
     const exact: [query_capacity]u8 = @splat('x');
-    const boundary = try resolveApps(&.{ "apps", &exact }, &.{}, &bytes);
-    try std.testing.expectEqualStrings(&exact, boundary.apps.list);
+    const boundary = try resolveApps(&.{&exact}, true, &.{}, &bytes);
+    try std.testing.expectEqualStrings(&exact, boundary.list);
 
     const before = bytes;
     try std.testing.expectError(
         error.QueryTooLong,
-        resolveApps(&.{ "apps", &exact, "" }, &.{}, &bytes),
+        resolveApps(&.{ &exact, "" }, true, &.{}, &bytes),
     );
     try std.testing.expectEqualSlices(u8, &before, &bytes);
 }
@@ -169,15 +188,15 @@ test "only exact identities become checked app indexes" {
         testApp("other-ghostty.desktop", "Ghostty"),
     };
     var bytes: [query_capacity]u8 = undefined;
-    try expectOpen(try resolveApps(&.{"Alpha"}, &applications, &bytes), 0);
-    try expectOpen(try resolveApps(&.{"ghostty.desktop"}, &applications, &bytes), 1);
+    try expectOpen(try resolveApps(&.{"Alpha"}, false, &applications, &bytes), 0);
+    try expectOpen(try resolveApps(&.{"ghostty.desktop"}, false, &applications, &bytes), 1);
     try std.testing.expectError(
         error.ApplicationAmbiguous,
-        resolveApps(&.{"Ghostty"}, &applications, &bytes),
+        resolveApps(&.{"Ghostty"}, false, &applications, &bytes),
     );
     try std.testing.expectError(
         error.ApplicationNotFound,
-        resolveApps(&.{"ghsotty"}, &applications, &bytes),
+        resolveApps(&.{"ghsotty"}, false, &applications, &bytes),
     );
 }
 
@@ -186,16 +205,16 @@ test "invalid UTF-8 and argument overflow publish no command or query" {
     const before = bytes;
     try std.testing.expectError(
         error.QueryInvalid,
-        resolveApps(&.{ "apps", "\xff" }, &.{}, &bytes),
+        resolveApps(&.{"\xff"}, true, &.{}, &bytes),
     );
     try std.testing.expectEqualSlices(u8, &before, &bytes);
 
     const too_many: [argument_capacity + 1][]const u8 = @splat("x");
     try std.testing.expectError(
         error.TooManyArguments,
-        resolveApps(&too_many, &.{}, &bytes),
+        resolveApps(&too_many, true, &.{}, &bytes),
     );
-    try std.testing.expectError(error.TooManyArguments, resolveNotifications(&too_many));
+
     try std.testing.expectEqualSlices(u8, &before, &bytes);
 }
 
@@ -203,14 +222,14 @@ test "exact argument capacity is accepted and the next argument is rejected" {
     var exact: [argument_capacity][]const u8 = @splat("");
     exact[0] = "apps";
     var bytes: [query_capacity]u8 = undefined;
-    const command = try resolveApps(&exact, &.{}, &bytes);
-    try std.testing.expect(command == .apps);
-    try std.testing.expectEqual(argument_capacity - 2, command.apps.list.len);
+    const command = try resolveApps(exact[1..], true, &.{}, &bytes);
+    try std.testing.expect(command == .list);
+    try std.testing.expectEqual(argument_capacity - 2, command.list.len);
 
     const too_many: [argument_capacity + 1][]const u8 = @splat("");
     try std.testing.expectError(
         error.TooManyArguments,
-        resolveApps(&too_many, &.{}, &bytes),
+        resolveApps(&too_many, true, &.{}, &bytes),
     );
 }
 
@@ -236,26 +255,18 @@ fn fuzzArguments(_: void, smith: *std.testing.Smith) !void {
 
     var bytes: [query_capacity]u8 = @splat(0x7f);
     const before = bytes;
-    const command = resolveApps(argv[0..count], &.{}, &bytes) catch {
+    const command = resolveApps(argv[1..count], true, &.{}, &bytes) catch {
         try std.testing.expectEqualSlices(u8, &before, &bytes);
         return;
     };
-    try std.testing.expect(command == .apps);
-    try std.testing.expect(command.apps == .list);
-    try std.testing.expect(command.apps.list.len <= query_capacity);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(command.apps.list));
+    try std.testing.expect(command == .list);
+    try std.testing.expect(command.list.len <= query_capacity);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(command.list));
 }
 
-fn expectNotifications(argv: []const []const u8, expected: @FieldType(Cmd, "notifications")) !void {
-    const command = (try resolveNotifications(argv)).?;
-    try std.testing.expect(command == .notifications);
-    try std.testing.expectEqual(expected, command.notifications);
-}
-
-fn expectOpen(command: Cmd, expected: u16) !void {
-    try std.testing.expect(command == .apps);
-    try std.testing.expect(command.apps == .open);
-    try std.testing.expectEqual(expected, command.apps.open);
+fn expectOpen(command: AppCommand, expected: u16) !void {
+    try std.testing.expect(command == .open);
+    try std.testing.expectEqual(expected, command.open);
 }
 
 fn testApp(id: []const u8, name: []const u8) apps.App {

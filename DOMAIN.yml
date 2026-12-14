@@ -38,8 +38,15 @@ scope:
       wayland_role: centered overlay layer with exclusive keyboard interactivity
     cli:
       purpose: direct access to current product actions
-    bash:
-      entry: source <(wayspot completion bash)
+      authority: single immutable grammar in src/cmd.zig via pinned cli-mod
+      help: wayspot help COMMAND
+      schema: wayspot __cli_describe_v1
+    completion:
+      shells: [bash, fish, zsh, nu, pwsh]
+      entry: wayspot completion SHELL
+      bash_registration: source <(wayspot completion bash)
+      providers: fresh application catalogue and bounded filesystem paths
+      execution: none
 
   modes:
     clipboard:

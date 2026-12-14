@@ -523,16 +523,49 @@ cost and cleanup. Long physical-session endurance is a separate acceptance
 obligation. Wallpaper portability does not imply that the picker/window-finder
 and tray workflows are compositor neutral.
 
-### Bash completion
+### Command grammar and shell completion
+
+The public CLI is declared once in `src/cmd.zig` using the pinned
+[cli-mod](https://github.com/LaurenceGuws/cli-mod) package. That declaration
+drives admission, contextual help, machine-readable discovery and completion.
 
 ```bash
+wayspot --help
+wayspot help clipboard watch
+wayspot __cli_describe_v1
 source <(wayspot completion bash)
 ```
+
+The completion generator also accepts `fish`, `zsh`, `nu` and `pwsh`.
+See the pinned cli-mod documentation for registration in each shell. Wayspot
+does not edit shell profiles. Zsh uses its native completion system;
+Nushell uses Bash for bounded provider capture.
+
+The zero-argument picker remains direct, and unreserved root arguments still
+select an exact application name or desktop-file ID. The root now reserves
+`help`, `-h` and `--help` for help; use the desktop-file ID if an application
+has a reserved name. Contextual help is available through `wayspot help PATH`.
+Literal positional commands retain their input exactly: for example
+`wayspot apps --help` searches for the text `--help`.
+
+Completion discovers the current catalogue on demand. It replaces only the
+active token, preserves already-entered terms, suggests IDs for ambiguous or
+reserved application names and never admits fuzzy direct launches. Explicit
+`apps` searches may also offer ranked fuzzy suggestions when no prefix match
+exists; shells can further filter them. Wallpaper and clipboard watch use
+bounded directory completion, and resident also completes config file paths.
+Clipboard directory suggestions require an absolute prefix. Runtime privacy
+and ownership checks still apply. Oversized directory results fail without
+partial output. No completion request starts a desktop capability.
+
+The shared native adapters have documented literal-token and cursor
+boundaries. In particular Nushell cannot see a hidden mid-token suffix; use
+end-of-token completion there. The private launch helper is not advertised.
 
 ## Installing on Arch Linux
 
 An AUR-style VCS package is maintained in [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
-It installs the binary, desktop entry, icon, Bash completion, and MIT license.
+It installs the binary, desktop entry, icon, Bash completion, and dependency licenses.
 Wayspot requires the official Zig `0.17.0` compiler. The VCS package downloads
 that exact Linux x86_64 compiler as a checksum-verified build source, rather
 than depending on an outdated distribution compiler or Zig's moving `master`.
@@ -558,6 +591,8 @@ Notifications and picker use its native render and UI modules; the picker
 also uses the shared bounded image decoder and transparent resize. The
 Wattle dependency is explicitly native-only; its legacy comparison graph
 is not a Wayspot build or test dependency.
+The pinned cli-mod dependency owns command admission, discovery, help and native
+shell registrations. Wayspot owns capability execution and application ranking.
 System FreeType and HarfBuzz provide text support. Wayspot keeps native
 Wayland surface/input ownership, libxkbcommon and D-Bus dependencies.
 The clipboard trial also links system SQLite 3. Notifications link system libcanberra
@@ -603,12 +638,20 @@ zig build check
 ```
 
 It checks Zig formatting and runs the full tests (including the standalone
-wallpaper-catalog tool and Bash completion). `zig build audit` is a separate
+wallpaper-catalog tool and isolated CLI contract). `zig build audit` is a separate
 ruleset-3 gate enforced by `check`. The Git-backed scope in `.zig-audit.json`
 includes all tracked and unignored untracked Zig source, excluding the pinned
 third-party `vendor/` subtree. New owned Zig files are checked automatically.
 Intentional sharp constructs require exact source-local acknowledgements;
 vendored dependencies retain their own qualification boundaries.
+
+`zig build native-completion-test` exercises actual completion insertion and
+execution receipts in Bash, Fish, Zsh, Nushell and PowerShell using disposable
+XDG facts. An optional `WAYSPOT_BASELINE` binary enables compatibility comparisons
+in the CLI contract test. `zig build cli-picker-live` compares matched real
+first-frame latency and resident picker lifetimes against that baseline on an
+explicit private Snowman reference, with the same environment contract as
+`resident-live`. Neither gate modifies an installed desktop.
 
 ## Scope
 

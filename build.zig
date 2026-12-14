@@ -11,9 +11,12 @@ pub fn build(b: *Build) void {
         .@"text-visual-layout" = true,
     });
 
+    const cli = b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli");
     const product = rootModule(b, target, optimize, "src/main.zig");
     const tests = rootModule(b, target, optimize, "src/tests.zig");
     const tray = rootModule(b, target, optimize, "tools/tray_canary.zig");
+    product.addImport("cli", cli);
+    tests.addImport("cli", cli);
     addDependencies(b, target, optimize, wattle, product, tests, tray);
 
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product });
@@ -44,9 +47,15 @@ pub fn build(b: *Build) void {
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     test_step.dependOn(&canary.step);
     test_step.dependOn(&b.addRunArtifact(wallpaper_catalog_tests).step);
-    const run_bash_completion_test = b.addSystemCommand(&.{ "bash", "tools/bash_completion_test.bash" });
-    run_bash_completion_test.addArtifactArg2(executable, .{});
-    test_step.dependOn(&run_bash_completion_test.step);
+    const cli_contract = b.addSystemCommand(&.{ "python3", "-B", "tools/cli_test.py" });
+    cli_contract.addArtifactArg(executable);
+    cli_contract.setCwd(b.path("."));
+    test_step.dependOn(&cli_contract.step);
+    const native_completion = b.addSystemCommand(&.{ "python3", "-B", "tools/cli_test.py" });
+    native_completion.addArtifactArg(executable);
+    native_completion.addArg("--native");
+    native_completion.setCwd(b.path("."));
+    b.step("native-completion-test", "Qualify actual shell completion and application launch").dependOn(&native_completion.step);
 
     addChecks(b, test_step);
 
@@ -234,6 +243,8 @@ fn addChecks(b: *Build, test_step: *Build.Step) void {
 fn addLiveTests(b: *Build, wayspot: Build.LazyPath, tests: Build.LazyPath, canary: Build.LazyPath) void {
     const native = b.path("tools/native-surface-live.py");
     const resident = b.path("tools/resident-live.py");
+    const cli_picker = liveTest(b, "python3", b.path("tools/cli_picker_live.py"), wayspot);
+    b.step("cli-picker-live", "Compare actual picker startup and resident command dispatch in a private session").dependOn(&cli_picker.step);
     const surface = liveTest(b, "python3", native, tests);
     b.step("native-surface-live", "Prove the native surface owner on an explicit private compositor").dependOn(&surface.step);
     const scale = liveTest(b, "python3", native, tests);
