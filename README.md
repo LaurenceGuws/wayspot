@@ -374,10 +374,15 @@ typing filters, and `Enter` focuses the exact selected address using
 the Hyprland 0.56+ Lua dispatcher `hl.dsp.focus({ window = "address:<id>" })`. Wayspot then checks that
 `hyprctl -j activewindow` reports that same address. The UI first retires its
 exclusive layer and receives a bounded display sync.
-On Snowman, `Tab` reads `snowman window list --mapped` and `snowman seat get 1`,
-including mapped hidden and unpresented windows. The local seat supplies focus
-recency. Selecting a window retains its exact numeric ID, retires the picker
-surface and receives a bounded Wayland sync before `snowman window focus ID`.
+On Snowman, `Tab` reads one `snowman desktop get --mapped` observation,
+including mapped hidden and unpresented windows and the human's focus history.
+Selecting a window retains its exact numeric ID and desktop incarnation,
+retires the picker surface and receives a bounded Wayland sync before
+`snowman window focus ID --expect-incarnation INCARNATION`. The guarded
+command refuses a replaced compositor; it never focuses a reused ID.
+This finder requires a Snowman generation supporting joined desktop
+observations. Roll out or roll back the two products together; no legacy
+discovery fallback is performed.
 Greedy is the compositor default; no membership changes or alternative-target
 fallbacks are performed by Wayspot. A successful receipt must name that ID
 and confirm both keyboard and pointer focus. A refusal is reported with a

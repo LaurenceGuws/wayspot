@@ -1340,7 +1340,7 @@ fn cliJson(env: *const std.process.Environ.Map, args: []const []const u8) !std.j
 fn changeScale(env: *const std.process.Environ.Map, numerator: u32) !void {
     const monitors = try cliJson(env, &.{ "monitor", "list" });
     defer monitors.deinit();
-    const status = try cliJson(env, &.{ "session", "status" });
+    const status = try cliJson(env, &.{ "desktop", "status" });
     defer status.deinit();
     const Head = struct {
         id: u64,

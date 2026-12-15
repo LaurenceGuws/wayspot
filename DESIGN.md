@@ -147,17 +147,20 @@ when the backend supplies it; workspace-local geometry may be rendered as
 a deterministic position such as `2/5` without changing focus order.
 No viewport-direction semantics are fabricated when unavailable.
 
-Snowman discovery uses two bounded local CLI observations on entry to window
-mode: the mapped window list and the local seat's MRU history. Scene
-participation is not a claim of unobscured pixels. The picker retains exact
-session-local IDs, including hidden and unpresented windows. Selecting a
+Snowman discovery uses one bounded joined desktop observation on entry to
+window mode: mapped windows and the human's MRU history at one revision.
+Scene participation is not a claim of unobscured pixels. The picker retains
+exact session-local IDs and their compositor incarnation, including hidden
+and unpresented windows. Selecting a
 Snowman row ends the picker lifetime; a bounded server sync on its original
 native connection proves that the role and surface destruction were processed
 before issuing the compositor's greedy focus command. Validate the exact ID
 and both native focus flags. Failure produces a notification without waiting
 for our own notification service, retrying, or guessing a different target.
-The two observations need not have the same revision. Snowman still owns
+The focus command carries the retained incarnation and refuses replacement
+of the compositor even if the numeric ID was reused. Snowman still owns
 presentation, pointer placement and the authority to reject a stale ID.
+A missing joined observation fails closed; no legacy discovery fallback.
 This remains part of the picker rather than becoming a resident taskbar.
 
 That makes Wayspot useful as a small Hyprland desktop toolbox, but the toolbox

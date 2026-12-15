@@ -540,7 +540,7 @@ def native_notification_acceptance(names):
     # Final short private fixture exercises the original click-down policy
     # using the existing actor's absolute center movement. At 640x240 the
     # right head's center is within the 420x120 top-right banner.
-    facts = json.loads(run(cli, "session", "status").stdout)["data"]
+    facts = json.loads(run(cli, "desktop", "status").stdout)["data"]
     monitors = json.loads(run(cli, "monitor", "list").stdout)["data"]
     heads = [
         {
@@ -909,8 +909,8 @@ def verify_window_finder(resident):
     def windows():
         return {w["title"]: w for w in resource("window", "list", "--mapped")}
 
-    def seat():
-        return resource("seat", "get", "1")
+    def human():
+        return resource("desktop", "get", "--mapped")["human"]
 
     def presentations():
         return {
@@ -956,10 +956,10 @@ def verify_window_finder(resident):
             lambda: "window finder discovered " in log("resident")[offset:],
             "window discovery",
         )
-        facts = seat()
-        active = facts["focused_window"]
-        history = facts["recent_window_ids"]
-        live = windows()
+        facts = resource("desktop", "get", "--mapped")
+        active = facts["human"]["focused_window"]
+        history = facts["human"]["recent_window_ids"]
+        live = {w["title"]: w for w in facts["windows"]}
         # Every fixture window has an actual compositor MRU entry. The UI's
         # order is active first then MRU, never a guessed title match.
         assert all(w["id"] in history for w in live.values())
@@ -983,7 +983,7 @@ def verify_window_finder(resident):
             target + " verified receipt",
         )
         assert not status()["picker_visible"]
-        assert seat()["focused_window"] == ids[target]
+        assert human()["focused_window"] == ids[target]
         wire = log("resident")[offset:]
         assert (
             wire.index("native picker retired")
@@ -1033,7 +1033,7 @@ def verify_window_finder(resident):
         lambda: f"window focus applied id={ids['red']}" in log("resident")[offset:],
         "pointer selection",
     )
-    assert not status()["picker_visible"] and seat()["focused_window"] == ids["red"]
+    assert not status()["picker_visible"] and human()["focused_window"] == ids["red"]
 
     offset = open_windows("green")
     green.stdin.write(b"exit\n")
@@ -1049,7 +1049,7 @@ def verify_window_finder(resident):
     )
     wait(lambda: status()["notification_visible"], "failure notification")
     assert not status()["picker_visible"] and status()["pid"] == resident.pid
-    assert seat()["focused_window"] == ids["red"]
+    assert human()["focused_window"] == ids["red"]
     assert "window focus applied" not in log("resident")[offset:]
     for name, window in windows().items():
         assert window["workspace_id"] == original[name]["workspace_id"]

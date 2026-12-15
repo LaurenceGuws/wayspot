@@ -82,6 +82,8 @@ pub const WorkspacePosition = struct { ordinal: u16, total: u16 };
 pub const Snapshot = struct {
     windows: [max_windows]Window = undefined,
     count: usize = 0,
+    // Exact Snowman lifetime of these numeric IDs; Hyprland has no such guard.
+    snowman_incarnation: ?[32]u8 = null,
 
     /// Borrows only the admitted windows.
     pub fn slice(self: *const Snapshot) []const Window {
@@ -180,14 +182,7 @@ pub fn backendForSession(desktop: ?[]const u8) ?Backend {
 fn discoveryArgv(backend: Backend) []const []const u8 {
     return switch (backend) {
         .hyprland => &.{ "hyprctl", "-j", "clients" },
-        .snowman => &.{ "snowman", "window", "list", "--mapped" },
-    };
-}
-
-fn observationArgv(backend: Backend) []const []const u8 {
-    return switch (backend) {
-        .hyprland => &.{ "hyprctl", "-j", "activewindow" },
-        .snowman => &.{ "snowman", "seat", "get", "1" },
+        .snowman => &.{ "snowman", "desktop", "get", "--mapped" },
     };
 }
 
@@ -255,13 +250,10 @@ pub const Native = struct {
 pub fn load(operations: anytype, allocator: Allocator, backend: ?Backend, self_pid: i64) !Snapshot {
     switch (backend orelse return error.UnsupportedCompositor) {
         .snowman => {
-            var windows = try operations.run(allocator, discoveryArgv(.snowman), max_action_reply);
-            defer windows.deinit(allocator);
-            if (!windows.succeeded) return error.CompositorCliRejected;
-            var seat = try operations.run(allocator, observationArgv(.snowman), max_action_reply);
-            defer seat.deinit(allocator);
-            if (!seat.succeeded) return error.CompositorCliRejected;
-            return parseSnowman(allocator, windows.stdout, seat.stdout);
+            var result = try operations.run(allocator, discoveryArgv(.snowman), max_action_reply);
+            defer result.deinit(allocator);
+            if (!result.succeeded) return error.CompositorCliRejected;
+            return parseSnowman(allocator, result.stdout);
         },
         .hyprland => {
             var result = try operations.run(allocator, discoveryArgv(.hyprland), max_reply);
@@ -276,10 +268,11 @@ pub fn load(operations: anytype, allocator: Allocator, backend: ?Backend, self_p
 /// has retired its exclusive layer; its receipt includes both native foci.
 // zig-audit: acknowledge anytype
 // reason: Native subprocesses and strict command transcripts share the exact focus receipt contract.
-pub fn focus(operations: anytype, allocator: Allocator, backend: ?Backend, id: []const u8) !void {
+pub fn focus(operations: anytype, allocator: Allocator, backend: ?Backend, id: []const u8, snowman_incarnation: ?[32]u8) !void {
     if ((backend orelse return error.UnsupportedCompositor) == .snowman) {
         const selected = try numericId(id);
-        var result = try operations.run(allocator, &.{ "snowman", "window", "focus", id }, max_action_reply);
+        const incarnation = snowman_incarnation orelse return error.SnowmanIncarnationUnavailable;
+        var result = try operations.run(allocator, &.{ "snowman", "window", "focus", id, "--expect-incarnation", &incarnation }, max_action_reply);
         defer result.deinit(allocator);
         return verifySnowmanFocus(allocator, &result, selected);
     }
@@ -302,7 +295,7 @@ pub fn focus(operations: anytype, allocator: Allocator, backend: ?Backend, id: [
         }
         return error.CompositorFocusRejected;
     }
-    var observed = try operations.run(allocator, observationArgv(.hyprland), max_action_reply);
+    var observed = try operations.run(allocator, &.{ "hyprctl", "-j", "activewindow" }, max_action_reply);
     defer observed.deinit(allocator);
     if (!observed.succeeded) return error.CompositorFocusUnverified;
     if (observed.stdout.len > max_action_reply) return error.CompositorReplyTooLong;
@@ -346,8 +339,7 @@ fn numericText(comptime Id: type, value: u64) !Id {
 }
 
 fn decodeSnowman(comptime Data: type, allocator: Allocator, bytes: []const u8, operation: []const u8) !std.json.Parsed(Data) {
-    // The two reads are on-demand observations, not an atomic joint snapshot.
-    // Each response still has to carry its own exact schema and operation.
+    // One bounded envelope with its exact schema and operation.
     if (bytes.len > max_action_reply) return error.CompositorReplyTooLong;
     const parsed = std.json.parseFromSlice(Data, allocator, bytes, .{
         .ignore_unknown_fields = true,
@@ -372,12 +364,16 @@ const SnowWindow = struct {
     fullscreen: bool,
     scene: struct { status: enum { unmapped, workspace_unpresented, layout_hidden, scene_disabled, scene_enabled, scene_unobserved } },
 };
-const SnowSeat = struct {
-    id: SnowId,
-    kind: enum { shared, private },
+const SnowHuman = struct {
     focused_window: ?SnowId,
     recent_window_count: usize,
     recent_window_ids: []SnowId,
+};
+const SnowDesktop = struct {
+    incarnation_id: ?[]const u8,
+    windows_mapped_filter: ?bool,
+    windows: []SnowWindow,
+    human: ?SnowHuman,
 };
 
 fn SnowReply(comptime Data: type) type {
@@ -386,20 +382,25 @@ fn SnowReply(comptime Data: type) type {
 
 /// Snowman supplies canonical numeric IDs and logical focus history. Its
 /// scene status is participation evidence, never proof of unobscured pixels.
-pub fn parseSnowman(allocator: Allocator, windows: []const u8, seat: []const u8) !Snapshot {
-    const views = try decodeSnowman(SnowReply([]SnowWindow), allocator, windows, "window_list");
-    defer views.deinit();
-    const observed = try decodeSnowman(SnowReply(SnowSeat), allocator, seat, "seat_get");
+pub fn parseSnowman(allocator: Allocator, bytes: []const u8) !Snapshot {
+    const observed = try decodeSnowman(SnowReply(SnowDesktop), allocator, bytes, "desktop_get");
     defer observed.deinit();
-    const history = observed.value.data;
-    if (@backingInt(history.id) != 1 or history.kind != .shared or history.recent_window_count != history.recent_window_ids.len or
+    const desktop = observed.value.data;
+    if (desktop.windows_mapped_filter != true) return error.CompositorReplyMalformed;
+    const incarnation = desktop.incarnation_id orelse return error.SnowmanIncarnationUnavailable;
+    if (incarnation.len != 32) return error.CompositorReplyMalformed;
+    for (incarnation) |byte| {
+        if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return error.CompositorReplyMalformed;
+    }
+    const history = desktop.human orelse return error.SnowmanHumanUnavailable;
+    if (history.recent_window_count != history.recent_window_ids.len or
         history.recent_window_ids.len > 512) return error.CompositorReplyMalformed;
     for (history.recent_window_ids, 0..) |id, index| {
         if (std.mem.indexOfScalar(SnowId, history.recent_window_ids[0..index], id) != null) return error.CompositorReplyMalformed;
     }
-    if (views.value.data.len > max_windows) return error.TooManyWindows;
-    var snapshot: Snapshot = .{};
-    for (views.value.data) |view| {
+    if (desktop.windows.len > max_windows) return error.TooManyWindows;
+    var snapshot: Snapshot = .{ .snowman_incarnation = incarnation[0..32].* };
+    for (desktop.windows) |view| {
         if (!view.mapped or view.scene.status == .unmapped) return error.CompositorReplyMalformed;
         if (!std.math.isFinite(view.geometry.x) or !std.math.isFinite(view.geometry.y) or
             !std.math.isFinite(view.geometry.width) or !std.math.isFinite(view.geometry.height) or
@@ -448,6 +449,7 @@ fn verifySnowmanFocus(allocator: Allocator, result: *const ProcessResult, id: u6
         defer parsed.deinit();
         if (parsed.value.ok or !std.mem.eql(u8, parsed.value.schema, snowman_schema)) return error.CompositorFocusRejected;
         const code = parsed.value.@"error".code;
+        if (std.mem.eql(u8, code, "incarnation_mismatch") or std.mem.eql(u8, code, "incarnation_unavailable")) return error.SnowmanIncarnationChanged;
         if (std.mem.eql(u8, code, "locked")) return error.SnowmanFocusLocked;
         if (std.mem.eql(u8, code, "not_found") or std.mem.eql(u8, code, "not_mapped")) return error.SnowmanWindowGone;
         if (std.mem.eql(u8, code, "exclusive_layer")) return error.SnowmanExclusiveLayer;
@@ -472,6 +474,7 @@ fn verifySnowmanFocus(allocator: Allocator, result: *const ProcessResult, id: u6
 // reason: The outer picker action boundary reports exact native errors without narrowing them.
 pub fn reportFailure(init: std.process.Init, failure: anyerror) void {
     const message: []const u8 = switch (failure) {
+        error.SnowmanIncarnationChanged, error.SnowmanIncarnationUnavailable => "The selected desktop lifetime is no longer available. Open the window finder again.",
         error.SnowmanFocusLocked => "The selected window or workspace is locked.",
         error.SnowmanWindowGone => "The selected window no longer exists or is unmapped.",
         error.SnowmanExclusiveLayer => "An exclusive keyboard layer still owns focus.",
@@ -706,15 +709,18 @@ const FocusProbe = struct {
 
 test "Snowman native commands preserve canonical numeric identity" {
     const list = discoveryArgv(.snowman);
+    try std.testing.expectEqualStrings("desktop", list[1]);
+    try std.testing.expectEqualStrings("get", list[2]);
     try std.testing.expectEqualStrings("--mapped", list[3]);
     try std.testing.expectEqual(std.math.maxInt(u64), try numericId("18446744073709551615"));
     var probe: FocusProbe = .{ .steps = &.{.{
-        .argv = &.{ "snowman", "window", "focus", "18446744073709551615" },
+        .argv = &.{ "snowman", "window", "focus", "18446744073709551615", "--expect-incarnation", fixture_incarnation },
         .bytes = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_focus\",\"serial\":2,\"data\":{\"status\":\"applied\",\"window_id\":18446744073709551615,\"policy\":\"greedy\",\"keyboard_focused\":true,\"pointer_focused\":true}}",
     }} };
-    try focus(&probe, std.testing.allocator, .snowman, "18446744073709551615");
+    try focus(&probe, std.testing.allocator, .snowman, "18446744073709551615", fixture_incarnation.*);
     try std.testing.expectEqual(probe.steps.len, probe.cursor);
-    try std.testing.expectError(error.InvalidWindowId, focus(&probe, std.testing.allocator, .snowman, "01"));
+    try std.testing.expectError(error.SnowmanIncarnationUnavailable, focus(&probe, std.testing.allocator, .snowman, "42", null));
+    try std.testing.expectError(error.InvalidWindowId, focus(&probe, std.testing.allocator, .snowman, "01", fixture_incarnation.*));
     try std.testing.expectEqual(probe.steps.len, probe.cursor);
     try std.testing.expectError(error.InvalidWindowId, numericId("0"));
     try std.testing.expectError(error.InvalidWindowId, numericId("01"));
@@ -741,19 +747,19 @@ test "bad native data and duplicate exact targets are rejected" {
     try std.testing.expectError(error.InvalidWindowAddress, hyprlandFocusArgv("class:any", &storage, &target));
 }
 
+const fixture_incarnation = "0123456789abcdef0123456789abcdef";
 const snowman_fixture =
-    \\{"schema":"snowman-command/v1","ok":true,"operation":"window_list","serial":10,"data":[
+    \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","serial":10,"data":{"incarnation_id":"0123456789abcdef0123456789abcdef","windows_mapped_filter":true,"windows":[
     \\{"id":41,"workspace_id":1,"output_id":1,"mapped":true,"app_id":"app","title":"Visible","geometry":{"x":0,"y":0,"width":400,"height":300},"mode":"tiled","fullscreen":false,"scene":{"status":"scene_enabled"}},
     \\{"id":42,"workspace_id":1,"output_id":1,"mapped":true,"app_id":"app","title":"Hidden tile","geometry":{"x":0,"y":0,"width":400,"height":300},"mode":"tiled","fullscreen":false,"scene":{"status":"layout_hidden"}},
-    \\{"id":43,"workspace_id":3,"output_id":null,"mapped":true,"app_id":"app","title":"Other workspace","geometry":{"x":0,"y":0,"width":400,"height":300},"mode":"floating","fullscreen":true,"scene":{"status":"workspace_unpresented"}}]}
-;
-const snowman_history =
-    \\{"schema":"snowman-command/v1","ok":true,"operation":"seat_get","serial":11,"data":{"id":1,"kind":"shared","focused_window":41,"recent_window_count":3,"recent_window_ids":[41,43,42]}}
+    \\{"id":43,"workspace_id":3,"output_id":null,"mapped":true,"app_id":"app","title":"Other workspace","geometry":{"x":0,"y":0,"width":400,"height":300},"mode":"floating","fullscreen":true,"scene":{"status":"workspace_unpresented"}}],
+    \\"human":{"focused_window":41,"recent_window_count":3,"recent_window_ids":[41,43,42]}}}
 ;
 
-test "Snowman discovery uses seat MRU and keeps hidden and unpresented windows" {
-    const snapshot = try parseSnowman(std.testing.allocator, snowman_fixture, snowman_history);
+test "Snowman joined discovery keeps human MRU, hidden windows and exact lifetime" {
+    const snapshot = try parseSnowman(std.testing.allocator, snowman_fixture);
     try std.testing.expectEqual(@as(usize, 3), snapshot.count);
+    try std.testing.expectEqualStrings(fixture_incarnation, &snapshot.snowman_incarnation.?);
     try std.testing.expectEqualStrings("41", snapshot.windows[0].stable_id.slice());
     try std.testing.expect(snapshot.windows[0].active);
     try std.testing.expectEqualStrings("43", snapshot.windows[1].stable_id.slice());
@@ -761,8 +767,9 @@ test "Snowman discovery uses seat MRU and keeps hidden and unpresented windows" 
     try std.testing.expect(snapshot.windows[1].monitor_id == null and snapshot.windows[1].fullscreen and snapshot.windows[1].floating);
     try std.testing.expectEqual(Presentation.hidden, snapshot.windows[2].presentation);
     try std.testing.expectEqual(ViewportState.unknown, snapshot.windows[0].viewport);
-    try std.testing.expectError(error.CompositorReplyMalformed, parseSnowman(std.testing.allocator, "[]", snowman_history));
-    try std.testing.expectError(error.CompositorReplyMalformed, parseSnowman(std.testing.allocator, snowman_fixture, "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"seat_get\",\"serial\":1,\"data\":{\"id\":1,\"kind\":\"private\",\"focused_window\":null,\"recent_window_count\":0,\"recent_window_ids\":[]}}"));
+    try std.testing.expectError(error.CompositorReplyMalformed, parseSnowman(std.testing.allocator, "[]"));
+    try std.testing.expectError(error.SnowmanHumanUnavailable, parseSnowman(std.testing.allocator, "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":1,\"data\":{\"incarnation_id\":\"0123456789abcdef0123456789abcdef\",\"windows_mapped_filter\":true,\"windows\":[],\"human\":null}}"));
+    try std.testing.expectError(error.SnowmanIncarnationUnavailable, parseSnowman(std.testing.allocator, "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":1,\"data\":{\"incarnation_id\":null,\"windows_mapped_filter\":true,\"windows\":[],\"human\":null}}"));
 }
 
 test "Snowman focus receipt must name the exact window and both native foci" {
@@ -815,42 +822,44 @@ test "Hyprland focus observation compares the hexadecimal identity without redis
             .bytes = observed,
         } } };
         if (case.matches) {
-            try focus(&probe, std.testing.allocator, .hyprland, "0xAbC");
+            try focus(&probe, std.testing.allocator, .hyprland, "0xAbC", null);
         } else {
-            try std.testing.expectError(error.CompositorFocusMismatch, focus(&probe, std.testing.allocator, .hyprland, "0xAbC"));
+            try std.testing.expectError(error.CompositorFocusMismatch, focus(&probe, std.testing.allocator, .hyprland, "0xAbC", null));
         }
         try std.testing.expectEqual(probe.steps.len, probe.cursor);
     }
     var no_dispatch: FocusProbe = .{ .steps = &.{} };
-    try std.testing.expectError(error.InvalidWindowAddress, focus(&no_dispatch, std.testing.allocator, .hyprland, "0x0000"));
+    try std.testing.expectError(error.InvalidWindowAddress, focus(&no_dispatch, std.testing.allocator, .hyprland, "0x0000", null));
     try std.testing.expectEqual(@as(usize, 0), no_dispatch.cursor);
 }
 
-test "Snowman discovery refuses coercible native identities in either reply" {
+test "Snowman joined discovery refuses invalid native identities and inconsistent observations" {
     const a = std.testing.allocator;
-    const mutations = [_]struct { from: []const u8, to: []const u8, seat: bool = false }{
+    const mutations = [_]struct { from: []const u8, to: []const u8 }{
         .{ .from = "\"id\":41", .to = "\"id\":\"41\"" },
         .{ .from = "\"workspace_id\":1", .to = "\"workspace_id\":1.0" },
         .{ .from = "\"output_id\":1", .to = "\"output_id\":1e0" },
-        .{ .from = "\"id\":1,", .to = "\"id\":\"1\",", .seat = true },
-        .{ .from = "\"focused_window\":41", .to = "\"focused_window\":41.0", .seat = true },
-        .{ .from = "[41,43,42]", .to = "[41,43,\"42\"]", .seat = true },
+        .{ .from = "\"focused_window\":41", .to = "\"focused_window\":41.0" },
+        .{ .from = "[41,43,42]", .to = "[41,43,\"42\"]" },
+        .{ .from = "[41,43,42]", .to = "[41,43,41]" },
+        .{ .from = "\"recent_window_count\":3", .to = "\"recent_window_count\":2" },
+        .{ .from = "\"windows_mapped_filter\":true", .to = "\"windows_mapped_filter\":false" },
+        .{ .from = fixture_incarnation, .to = "0123456789ABCDEF0123456789ABCDEF" },
+        .{ .from = fixture_incarnation, .to = "0123456789abcdef" },
+        .{ .from = "\"operation\":\"desktop_get\"", .to = "\"operation\":\"window_list\"" },
+        .{ .from = "\"mapped\":true", .to = "\"mapped\":false" },
     };
     for (mutations) |mutation| {
-        const original = if (mutation.seat) snowman_history else snowman_fixture;
+        const original = snowman_fixture;
         const changed = try std.mem.replaceOwned(u8, a, original, mutation.from, mutation.to);
         defer a.free(changed);
         try std.testing.expect(!std.mem.eql(u8, original, changed));
-        try std.testing.expectError(error.CompositorReplyMalformed, parseSnowman(
-            a,
-            if (mutation.seat) snowman_fixture else changed,
-            if (mutation.seat) changed else snowman_history,
-        ));
+        try std.testing.expectError(error.CompositorReplyMalformed, parseSnowman(a, changed));
     }
 }
 
 fn allocationWitness(allocator: Allocator) !void {
-    const snapshot = try parseSnowman(allocator, snowman_fixture, snowman_history);
+    const snapshot = try parseSnowman(allocator, snowman_fixture);
     try std.testing.expectEqual(@as(usize, 3), snapshot.count);
     const receipt = try allocator.dupe(u8, "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_focus\",\"serial\":2,\"data\":{\"status\":\"applied\",\"window_id\":42,\"policy\":\"greedy\",\"keyboard_focused\":true,\"pointer_focused\":true}}");
     defer allocator.free(receipt);

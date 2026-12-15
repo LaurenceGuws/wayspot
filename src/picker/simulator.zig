@@ -270,19 +270,16 @@ const Transcript = struct {
     }
 
     fn snowmanRun(transcript: *Transcript, allocator: std.mem.Allocator, argv: []const []const u8, max_stdout: usize) !navigator.ProcessResult {
-        if (argv.len != 4 or !std.mem.eql(u8, argv[0], "snowman") or max_stdout != 64 * 1024) return transcript.reject();
+        if (!std.mem.eql(u8, argv[0], "snowman") or max_stdout != 64 * 1024) return transcript.reject();
         const step = transcript.next() orelse return transcript.reject();
         const reply = switch (step) {
             .navigator_discovery => |value| blk: {
-                if (!std.mem.eql(u8, argv[1], "window") or !std.mem.eql(u8, argv[2], "list") or !std.mem.eql(u8, argv[3], "--mapped")) return transcript.reject();
+                if (argv.len != 4 or !std.mem.eql(u8, argv[1], "desktop") or !std.mem.eql(u8, argv[2], "get") or !std.mem.eql(u8, argv[3], "--mapped")) return transcript.reject();
                 break :blk value;
             },
-            .navigator_focus_observation => |value| blk: {
-                if (!std.mem.eql(u8, argv[1], "seat") or !std.mem.eql(u8, argv[2], "get") or !std.mem.eql(u8, argv[3], "1")) return transcript.reject();
-                break :blk NavigatorDiscovery{ .bytes = value.bytes, .result = value.result };
-            },
             .navigator_focus => |value| blk: {
-                if (!std.mem.eql(u8, argv[1], "window") or !std.mem.eql(u8, argv[2], "focus") or !std.mem.eql(u8, argv[3], value.stable_id)) return transcript.reject();
+                if (argv.len != 6 or !std.mem.eql(u8, argv[1], "window") or !std.mem.eql(u8, argv[2], "focus") or !std.mem.eql(u8, argv[3], value.stable_id) or
+                    !std.mem.eql(u8, argv[4], "--expect-incarnation") or !std.mem.eql(u8, argv[5], snowman_incarnation)) return transcript.reject();
                 break :blk NavigatorDiscovery{ .bytes = value.bytes, .result = value.result };
             },
             else => return transcript.reject(),
@@ -620,16 +617,15 @@ test "stale exact window focus never activates another target" {
     try std.testing.expectError(error.PickerDismissalSyncFailed, simulate(&failed_sync));
 }
 
-const snowman_windows = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_list\",\"serial\":5,\"data\":[{\"id\":42,\"workspace_id\":2,\"output_id\":null,\"mapped\":true,\"app_id\":\"kitty\",\"title\":\"Terminal\",\"geometry\":{\"x\":0,\"y\":0,\"width\":800,\"height\":600},\"mode\":\"tiled\",\"fullscreen\":false,\"scene\":{\"status\":\"workspace_unpresented\"}}]}";
-const snowman_seat = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"seat_get\",\"serial\":5,\"data\":{\"id\":1,\"kind\":\"shared\",\"focused_window\":null,\"recent_window_count\":1,\"recent_window_ids\":[42]}}";
+const snowman_incarnation = "fedcba9876543210fedcba9876543210";
+const snowman_desktop = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":5,\"data\":{\"incarnation_id\":\"" ++ snowman_incarnation ++ "\",\"windows_mapped_filter\":true,\"windows\":[{\"id\":42,\"workspace_id\":2,\"output_id\":null,\"mapped\":true,\"app_id\":\"kitty\",\"title\":\"Terminal\",\"geometry\":{\"x\":0,\"y\":0,\"width\":800,\"height\":600},\"mode\":\"tiled\",\"fullscreen\":false,\"scene\":{\"status\":\"workspace_unpresented\"}}],\"human\":{\"focused_window\":null,\"recent_window_count\":1,\"recent_window_ids\":[42]}}}";
 const snowman_applied = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_focus\",\"serial\":6,\"data\":{\"window_id\":42,\"policy\":\"greedy\",\"keyboard_focused\":true,\"pointer_focused\":true,\"status\":\"applied\"}}";
 const snowman_selection_prefix = [_]Step{
     .{ .init = .ok },
     .{ .create = .ok },
     .{ .draw = .{ .query = "" } },
     .{ .wait = .{ .event = .tab } },
-    .{ .navigator_discovery = .{ .bytes = snowman_windows } },
-    .{ .navigator_focus_observation = .{ .bytes = snowman_seat } },
+    .{ .navigator_discovery = .{ .bytes = snowman_desktop } },
     .{ .draw = .{ .table = .windows, .query = "", .rows = .{ .windows = &.{.{ .stable_id = "42" }} }, .window_status = .ready } },
     .{ .wait = .{ .event = .enter } },
     .destroy,
@@ -648,6 +644,11 @@ test "Snowman never attempts focus if dismissal synchronization fails" {
 test "Snowman stale selection refuses once after cleanup without retry" {
     const steps = snowman_selection_prefix ++ [_]Step{ .{ .sync = .ok }, .quit, .{ .navigator_focus = .{ .stable_id = "42", .bytes = "{\"schema\":\"snowman-command/v1\",\"ok\":false,\"error\":{\"code\":\"not_found\"}}", .result = .fail } } };
     try std.testing.expectError(error.SnowmanWindowGone, simulateHistoryBackend(&steps, &.{}, null, .snowman));
+}
+
+test "Snowman restarted desktop refuses retained selection without retry" {
+    const steps = snowman_selection_prefix ++ [_]Step{ .{ .sync = .ok }, .quit, .{ .navigator_focus = .{ .stable_id = "42", .bytes = "{\"schema\":\"snowman-command/v1\",\"ok\":false,\"error\":{\"code\":\"incarnation_mismatch\"}}", .result = .fail } } };
+    try std.testing.expectError(error.SnowmanIncarnationChanged, simulateHistoryBackend(&steps, &.{}, null, .snowman));
 }
 
 test "one pending event burst produces one final draw" {

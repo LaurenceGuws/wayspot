@@ -198,7 +198,7 @@ def await_color(names, color):
     wait_for(lambda: all(pixel(name) == color for name in names), f'{names} color {color}')
 def change(enabled, scales):
     heads = query('monitor', 'list')
-    rev = query('session', 'status')['display_revision']
+    rev = query('desktop', 'status')['display_revision']
     assert len(heads) == 2
     config = {'schema': 'snowman-display-config/v1', 'display_revision': rev, 'heads': [dict(id=h['id'], enabled=on, **({'at': {'x': 0 if i==0 else 1280, 'y': 0}, 'scale': scales[i]} if on else {})) for i,(h,on) in enumerate(zip(heads,enabled))]}
     (root/'change.json').write_text(json.dumps(config))

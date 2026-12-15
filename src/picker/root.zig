@@ -426,7 +426,7 @@ pub fn finish(
             return index;
         },
         .focus => |id| {
-            try navigator.focus(navigator_operations, state.allocator, state.window_backend, id.slice());
+            try navigator.focus(navigator_operations, state.allocator, state.window_backend, id.slice(), state.window_snapshot.snowman_incarnation);
             return null;
         },
         .wait, .draw => return error.PickerActionNotTerminal,
