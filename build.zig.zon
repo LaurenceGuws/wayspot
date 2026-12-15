@@ -4,7 +4,7 @@
     .fingerprint = 0x1bbfcaf57fa6a14e, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#0b243bf0c826811b36cce1badbabf2516462cc2d", .hash = "cli_mod-0.0.0-Bw2t-iXcBgDA5evr3KIqzFZ9nxmqLDSk59zDbe0jwS1k" },
+        .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#649269e6445e43995030d12be550159ecdf385a0", .hash = "cli_mod-0.1.0-dev-Bw2t-n_7BwAdWCJ21FrTWDUG2ceYnoDm7xMQi-CyfbCC" },
         .wayland = .{ .path = "vendor/zig-wayland-native" },
         .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#5780272ce1e3866807b482d01882191a85afda2c", .hash = "wattle-0.1.0-LJ0dhNjlqwGYHK1xPIczegsPYfgqwXfwfTCm1qAS5VA7" },
     },
