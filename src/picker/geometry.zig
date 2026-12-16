@@ -49,11 +49,47 @@ fn contains(rect: CanvasRect, x: f32, y: f32) bool {
         y >= @as(f32, @floatFromInt(rect.y)) and y < @as(f32, @floatFromInt(@as(i64, rect.y) + rect.height));
 }
 
+const default_toolbar = toolbar;
+const default_query = query;
+const default_results = results;
+const default_track = scrollbar_track;
+
+/// Compiled spatial values; native widgets retain their own semantic policy.
+pub const Layout = struct {
+    background: render.Rgb = .{ .red = 18, .green = 18, .blue = 24 },
+    toolbar_color: render.Rgb = .{ .red = 29, .green = 33, .blue = 43 },
+    track_color: render.Rgb = .{ .red = 38, .green = 44, .blue = 52 },
+    thumb_color: render.Rgb = .{ .red = 104, .green = 118, .blue = 136 },
+    toolbar: CanvasRect = default_toolbar,
+    query: TextField = default_query,
+    results: RowLayout = default_results,
+    scrollbar_track: CanvasRect = default_track,
+
+    /// Resolve a tray slot relative to the admitted toolbar.
+    pub fn trayAt(self: Layout, x: f32, y: f32, count: usize) ?usize {
+        return trayAtRect(self.toolbar, x, y, count);
+    }
+
+    /// Compute the thumb relative to the admitted track.
+    pub fn scrollbar(self: Layout, first: usize, shown: usize, total: usize) ?render.FractionalRect {
+        return scrollbarRect(self.scrollbar_track, first, shown, total);
+    }
+
+    /// Check the admitted toolbar's half-open bounds.
+    pub fn toolbarContains(self: Layout, x: f32, y: f32) bool {
+        return contains(self.toolbar, x, y);
+    }
+};
+
 /// Resolves a half-open toolbar slot to an admitted tray item.
 pub fn trayAt(x: f32, y: f32, count: usize) ?usize {
-    if (count > tray_capacity or !contains(toolbar, x, y)) return null;
-    const local_x = x - @as(f32, @floatFromInt(toolbar.x));
-    const local_y = y - @as(f32, @floatFromInt(toolbar.y));
+    return trayAtRect(toolbar, x, y, count);
+}
+
+fn trayAtRect(bar: CanvasRect, x: f32, y: f32, count: usize) ?usize {
+    if (count > tray_capacity or !contains(bar, x, y)) return null;
+    const local_x = x - @as(f32, @floatFromInt(bar.x));
+    const local_y = y - @as(f32, @floatFromInt(bar.y));
     for (0..count) |index| {
         if (contains(traySlot(index), local_x, local_y)) return index;
     }
@@ -69,18 +105,22 @@ pub const scrollbar_track = CanvasRect{
 
 /// Fractional thumb relative to its track; the track owns clipping.
 pub fn scrollbar(first: usize, shown: usize, total: usize) ?render.FractionalRect {
+    return scrollbarRect(scrollbar_track, first, shown, total);
+}
+
+fn scrollbarRect(track: CanvasRect, first: usize, shown: usize, total: usize) ?render.FractionalRect {
     if (total <= shown) return null;
     std.debug.assert(shown > 0);
     std.debug.assert(first <= total - shown);
     const shown_float: f64 = @floatFromInt(shown);
     const total_float: f64 = @floatFromInt(total);
-    const track_height: f64 = @floatFromInt(scrollbar_track.height);
+    const track_height: f64 = @floatFromInt(track.height);
     const height = @max(16, track_height * shown_float / total_float);
     const offset = @as(f64, @floatFromInt(first)) / @as(f64, @floatFromInt(total - shown));
     return .{
         .x = 0,
         .y = (track_height - height) * offset,
-        .width = @floatFromInt(scrollbar_track.width),
+        .width = @floatFromInt(track.width),
         .height = height,
     };
 }

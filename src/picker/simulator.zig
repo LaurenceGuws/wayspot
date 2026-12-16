@@ -37,6 +37,7 @@ const Draw = struct {
     query_from_ime: bool = false,
     window_status: picker.WindowStatus = .dormant,
     window_error: ?[]const u8 = null,
+    window_diagnostic: ?struct { code: []const u8, message: []const u8 } = null,
     result: Result = .ok,
 };
 
@@ -181,6 +182,12 @@ const Transcript = struct {
             (frame.window_error == null) != (expected.window_error == null)) return transcript.reject();
         if (frame.window_error) |reason| {
             if (!std.mem.eql(u8, reason, expected.window_error.?)) return transcript.reject();
+        }
+        if ((frame.window_diagnostic == null) != (expected.window_diagnostic == null)) return transcript.reject();
+        if (frame.window_diagnostic) |details| {
+            const wanted = expected.window_diagnostic.?;
+            if (!std.mem.eql(u8, details.code.slice(), wanted.code) or
+                !std.mem.eql(u8, details.message.slice(), wanted.message)) return transcript.reject();
         }
         if (expected.result == .fail) return error.SimDrawFailed;
     }
@@ -619,6 +626,32 @@ test "stale exact window focus never activates another target" {
 
 const snowman_incarnation = "fedcba9876543210fedcba9876543210";
 const snowman_desktop = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":5,\"data\":{\"incarnation_id\":\"" ++ snowman_incarnation ++ "\",\"windows_mapped_filter\":true,\"windows\":[{\"id\":42,\"workspace_id\":2,\"output_id\":null,\"mapped\":true,\"app_id\":\"kitty\",\"title\":\"Terminal\",\"geometry\":{\"x\":0,\"y\":0,\"width\":800,\"height\":600},\"mode\":\"tiled\",\"fullscreen\":false,\"scene\":{\"status\":\"workspace_unpresented\"}}],\"human\":{\"focused_window\":null,\"recent_window_count\":1,\"recent_window_ids\":[42]}}}";
+test "Snowman structured refusal is visible until Tab and recovers without stale diagnostics" {
+    const empty = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":1,\"data\":{\"incarnation_id\":\"" ++ snowman_incarnation ++ "\",\"windows_mapped_filter\":true,\"windows\":[],\"human\":{\"focused_window\":null,\"recent_window_count\":0,\"recent_window_ids\":[]}}}";
+    const refusal = "{\"schema\":\"snowman-cli/v1\",\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"message\":\"Invalid command; see snowman --help\"}}";
+    const applications = [_]apps.App{testApp("Alpha")};
+    try std.testing.expectEqual(@as(?usize, null), try simulateHistoryBackend(&.{
+        .{ .init = .ok },
+        .{ .create = .ok },
+        .{ .draw = .{ .query = "", .rows = .{ .apps = &.{0} } } },
+        .{ .wait = .{ .event = .tab } },
+        .{ .navigator_discovery = .{ .bytes = refusal, .result = .fail } },
+        .{ .draw = .{ .table = .windows, .query = "", .window_status = .unavailable, .window_error = "CompositorCliRejected", .window_diagnostic = .{ .code = "invalid_arguments", .message = "Invalid command; see snowman --help" } } },
+        .{ .wait = .{ .event = .tab } },
+        .{ .draw = .{ .query = "", .rows = .{ .apps = &.{0} }, .window_status = .unavailable } },
+        .{ .wait = .{ .event = .tab } },
+        .{ .navigator_discovery = .{ .bytes = empty } },
+        .{ .draw = .{ .table = .windows, .query = "", .window_status = .empty } },
+        .{ .wait = .{ .event = .enter } },
+        .{ .draw = .{ .table = .windows, .query = "", .window_status = .empty } },
+        .{ .wait = .{ .event = .tab } },
+        .{ .draw = .{ .query = "", .rows = .{ .apps = &.{0} }, .window_status = .empty } },
+        .{ .wait = .{ .event = .escape } },
+        .destroy,
+        .quit,
+    }, &applications, null, .snowman));
+}
+
 const snowman_applied = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_focus\",\"serial\":6,\"data\":{\"window_id\":42,\"policy\":\"greedy\",\"keyboard_focused\":true,\"pointer_focused\":true,\"status\":\"applied\"}}";
 const snowman_selection_prefix = [_]Step{
     .{ .init = .ok },

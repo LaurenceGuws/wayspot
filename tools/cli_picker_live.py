@@ -175,6 +175,7 @@ try:
             "median_pss_kib": statistics.median(x["Pss"] for x in rows),
         } for label, rows in samples.items()
     }
+    (out / "attach-samples.json").write_text(json.dumps({"samples": samples, "summary": summary}, indent=2) + "\n")
     print("PICKER_AB", json.dumps(summary), flush=True)
     # A generous absolute/relative tolerance covers private fixture polling
     # noise without hiding a substantive added startup stage.

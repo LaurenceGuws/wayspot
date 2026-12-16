@@ -294,6 +294,7 @@ pub const Frame = struct {
     window_status: WindowStatus = .dormant,
     /// Specific backend error, retained while the window finder is unavailable.
     window_error: ?[]const u8 = null,
+    window_diagnostic: ?*const navigator.FailureDiagnostic = null,
 
     /// Borrows the populated visible rows.
     pub fn rowSlice(frame: *const Frame) []const Row {
@@ -461,6 +462,7 @@ pub const State = struct {
     finder: Finder = .applications,
     window_status: WindowStatus = .dormant,
     window_error: ?[]const u8 = null,
+    window_diagnostic: ?navigator.FailureDiagnostic = null,
     window_snapshot: navigator.Snapshot = .{},
     events_since_draw: usize = 0,
     changed_since_draw: bool = false,
@@ -746,6 +748,7 @@ pub const State = struct {
         // Retain the last discovery status for the existing frame contract;
         // only entering window mode performs a new native observation.
         state.window_error = null;
+        state.window_diagnostic = null;
     }
 
     // Only a switch into the window finder needs the full discovery snapshot on the stack.
@@ -753,11 +756,13 @@ pub const State = struct {
     // reason: The concrete discovery owner is native or the deterministic transcript.
     noinline fn enterWindows(state: *State, operations: anytype) !void {
         var failure_name: ?[]const u8 = null;
+        var diagnostic: ?navigator.FailureDiagnostic = null;
         const snapshot = navigator.load(
             operations,
             state.allocator,
             state.window_backend,
             state.self_pid,
+            &diagnostic,
         ) catch |failure| blk: {
             if (failure == error.OutOfMemory or failure == error.Canceled) return failure;
             failure_name = @errorName(failure);
@@ -772,6 +777,7 @@ pub const State = struct {
         state.window_snapshot = snapshot;
         state.finder = .windows;
         state.window_error = failure_name;
+        state.window_diagnostic = diagnostic;
         state.window_status = if (failure_name != null) .unavailable else if (snapshot.count == 0) .empty else .ready;
         if (!builtin.is_test) {
             if (failure_name) |name| {
@@ -800,6 +806,7 @@ fn makeFrame(state: *const State) !Frame {
         .total_count = total,
         .window_status = state.window_status,
         .window_error = state.window_error,
+        .window_diagnostic = if (state.window_diagnostic) |*details| details else null,
     };
     while (frame.first + frame.row_count < frame.total_count) {
         if (frame.row_count == visible_row_capacity) break;

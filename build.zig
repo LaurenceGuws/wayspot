@@ -1,6 +1,5 @@
 const std = @import("std");
 const Build = std.Build;
-
 pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = optimizeOption(b);
@@ -17,8 +16,10 @@ pub fn build(b: *Build) void {
     const tray = rootModule(b, target, optimize, "tools/tray_canary.zig");
     product.addImport("cli", cli);
     tests.addImport("cli", cli);
+    tests.addAnonymousImport("shell-example.lua", .{ .root_source_file = b.path("assets/examples/shell.lua") });
     addDependencies(b, target, optimize, wattle, product, tests, tray);
 
+    if (!@import("build.lua.zig").add(b, target, optimize, &.{ product, tests })) return;
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product });
     const source_tests = b.addTest(.{ .root_module = tests });
     const canary = b.addExecutable(.{ .name = "wayspot-tray-canary", .root_module = tray });
@@ -27,6 +28,7 @@ pub fn build(b: *Build) void {
         artifact.use_lld = false;
     }
     b.installArtifact(executable);
+    b.getInstallStep().dependOn(&b.addInstallFile(b.path("assets/examples/shell.lua"), "share/wayspot/examples/shell.lua").step);
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
     b.step("run", "Run Wayspot").dependOn(&run.step);
@@ -228,6 +230,7 @@ fn addChecks(b: *Build, test_step: *Build.Step) void {
     const formatting = b.addFmt(.{
         .paths = &.{
             b.path("build.zig"),
+            b.path("build.lua.zig"),
             b.path("build.zig.zon"),
             b.path("src"),
             b.path("tools"),
@@ -256,6 +259,8 @@ fn addLiveTests(b: *Build, wayspot: Build.LazyPath, tests: Build.LazyPath, canar
 
     const wallpaper = liveTest(b, "bash", b.path("tools/wallpaper-live.sh"), wayspot);
     b.step("wallpaper-live", "Prove Wayland-native wallpaper against explicit isolated compositor").dependOn(&wallpaper.step);
+    const shell = liveTest(b, "python3", b.path("tools/shell-live.py"), wayspot);
+    b.step("shell-live", "Prove unified roles and fault containment on an explicit private compositor").dependOn(&shell.step);
     const combined = liveTest(b, "python3", resident, wayspot);
     b.step("resident-live", "Prove all capabilities in an explicit isolated session").dependOn(&combined.step);
     const tray = liveTest(b, "python3", resident, wayspot);

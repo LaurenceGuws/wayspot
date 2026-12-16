@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const UiOwner = @import("../ui/owner.zig");
 const Stop = @import("../stop.zig");
+const Composition = @import("composition.zig").Plan;
 const Banner = @import("banner.zig").Banner;
 const protocol = @import("bus.zig");
 const Dbus = protocol.Dbus;
@@ -94,13 +95,15 @@ const UiState = struct {
 /// Rendering failure must not stop D-Bus service or extend the expiry deadline.
 const Ui = struct {
     banner: Banner = .{},
+    composition: ?Composition = null,
     state: UiState = .{},
     visible: ?Presentation = null,
 
     fn clear(self: *Ui, ui_owner: *UiOwner, allocator: std.mem.Allocator) void {
         self.banner.deinit(ui_owner);
         if (self.visible) |*value| value.deinit(allocator);
-        self.* = .{};
+        self.state = .{};
+        self.visible = null;
     }
 
     fn apply(self: *Ui, ui_owner: *UiOwner, allocator: std.mem.Allocator, io: std.Io, desired: Desired) !void {
@@ -118,14 +121,14 @@ const Ui = struct {
                     value.timeout_ms,
                 );
                 if (!self.banner.exists()) try self.banner.init(ui_owner, allocator, io);
-                try self.banner.draw(allocator, &self.visible.?);
+                try self.banner.draw(allocator, &self.visible.?, if (self.composition) |*plan| plan else null);
             },
         }
     }
 
     fn nativeTurn(self: *Ui, allocator: std.mem.Allocator) !?Closed {
         const item = if (self.visible) |*value| value else return null;
-        if (try self.banner.turn(allocator, item)) return self.state.close(.dismissed);
+        if (try self.banner.turn(allocator, item, if (self.composition) |*plan| plan else null)) return self.state.close(.dismissed);
         return null;
     }
 
@@ -262,14 +265,9 @@ pub const Service = struct {
     audio: Audio = .{},
 
     /// Creates the history directory owner, without claiming the bus or writer lease.
-    pub fn init(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        state_home: ?[]const u8,
-        home: ?[]const u8,
-        ui_owner: *UiOwner,
-    ) !Service {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, home: ?[]const u8, ui_owner: *UiOwner, composition: ?Composition) !Service {
         return .{
+            .ui = .{ .composition = composition },
             .owner = try Owner.init(allocator, io, state_home, home),
             .ui_owner = ui_owner,
             .pending = .{ .allocator = allocator },
@@ -594,7 +592,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, ho
     const stop = try Stop.open();
     defer stop.close();
     var ui_owner: UiOwner = .{ .env = env };
-    var service = try Service.init(allocator, io, state_home, home, &ui_owner);
+    var service = try Service.init(allocator, io, state_home, home, &ui_owner, null);
     defer service.deinit();
     const result = serve(&service, stop.fd);
     // Preserve the original error if a final durability attempt also fails.

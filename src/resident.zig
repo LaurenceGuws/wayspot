@@ -9,6 +9,8 @@ const picker = @import("picker/root.zig");
 const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/wayland.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
+const Shell = @import("shell_generation.zig");
+const PanelHost = @import("shell_panels.zig").Host;
 const Watcher = @import("tray/watcher.zig").Watcher;
 
 const config_capacity = 16 * 1024;
@@ -23,12 +25,14 @@ const PollSet = std.enums.EnumArray(enum {
     tray,
     wallpaper,
     display,
+    panel_clock,
     tray_worker,
     clipboard_worker,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
 pub const Config = struct {
+    shell: ?[]const u8 = null,
     picker: bool = true,
     notifications: bool = true,
     tray: bool = true,
@@ -54,34 +58,10 @@ pub fn request(init: std.process.Init, command: Control.Command) !void {
     } else if (!std.mem.eql(u8, reply, "ok\n")) return error.ControlReceiptInvalid;
 }
 
-fn readConfig(io: std.Io, path: []const u8, storage: *[config_capacity]u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.ResidentConfigPathInvalid;
-    const cwd = std.Io.Dir.cwd();
-    const known = try cwd.statFile(io, path, .{ .follow_symlinks = true });
-    if (known.kind != .file) return error.ResidentConfigNotRegularFile;
-    // Keep regular-file symlinks valid, but do not wait for a FIFO writer
-    // if the path changes between the preliminary check and open.
-    const fd = try posix.openat(cwd.handle, path, .{
-        .ACCMODE = .RDONLY,
-        .CLOEXEC = true,
-        .NONBLOCK = true,
-        .NOCTTY = true,
-    }, 0);
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.kind != .file) return error.ResidentConfigNotRegularFile;
-    if (stat.size >= storage.len) return error.StreamTooLong;
-    const len = try file.readPositionalAll(io, storage, 0);
-    if (len >= storage.len) return error.StreamTooLong;
-    if (len != stat.size) return error.ResidentConfigChanged;
-    return storage[0..len];
-}
-
 /// Owns the configured capability lifetimes and their sequential readiness loop.
 pub fn run(init: std.process.Init, path: []const u8) !void {
     var storage: [config_capacity]u8 = undefined;
-    const bytes = try readConfig(init.io, path, &storage);
+    const bytes = try @import("config_file.zig").read(init.io, path, &storage);
     const parsed = try std.json.parseFromSlice(Config, init.gpa, bytes, .{});
     defer parsed.deinit();
     const config = parsed.value;
@@ -91,15 +71,33 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         // An inherited single connection cannot be consumed by two owners.
         if (init.environ_map.get("WAYLAND_SOCKET") != null) return error.ClipboardNeedsDedicatedConnection;
     }
+    var generation: ?Shell.Generation = if (config.shell) |shell_path| blk: {
+        if (!std.fs.path.isAbsolute(shell_path)) return error.ShellConfigNotAbsolute;
+        if (init.environ_map.get("WAYLAND_SOCKET") != null) return error.ShellNeedsDedicatedConnection;
+        break :blk try Shell.Generation.load(init, shell_path);
+    } else null;
+    defer if (generation) |*g| g.close();
+    if (generation) |*g| {
+        if ((g.picker_plan != null and !config.picker) or (g.notification_plan != null and !config.notifications)) return error.ShellRoleDisabled;
+        std.log.info("shell generation admitted panels={d} picker={} notification={} lua_bytes={d}", .{ g.panels.len, g.picker_plan != null, g.notification_plan != null, g.liveBytes() });
+    }
+    const picker_layout = if (generation) |*g| g.picker_plan orelse @import("picker/geometry.zig").Layout{} else @import("picker/geometry.zig").Layout{};
     const stop = try Stop.open();
     defer stop.close();
     const identity = try signature(init);
     var control = try Control.open(&identity);
     defer control.deinit();
     var ui_owner: UiOwner = .{ .env = init.environ_map };
+    const panels_configured = if (generation) |g| g.panels.len != 0 else false;
+    var panel_host: ?PanelHost = if (panels_configured) PanelHost.init(&ui_owner, init) catch |err| blk: {
+        std.log.err("shell panels unavailable until resident restart: {t}", .{err});
+        break :blk null;
+    } else null;
+    defer if (panel_host) |*host| host.deinit();
+    if (panels_configured and panel_host == null) generation.?.retireCallbacks();
     // libdbus can also be used by the existing bounded picker tray worker.
     if ((config.notifications or config.tray) and @import("dbus_c").dbus_threads_init_default() == 0) return error.DbusThreadsUnavailable;
-    var notifications: ?Notification = if (config.notifications) try Notification.init(init.gpa, init.io, init.environ_map.get("XDG_STATE_HOME"), init.environ_map.get("HOME"), &ui_owner) else null;
+    var notifications: ?Notification = if (!config.notifications) null else try Notification.init(init.gpa, init.io, init.environ_map.get("XDG_STATE_HOME"), init.environ_map.get("HOME"), &ui_owner, if (generation) |g| g.notification_plan else null);
     defer if (notifications) |*service| {
         service.flush() catch |err| std.log.err("notification final flush failed: {s}", .{@errorName(err)});
         service.deinit();
@@ -166,7 +164,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         control.reject(error.PickerDisabled);
                     } else if (current != null) {
                         control.reply("ok\n");
-                    } else if (Picker.open(init, &ui_owner, config.tray, picker_directory)) |session| {
+                    } else if (Picker.open(init, &ui_owner, config.tray, picker_directory, picker_layout)) |session| {
                         current = session;
                         control.reply("ok\n");
                     } else |err| control.reject(err);
@@ -187,7 +185,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                     } else control.reject(error.WallpaperDisabled);
                 },
                 .status => {
-                    var buffer: [512]u8 = undefined;
+                    var buffer: [640]u8 = undefined;
                     var writer: std.Io.Writer = .fixed(&buffer);
                     try std.json.Stringify.value(.{
                         .schema = "wayspot-resident/v1",
@@ -204,6 +202,10 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         .tray_items = if (tray) |*service| service.count() else 0,
                         .video_users = 0, // Retained for resident/v1 clients.
                         .native_ui_users = ui_owner.native_users,
+                        .panel_registry = ui_owner.panel_registry,
+                        .shell_panels = if (panel_host) |*host| host.count() else 0,
+                        .shell_panel_state = if (!panels_configured) "disabled" else if (panel_host != null) "active" else "failed",
+                        .shell_lua_bytes = if (generation) |*g| g.liveBytes() else 0,
                     }, .{}, &writer);
                     try writer.writeByte('\n');
                     control.reply(writer.buffered());
@@ -235,8 +237,33 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             // Picker startup and focus fences can dispatch events for the banner.
             if (try service.nativeTurn(now(init.io))) notification_ready = true;
         }
+        var panel_summon = false;
+        if (panel_host) |*host| {
+            panel_summon = host.tick(&generation.?) catch |err| blk: {
+                std.log.err("shell panels failed until resident restart: {t}", .{err});
+                retirePanels(&panel_host, &generation);
+                break :blk false;
+            };
+            if (panel_summon) {
+                if (config.picker and current == null) {
+                    current = Picker.open(init, &ui_owner, config.tray, picker_directory, picker_layout) catch |err| blk: {
+                        std.log.warn("panel picker request failed: {s}", .{@errorName(err)});
+                        break :blk null;
+                    };
+                }
+                host.completePicker(current != null, config.picker) catch |err| {
+                    std.log.err("shell panel receipt failed until resident restart: {t}", .{err});
+                    retirePanels(&panel_host, &generation);
+                };
+            }
+        }
+        if (ui_owner.native) |display| if (display.failed) {
+            closePicker(&current, .dismiss);
+            if (notifications) |*service| service.displayLost();
+            retirePanels(&panel_host, &generation);
+        };
         const time = now(init.io);
-        var timeout: ?u64 = if (notification_ready or tray_ready or picker_more) 0 else null;
+        var timeout: ?u64 = if (notification_ready or tray_ready or picker_more or panel_summon) 0 else null;
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
@@ -250,6 +277,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
             .display = pollFd(ui_owner.nativeFd()),
+            .panel_clock = pollFd(if (panel_host) |*host| host.clockFd() else -1),
             .clipboard_worker = pollFd(if (current) |session| session.state.clipboardFd() else -1),
             .tray_worker = pollFd(if (current) |session| session.view.tray_wake_fd else -1),
         });
@@ -268,12 +296,27 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             std.log.warn("native UI display failed: {s}", .{@errorName(err)});
             closePicker(&current, .dismiss);
             if (notifications) |*service| service.displayLost();
+            retirePanels(&panel_host, &generation);
+        };
+        if (panel_host) |*host| if (fds.get(.panel_clock).revents != 0) {
+            host.clockReady() catch |err| {
+                std.log.err("shell panel clock failed until resident restart: {t}", .{err});
+                retirePanels(&panel_host, &generation);
+            };
         };
         if (fds.get(.tray_worker).revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
             std.log.warn("picker tray wake descriptor failed", .{});
             closePicker(&current, .dismiss);
         }
     }
+}
+
+// A failed panel owner cannot execute callbacks again in this generation.
+// The picker and notification plans are independent native values.
+fn retirePanels(host: *?PanelHost, generation: *?Shell.Generation) void {
+    if (host.*) |*active| active.deinit();
+    host.* = null;
+    if (generation.*) |*g| g.retireCallbacks();
 }
 
 // An interrupted wait belongs to the deadline owner, not a relative-timeout
@@ -372,20 +415,20 @@ test "resident config admits only bounded regular file bytes" {
     var bytes: [config_capacity]u8 = undefined;
     for ([_][]const u8{ "config", "linked" }) |name| {
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, name });
-        try std.testing.expectEqualStrings(good, try readConfig(io, path, &bytes));
+        try std.testing.expectEqualStrings(good, try @import("config_file.zig").read(io, path, &bytes));
     }
     for ([_][]const u8{ "directory", "fifo", "linked-fifo" }) |name| {
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, name });
-        try std.testing.expectError(error.ResidentConfigNotRegularFile, readConfig(io, path, &bytes));
+        try std.testing.expectError(error.ResidentConfigNotRegularFile, @import("config_file.zig").read(io, path, &bytes));
     }
     var padded: [config_capacity]u8 = @splat(' ');
     @memcpy(padded[0..good.len], good);
     try fixture.dir.writeFile(io, .{ .sub_path = "below", .data = padded[0 .. padded.len - 1] });
     try fixture.dir.writeFile(io, .{ .sub_path = "limit", .data = &padded });
     const below = try std.fmt.bufPrint(&path_buf, "{s}/below", .{root});
-    try std.testing.expectEqualSlices(u8, padded[0 .. padded.len - 1], try readConfig(io, below, &bytes));
+    try std.testing.expectEqualSlices(u8, padded[0 .. padded.len - 1], try @import("config_file.zig").read(io, below, &bytes));
     const limit = try std.fmt.bufPrint(&path_buf, "{s}/limit", .{root});
-    try std.testing.expectError(error.StreamTooLong, readConfig(io, limit, &bytes));
+    try std.testing.expectError(error.StreamTooLong, @import("config_file.zig").read(io, limit, &bytes));
 }
 
 test "resident poll distinguishes timeout from actual descriptor readiness" {

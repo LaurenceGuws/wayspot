@@ -4,6 +4,7 @@
     .fingerprint = 0x1bbfcaf57fa6a14e, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .lua = .{ .url = "git+https://github.com/lua/lua.git#7579fc9d7ed90240487251dfb69168f8e64e9294", .hash = "N-V-__8AALSzGwASHwzr2PG7S5j3bYD1IYbqfREL29ThiScN" },
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
         .wayland = .{ .path = "vendor/zig-wayland-native" },
         .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#5780272ce1e3866807b482d01882191a85afda2c", .hash = "wattle-0.1.0-LJ0dhNjlqwGYHK1xPIczegsPYfgqwXfwfTCm1qAS5VA7" },
@@ -13,6 +14,7 @@
         ".zig-audit.json",
         "LICENSE",
         "build.zig",
+        "build.lua.zig",
         "build.zig.zon",
         "assets",
         "protocols",

@@ -2009,3 +2009,79 @@ test "picker session invalid terminal action retires its lease and wake descript
         try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
     }
 }
+
+test "explicit panel slots are independent of each other and legacy graphical roles" {
+    var f = try Fixture.openWith(.{ .outputs = 2 });
+    defer f.close();
+    const left = f.display.outputs[0].?.object;
+    const right = f.display.outputs[1].?.object;
+    try f.event(left.id, &wl.Output.interface, 4, &.{.{ .string = "LEFT" }});
+    try f.outputDone(left);
+    try f.event(right.id, &wl.Output.interface, 4, &.{.{ .string = "RIGHT" }});
+    try f.outputDone(right);
+    try testing.expectEqualStrings("LEFT", f.display.outputs[0].?.name());
+    try testing.expectEqualStrings("RIGHT", f.display.outputs[1].?.name());
+    try testing.expect(f.display.outputs[0].?.ready and f.display.outputs[1].?.ready);
+    try testing.expectError(error.NativeOutputRequired, native.Surface.create(f.display, .panel, size, null));
+    const a = try native.Surface.create(f.display, .panel, size, left);
+    try expectInitialCommit(&(try f.take()), a);
+    const b = try native.Surface.create(f.display, .panel, size, right);
+    try expectInitialCommit(&(try f.take()), b);
+    const picker = try native.Surface.create(f.display, .picker, size, null);
+    try expectInitialCommit(&(try f.take()), picker);
+    const banner = try native.Surface.create(f.display, .notification, size, null);
+    try expectInitialCommit(&(try f.take()), banner);
+    try testing.expect(a.slot != b.slot and a.slot >= 2 and b.slot >= 2);
+    try testing.expectEqual(@as(u8, 4), f.display.surfaces);
+    try testing.expectError(error.NativeRoleAlreadyOwned, native.Surface.create(f.display, .panel, size, left));
+    try f.configure(a, 1, size);
+    try f.configure(b, 2, size);
+    var paint: Paint = .{};
+    const first = try submitted(&f, a, &paint);
+    try testing.expect(first.wl_buffer.id != b.surface.?.id);
+    const retained = try submitted(&f, b, &paint);
+    const bslot = b.slot;
+    const bid = b.surface.?.id;
+    try f.event(f.registry, &wl.Registry.interface, 1, &.{.{ .uint = 6 }});
+    try testing.expect((try f.take()).len > 0);
+    try testing.expect(a.closed);
+    try testing.expect(!b.closed and !picker.closed and !banner.closed);
+    try testing.expect(f.display.input.targets[a.slot] == null);
+    try testing.expect(f.display.input.targets[bslot].?.id == bid);
+    try a.destroy();
+    try testing.expect((try f.take()).len > 0);
+    try testing.expect(f.display.occupied[bslot] == b);
+    try f.frame(b);
+    try f.release(retained.wl_buffer.id);
+    try testing.expectEqual(native.Draw.clean, try b.draw(&paint, Paint.draw));
+    try b.destroy();
+    try testing.expect((try f.take()).len > 0);
+    try picker.destroy();
+    try testing.expect((try f.take()).len > 0);
+    try banner.destroy();
+    try testing.expectEqual(@as(u8, 0), f.display.surfaces);
+}
+
+test "panel registry lease is independent of two visible native role leases" {
+    const Owner = @import("owner.zig");
+    var f = try Fixture.open();
+    defer f.closeServer();
+    var owner: Owner = .{ .native = f.display, .native_users = 1 };
+    defer {
+        if (owner.native) |display| retireRemainingSurfaces(display);
+        while (owner.native_users > 0) owner.releaseNative();
+        if (owner.panel_registry) owner.releasePanels();
+    }
+    try testing.expectEqual(f.display, try owner.acquirePanels(testing.allocator, testing.io));
+    try testing.expectError(error.PanelRegistryAlreadyOwned, owner.acquirePanels(testing.allocator, testing.io));
+    try testing.expectEqual(f.display, try owner.acquireNative(testing.allocator, testing.io));
+    try testing.expectError(error.NativeLeaseLimit, owner.acquireNative(testing.allocator, testing.io));
+    owner.releaseNative();
+    owner.releaseNative();
+    try testing.expect(owner.panel_registry and owner.native_users == 0 and owner.native == f.display);
+    try testing.expectEqual(f.display, try owner.acquireNative(testing.allocator, testing.io));
+    owner.releasePanels();
+    try testing.expect(!owner.panel_registry and owner.native_users == 1 and owner.native == f.display);
+    owner.releaseNative();
+    try testing.expect(owner.native == null and owner.nativeFd() == -1);
+}

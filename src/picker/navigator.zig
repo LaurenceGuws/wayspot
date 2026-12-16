@@ -247,12 +247,17 @@ pub const Native = struct {
 /// Read current mapped windows only when the picker enters window mode.
 // zig-audit: acknowledge anytype
 // reason: Native subprocesses and strict command transcripts share the discovery contract.
-pub fn load(operations: anytype, allocator: Allocator, backend: ?Backend, self_pid: i64) !Snapshot {
+pub fn load(operations: anytype, allocator: Allocator, backend: ?Backend, self_pid: i64, diagnostic: *?FailureDiagnostic) !Snapshot {
+    diagnostic.* = null;
     switch (backend orelse return error.UnsupportedCompositor) {
         .snowman => {
             var result = try operations.run(allocator, discoveryArgv(.snowman), max_action_reply);
             defer result.deinit(allocator);
-            if (!result.succeeded) return error.CompositorCliRejected;
+            if (!result.succeeded) {
+                diagnostic.* = try snowmanFailure(allocator, result.stderr);
+                if (diagnostic.*) |*details| details.log(allocator, "desktop_get");
+                return error.CompositorCliRejected;
+            }
             return parseSnowman(allocator, result.stdout);
         },
         .hyprland => {
@@ -312,6 +317,49 @@ pub fn focus(operations: anytype, allocator: Allocator, backend: ?Backend, id: [
 }
 
 const snowman_schema = "snowman-command/v1";
+
+/// Bounded owned Snowman refusal details, independent of subprocess storage.
+/// Command errors may have only a code; CLI-local errors normally include a message.
+pub const FailureDiagnostic = struct {
+    code: Text(96),
+    message: Text(512),
+
+    fn log(self: *const FailureDiagnostic, allocator: Allocator, operation: []const u8) void {
+        if (@import("builtin").is_test) return;
+        // Quote structured data rather than emitting arbitrary stderr or terminal controls.
+        const reply = std.json.Stringify.valueAlloc(allocator, .{
+            .code = self.code.slice(),
+            .message = self.message.slice(),
+        }, .{}) catch return;
+        defer allocator.free(reply);
+        std.log.warn("Snowman {s} rejected: {s}", .{ operation, reply });
+    }
+};
+
+fn snowmanFailure(allocator: Allocator, bytes: []const u8) !?FailureDiagnostic {
+    if (bytes.len > 16 * 1024) return null;
+    const Failure = struct {
+        schema: []const u8,
+        ok: bool,
+        @"error": struct { code: []const u8, message: ?[]const u8 = null },
+    };
+    const parsed = std.json.parseFromSlice(Failure, allocator, bytes, .{
+        .ignore_unknown_fields = true,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    defer parsed.deinit();
+    const value = parsed.value;
+    if (value.ok or (!std.mem.eql(u8, value.schema, snowman_schema) and
+        !std.mem.eql(u8, value.schema, "snowman-cli/v1"))) return null;
+    const code = value.@"error".code;
+    for (code) |byte| {
+        if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and byte != '_') return null;
+    }
+    return .{
+        .code = Text(96).exact(code) catch return null,
+        .message = Text(512).display(value.@"error".message orelse "") catch return null,
+    };
+}
 
 fn numericId(value: []const u8) !u64 {
     if (value.len == 0 or value.len > 20 or value[0] == '0') return error.InvalidWindowId;
@@ -444,11 +492,9 @@ const SnowFocusReceipt = struct {
 
 fn verifySnowmanFocus(allocator: Allocator, result: *const ProcessResult, id: u64) !void {
     if (!result.succeeded) {
-        const Failure = struct { schema: []const u8, ok: bool, @"error": struct { code: []const u8 } };
-        const parsed = std.json.parseFromSlice(Failure, allocator, result.stderr, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CompositorFocusRejected;
-        defer parsed.deinit();
-        if (parsed.value.ok or !std.mem.eql(u8, parsed.value.schema, snowman_schema)) return error.CompositorFocusRejected;
-        const code = parsed.value.@"error".code;
+        const details = try snowmanFailure(allocator, result.stderr) orelse return error.CompositorFocusRejected;
+        details.log(allocator, "window_focus");
+        const code = details.code.slice();
         if (std.mem.eql(u8, code, "incarnation_mismatch") or std.mem.eql(u8, code, "incarnation_unavailable")) return error.SnowmanIncarnationChanged;
         if (std.mem.eql(u8, code, "locked")) return error.SnowmanFocusLocked;
         if (std.mem.eql(u8, code, "not_found") or std.mem.eql(u8, code, "not_mapped")) return error.SnowmanWindowGone;
@@ -869,4 +915,31 @@ fn allocationWitness(allocator: Allocator) !void {
 
 test "navigator allocation failure publishes no partial snapshot or successful receipt" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationWitness, .{});
+}
+
+test "Snowman rejection retains owned CLI and command diagnostic data" {
+    const a = std.testing.allocator;
+    const cli_failure = "{\"schema\":\"snowman-cli/v1\",\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"message\":\"Invalid command; see snowman --help\"}}";
+    const bytes = try a.dupe(u8, cli_failure);
+    const result = (try snowmanFailure(a, bytes)).?;
+    a.free(bytes);
+    try std.testing.expectEqualStrings("invalid_arguments", result.code.slice());
+    try std.testing.expectEqualStrings("Invalid command; see snowman --help", result.message.slice());
+    const command = (try snowmanFailure(a, "{\"schema\":\"snowman-command/v1\",\"ok\":false,\"error\":{\"code\":\"not_found\"}}")).?;
+    try std.testing.expectEqualStrings("not_found", command.code.slice());
+    try std.testing.expectEqualStrings("", command.message.slice());
+    for ([_][]const u8{
+        "{}",
+        "{\"schema\":\"other/v1\",\"ok\":false,\"error\":{\"code\":\"not_found\"}}",
+        "{\"schema\":\"snowman-cli/v1\",\"ok\":true,\"error\":{\"code\":\"invalid_arguments\"}}",
+        "{\"schema\":\"snowman-cli/v1\",\"ok\":false,\"error\":{\"code\":\"bad-code\"}}",
+        "{\"schema\":\"snowman-cli/v1\",\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"code\":\"busy\"}}",
+    }) |bad| try std.testing.expect((try snowmanFailure(a, bad)) == null);
+}
+
+test "Snowman empty joined desktop is a valid zero-window snapshot" {
+    const snapshot = try parseSnowman(std.testing.allocator, "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":1,\"data\":{\"incarnation_id\":\"0123456789abcdef0123456789abcdef\",\"windows_mapped_filter\":true,\"windows\":[],\"human\":{\"focused_window\":null,\"recent_window_count\":0,\"recent_window_ids\":[]}}}");
+    try std.testing.expectEqual(@as(usize, 0), snapshot.count);
+    try std.testing.expectEqualStrings(fixture_incarnation, &snapshot.snowman_incarnation.?);
+    try std.testing.expectEqual(@as(usize, 0), (try Matches.init(&snapshot, "")).count);
 }

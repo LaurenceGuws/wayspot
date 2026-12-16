@@ -7,6 +7,7 @@ const native_ui = @import("wattle_ui");
 const UiOwner = @import("../ui/owner.zig");
 const shm = @import("../ui/surface.zig");
 
+const composition = @import("composition.zig");
 const history = @import("history.zig");
 const Key = history.Key;
 const Presentation = history.Presentation;
@@ -24,6 +25,7 @@ pub const Banner = struct {
     const PaintContext = struct {
         allocator: std.mem.Allocator,
         item: *const Presentation,
+        plan: ?*const composition.Plan = null,
     };
 
     /// Acquire a native display and create the layer surface.
@@ -65,13 +67,13 @@ pub const Banner = struct {
     }
 
     /// Invalidate layout and try to draw the newest presentation.
-    pub fn draw(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation) !void {
+    pub fn draw(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
         banner.native_surface.?.invalidate();
-        try banner.drawNative(allocator, item);
+        try banner.drawNative(allocator, item, plan);
     }
 
     /// Consume input for this layer. A click can dismiss only the submitted generation.
-    pub fn turn(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation) !bool {
+    pub fn turn(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !bool {
         const surface = banner.native_surface orelse return false;
         if (banner.closed()) return error.NativeBannerClosed;
         const input = &surface.display.input;
@@ -85,14 +87,14 @@ pub const Banner = struct {
                 else => {},
             }
         }
-        try banner.drawNative(allocator, item);
+        try banner.drawNative(allocator, item, plan);
         return false;
     }
 
-    fn drawNative(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation) !void {
+    fn drawNative(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
         const surface = banner.native_surface orelse return;
         const result = try surface.draw(
-            PaintContext{ .allocator = allocator, .item = item },
+            PaintContext{ .allocator = allocator, .item = item, .plan = plan },
             paintNative,
         );
         if (result == .closed) return error.NativeBannerClosed;
@@ -124,17 +126,10 @@ pub const Banner = struct {
         defer painter.deinit();
         const drawing = try renderer.begin(target, viewport);
         errdefer drawing.abort() catch |err| std.log.err("notification frame retirement failed: {t}", .{err});
-        try drawing.clear(.{ .red = 18, .green = 18, .blue = 24 });
-        try drawContents(try drawing.canvas(), painter, context.item);
+        const plan = context.plan orelse &composition.default_plan;
+        try drawing.clear(plan.background);
+        try plan.draw(try drawing.canvas(), painter, context.item);
         try drawing.end();
-    }
-
-    fn drawContents(root: render.Canvas, painter: *native_ui.Painter, item: *const Presentation) !void {
-        const content = try root.child(.{ .x = 16, .y = 12, .width = banner_width - 32, .height = 90 });
-        const summary = try content.child(.{ .x = 0, .y = 0, .width = 388, .height = 24 });
-        try painter.draw(summary, item.summary, .{ .red = 235, .green = 235, .blue = 240 }, 0, 2);
-        const body = try content.child(.{ .x = 0, .y = 30, .width = 388, .height = 60 });
-        try painter.drawWrapped(body, item.body, .{ .red = 190, .green = 192, .blue = 202 }, 0, 2, 388, 60);
     }
 };
 
@@ -181,6 +176,7 @@ test "borrowed banner canvas preserves absolute native drawing at mixed densitie
     var body = ("First line with several words and café λ; wrap across the region.\r\n" ++ "界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界" ++ " last row\nclipped content").*;
     const item: Presentation = .{ .id = 1, .generation = 1, .storage = &.{}, .summary = &summary, .body = &body, .timeout_ms = 1000 };
     const logical: shm.Extent = .{ .width = banner_width, .height = banner_height };
+    const plan = try composition.Plan.compile(@embedFile("notification.lua"));
     const scales = [_]u32{ 120, 150, 180, 192, 210, 240, 960 };
     for (scales, 0..) |scale, index| {
         const scaled = try logical.scaled(scale);
@@ -196,6 +192,9 @@ test "borrowed banner canvas preserves absolute native drawing at mixed densitie
         try Reference.paint(frame, &item);
         frame.pixels = actual;
         try Banner.paintNative(.{ .allocator = std.testing.allocator, .item = &item }, frame);
+        try std.testing.expectEqualSlices(u8, expected, actual);
+        @memset(actual, 0x5a);
+        try Banner.paintNative(.{ .allocator = std.testing.allocator, .item = &item, .plan = &plan }, frame);
         try std.testing.expectEqualSlices(u8, expected, actual);
         var changed: usize = 0;
         for (0..extent.height) |y| {

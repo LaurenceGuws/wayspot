@@ -1,7 +1,7 @@
 //! Native Wayland layer lifetimes and release-fenced CPU presentation.
 //! No renderer, toolkit, compositor CLI, timer or thread belongs here.
-//! One visible-session connection can own a picker and a banner. The caller
-//! drives its fd, paints only when admitted, and retires it when both close.
+//! One native connection can own a picker, a banner, and per-output panels.
+//! Its caller drives the fd and retires it when all leases close.
 const std = @import("std");
 const linux = std.os.linux;
 const Connection = @import("wayland-client").Connection;
@@ -14,14 +14,20 @@ const Allocator = std.mem.Allocator;
 /// Input owner shared by native graphical roles.
 pub const Input = @import("input.zig");
 
-/// The two independently owned native layer roles.
-pub const Role = enum { picker, notification };
+/// Native layer role determines slot and input policy.
+pub const Role = enum { picker, notification, panel };
 /// Maximum total buffers per role, including busy stale shapes.
 pub const max_buffers: usize = 3;
-/// Maximum simultaneous graphical roles on one display.
-pub const max_surfaces: usize = 2;
+/// Two transient graphical roles independent of panel registry slots.
+pub const max_legacy_roles: usize = 2;
+/// One panel per admitted output and two transient roles.
+pub const max_surfaces: usize = max_outputs + max_legacy_roles;
+comptime {
+    std.debug.assert(max_surfaces == Input.max_targets);
+}
 const max_buffer_bytes: usize = 16 * 1024 * 1024;
-const max_outputs = 32;
+/// Maximum registry output occurrences tracked by the native connection.
+pub const max_outputs = 32;
 /// Wayland fractional scale denominator.
 pub const scale_unit: u32 = 120;
 const max_scale: u32 = 8 * scale_unit;
@@ -65,11 +71,19 @@ pub const Extent = struct {
     }
 };
 
-const Output = struct {
+/// Committed output identity, scale and optional stable name.
+pub const Output = struct {
     global: u32,
     object: wl.Output,
     scale: u32 = scale_unit,
     pending_scale: u32 = scale_unit,
+    ready: bool = false,
+    name_bytes: [96]u8 = undefined,
+    name_len: usize = 0,
+    /// Borrow the committed output name for exact selector matching.
+    pub fn name(self: *const Output) []const u8 {
+        return self.name_bytes[0..self.name_len];
+    }
 };
 
 /// A caller-owned event loop uses fd(), readReady() and flush(). Creation and
@@ -197,7 +211,10 @@ pub const Display = struct {
                     slot.* = null;
                     for (self.occupied) |item| if (item) |surface| {
                         surface.entered_outputs.unset(i);
-                        try surface.refreshScale();
+                        if (surface.target_global == output.global) {
+                            surface.closed = true;
+                            try self.input.forget(conn, surface.slot);
+                        } else try surface.refreshScale();
                     };
                     break;
                 }
@@ -261,7 +278,13 @@ pub const Display = struct {
         const output = &self.outputs[i].?;
         switch (event) {
             .scale => |hint| output.pending_scale = try integerScale(hint.factor),
+            .name => |hint| {
+                if (hint.name.len == 0 or hint.name.len > output.name_bytes.len or !std.unicode.utf8ValidateSlice(hint.name)) return error.NativeOutputName;
+                @memcpy(output.name_bytes[0..hint.name.len], hint.name);
+                output.name_len = hint.name.len;
+            },
             .done => {
+                output.ready = true;
                 if (output.scale == output.pending_scale) return;
                 output.scale = output.pending_scale;
                 for (self.occupied) |item| if (item) |surface| {
@@ -291,6 +314,8 @@ pub const Draw = enum { not_configured, clean, frame_pending, buffers_busy, pres
 pub const Surface = struct {
     display: *Display,
     role: Role,
+    slot: usize,
+    target_global: ?u32 = null,
     requested: Extent,
     extent: ?Extent = null,
     scale_120: u32 = scale_unit,
@@ -314,13 +339,16 @@ pub const Surface = struct {
     pub fn create(display: *Display, role: Role, requested: Extent, output: ?wl.Output) !*Surface {
         try requested.validate();
         if (display.status() != .ready) return error.NativeDisplayNotReady;
-        if (output) |target| if (display.outputIndex(target) == null) return error.NativeOutputUnknown;
+        const target_index = if (output) |target| display.outputIndex(target) orelse return error.NativeOutputUnknown else null;
         if (display.surfaces >= max_surfaces) return error.NativeSurfaceLimit;
-        if (display.occupied[@backingInt(role)] != null) return error.NativeRoleAlreadyOwned;
+        // Preserve the singleton pair's original admission limit independent of panels.
+        if (role != .panel and display.occupied[0] != null and display.occupied[1] != null) return error.NativeSurfaceLimit;
+        const slot = if (role == .panel) max_legacy_roles + (target_index orelse return error.NativeOutputRequired) else @backingInt(role);
+        if (display.occupied[slot] != null) return error.NativeRoleAlreadyOwned;
         const self = try display.allocator.create(Surface);
-        self.* = .{ .display = display, .role = role, .requested = requested };
+        self.* = .{ .display = display, .role = role, .slot = slot, .target_global = if (role == .panel) display.outputs[target_index.?].?.global else null, .requested = requested };
         display.surfaces += 1;
-        display.occupied[@backingInt(role)] = self;
+        display.occupied[slot] = self;
         errdefer {
             display.failed = true;
             self.destroy() catch |err| {
@@ -331,7 +359,7 @@ pub const Surface = struct {
         const session = &conn.session;
         const surface = try display.compositor.?.createSurface(session);
         self.surface = surface;
-        display.input.register(@backingInt(role), surface, role == .picker);
+        display.input.register(slot, surface, role == .picker);
         try conn.setListener(surface, self, onSurface);
         // Fractional scaling is a pair: never request fractional hints when
         // the compositor cannot accept a logical-size viewport destination.
@@ -342,12 +370,20 @@ pub const Surface = struct {
         }
         self.pool = try .create(display.allocator, conn, display.shm.?, .{ .max_buffers = max_buffers });
         self.presenter = try .create(display.allocator, conn, surface);
-        const layer = try display.manager.?.getLayerSurface(session, surface, output, if (role == .picker) .overlay else .top, if (role == .picker) "wayspot-picker" else "wayspot-notification");
+        const layer = try display.manager.?.getLayerSurface(session, surface, output, if (role == .picker) .overlay else .top, switch (role) {
+            .picker => "wayspot-picker",
+            .notification => "wayspot-notification",
+            .panel => "wayspot-shell-panel",
+        });
         self.layer = layer;
         try conn.setListener(layer, self, onLayer);
         try layer.setSize(session, requested.width, requested.height);
-        try layer.setAnchor(session, if (role == .picker) .{} else .{ .top = true, .right = true });
-        try layer.setExclusiveZone(session, -1);
+        try layer.setAnchor(session, switch (role) {
+            .picker => .{},
+            .notification => .{ .top = true, .right = true },
+            .panel => .{ .top = true },
+        });
+        try layer.setExclusiveZone(session, if (role == .panel) @intCast(requested.height) else -1);
         try layer.setKeyboardInteractivity(session, if (role == .picker) .exclusive else .none);
         if (role == .notification) try layer.setMargin(session, 16, 16, 0, 0);
         try surface.commit(session);
@@ -374,7 +410,7 @@ pub const Surface = struct {
             },
             .closed => {
                 self.closed = true;
-                try self.display.input.forget(conn, @backingInt(self.role));
+                try self.display.input.forget(conn, self.slot);
             },
         }
     }
@@ -512,10 +548,10 @@ pub const Surface = struct {
         const conn = &display.conn;
         defer {
             display.surfaces -= 1;
-            display.occupied[@backingInt(self.role)] = null;
+            display.occupied[self.slot] = null;
             display.allocator.destroy(self);
         }
-        display.input.forget(conn, @backingInt(self.role)) catch {
+        display.input.forget(conn, self.slot) catch {
             display.failed = true;
         };
         if (self.presenter) |presenter| presenter.destroy();

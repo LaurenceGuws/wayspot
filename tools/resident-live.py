@@ -931,6 +931,34 @@ def verify_window_finder(resident):
         q.stdin.flush()
         wait(lambda: log(name).count(marker) > count, name + " " + command)
 
+    probe = new_actor("empty-probe", "ff0000")
+    send(probe, "empty-probe", "input", "input_ready")
+    # Keep the virtual keyboard alive while its only toplevel is unmapped.
+    # The finder must accept an actual zero-window joined observation.
+    send(probe, "empty-probe", "list-unmap", "foreign_unmapped")
+    wait(lambda: not windows(), "empty mapped desktop")
+    assert human()["focused_window"] is None
+    empty_offset = len(log("resident"))
+    run(candidate, "picker")
+    wait(lambda: new_attach("resident", "picker", empty_offset), "empty picker mapped")
+    send(probe, "empty-probe", "key-tab", "key_processed")
+    wait(
+        lambda: "window finder discovered 0 windows" in log("resident")[empty_offset:],
+        "empty discovery",
+    )
+    send(probe, "empty-probe", "key-enter", "key_processed")
+    assert status()["picker_visible"] and not windows()
+    assert "window focus applied" not in log("resident")[empty_offset:]
+    send(probe, "empty-probe", "key-tab", "key_processed")
+    send(probe, "empty-probe", "key-escape", "key_processed")
+    wait(lambda: not status()["picker_visible"], "empty picker retired")
+    # The client's unmap resets xdg toplevel metadata. Retire the
+    # probe rather than assuming remap preserves its title and identity.
+    probe.stdin.write(b"exit\n")
+    probe.stdin.flush()
+    assert probe.wait(timeout=5) == 0
+    assert not windows()
+    print("PASS: empty desktop, no selection, Tab recovery", flush=True)
     red = new_actor("red", "ff0000")
     send(red, "red", "input", "input_ready")
     green = new_actor("green", "00ff00")
@@ -1133,6 +1161,7 @@ def verify_window_finder(resident):
     )
     return {
         "actual_wayland_input": True,
+        "empty_desktop_no_selection": True,
         "shared_display_barrier": True,
         "greedy_exchange": True,
         "monocle_reveal": True,
@@ -1409,6 +1438,15 @@ try:
     )
     names = [x["name"] for x in json.loads(run(cli, "monitor", "list").stdout)["data"]]
     print("PRIVATE_SNOWMAN_READY", names, flush=True)
+    if actor:
+        # Fail early on stale/mismatched CLI or scene grammar rather than
+        # reporting a Wayspot discovery timeout after twenty lifetimes.
+        observed = json.loads(run(cli, "desktop", "get", "--mapped").stdout)
+        assert observed["schema"] == "snowman-command/v1" and observed["ok"]
+        joined = observed["data"]
+        assert joined["windows_mapped_filter"] is True and not joined["windows"]
+        assert joined["human"] is not None and joined["incarnation_id"]
+        print("PRIVATE_JOINED_OBSERVATION_READY", flush=True)
     if canary:
         verify_tray_canary(names)
         sys.exit(0)
@@ -1611,6 +1649,10 @@ try:
         "tray_items": 0,
         "video_users": 0,
         "native_ui_users": 0,
+        "panel_registry": False,
+        "shell_panels": 0,
+        "shell_panel_state": "disabled",
+        "shell_lua_bytes": 0,
     }, state
     assert not owner("org.freedesktop.Notifications") and not owner(
         "org.kde.StatusNotifierWatcher"

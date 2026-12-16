@@ -251,8 +251,8 @@ image-directory path. Clipboard capture defaults to `null`. See the
 clipboard trial above for its opt-in settings. Configuration is read at
 startup and unknown fields are rejected. Disabling tray also disables picker tray discovery. A hidden picker
 retains no application catalogue, surface, renderer or tray textures. The
-on-demand native UI connection opens on the first graphical role and retires
-on the last. Wallpaper
+native UI connection opens on the first graphical lease and retires on the last.
+An explicitly configured shell panel registry retains its own lease. Wallpaper
 and D-Bus owners advance on their own readiness or deadlines.
 Tray fetches and clipboard history jobs run on demand off the UI thread.
 
@@ -263,6 +263,45 @@ physical frame is observed. The session-scoped, same-UID command endpoint
 refuses a second resident. Do not run standalone owners of enabled capabilities
 alongside it; their existing D-Bus names and wallpaper identity prevent
 competing ownership. Standalone commands remain available for migration.
+
+### Programmable Wayland shell (opt-in)
+
+Add `"shell": "/absolute/path/to/shell.lua"` to the resident JSON to admit one
+local Lua configuration at startup. Omit the field or use `null` to keep the
+native defaults and no persistent panels. An example is
+[`assets/examples/shell.lua`](assets/examples/shell.lua). A configuration returns
+`Shell { panels = { ... }, picker = ..., notification = ... }`. Each role is
+optional; omitted picker and notification definitions use their native defaults.
+An explicitly declared picker or notification requires its capability to be
+enabled in the JSON. A panel's `action = "picker"` is a native request and is
+refused when the picker is disabled.
+
+Panels are top-centered per-output layers, selected by exact Wayland output
+name or a single wildcard. Each panel reserves its configured height along the top edge. Fixed dimensions,
+bounded Row/Column trees, Labels, Clock, Buttons and native picker/notification
+slots are supported; this is not unrestricted widget sizing or a plugin API.
+The picker remains on-demand; the direct standalone command keeps native
+defaults and never parses Lua. Static roles compile into native presentation
+plans, and the interpreter is retained only for explicit panel callbacks.
+Callbacks return a bounded text/color update; desktop actions remain native.
+
+The sample is installed under share/wayspot/examples. Only load configurations you trust. File size, heap, Lua instructions and
+structure are bounded; IO, OS, package loading, dynamic code loading and
+metatable creation are not exposed. Invalid configurations refuse startup
+before capability resources are acquired. A panel runtime failure retires its
+registry/surfaces and leaves other capabilities running; a shared display loss
+retires its graphical roles. Status exposes `shell_panel_state` (disabled,
+active, failed), `shell_panels`, `panel_registry` and `shell_lua_bytes`. Restart the resident to
+recover failed panels or select a new configuration; no automatic reload or
+watcher is provided. An inherited `WAYLAND_SOCKET` cannot be used with shell
+configuration. No X11 backend is added.
+
+Build with `-Dlua-link=auto` (default) to use a compatible native stable
+Lua 5.5.1 through 5.5.x development package when present, otherwise build the
+pinned Lua 5.5.1 source statically. `-Dlua-link=system` requires the compatible
+package; `-Dlua-link=bundled` selects the exact pinned source, suitable for
+portable Fleet releases. Callback-free composition retains no Lua interpreter,
+but the product is still linked to Lua.
 
 Picker input remains append-only. Ordinary Backspace removes a complete
 Unicode grapheme, while an IME delete/commit retains its validated scalar
@@ -275,12 +314,18 @@ with the picker or its density-specific painter. Unsupported font
 coverage is displayed as one question mark per missing grapheme, without
 altering the query. Unsupported formatting or layout shows an explicit
 diagnostic instead of silently substituting geometry. Window discovery
-failure retains its diagnostic when composition is inactive.
+failure retains its diagnostic when composition is inactive. Snowman's
+structured CLI or command refusal preserves its bounded error code and
+message in the finder and quoted log; unrecognized or malformed diagnostics
+retain the generic failure. A successful empty mapped-window observation
+is distinct from discovery failure and has no selectable window.
 
 Build Snowman's isolated test binaries with `zig build -Dxwayland=true desktop-sim-build`
 in its checkout. Use the resulting `snowman-scene-reference` as
 `SNOWMAN_COMPOSITOR`, with the sibling `snowman` CLI and `snowman-sim-client`.
-The live tests use the private headless features of this reference.
+Use a matching current source revision for all three, including its private
+library. The live tests preflight the joined desktop observation or desktop
+status before exercising its private headless features.
 
 The opt-in `zig build resident-live` gate uses explicit source-built
 `SNOWMAN_COMPOSITOR` and `SNOWMAN_CLI` paths, `WAYSPOT_TEST_SCRATCH` and

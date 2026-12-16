@@ -131,7 +131,7 @@ Wayspot has four established product modes:
 4. `tray` - a small windowless StatusNotifierWatcher capability. Icons, menus
    and user actions live in the on-demand picker, not a persistent panel.
 
-The local clock is part of the picker header, not a separate resident. Tray
+The local clock is part of the picker header; optional shell panels use one shared native minute timer, not a separate resident. Tray
 discovery follows the first useful frame and never blocks its presentation.
 
 The application picker may switch on demand into a global window finder that
@@ -186,7 +186,8 @@ and RGBA resize contracts. The product and its native integration
 fixtures link no SDL code. No backend
 fallback, EGL vendor override or compositor plugin is introduced. One
 on-demand visible-session connection
-owns at most one picker and one notification, with at most three buffers per
+owns at most one picker and one notification plus one panel per admitted output,
+with at most three buffers per
 surface across all extents. A frame callback permits presentation pacing;
 only wl_buffer.release permits writing into an already-submitted buffer.
 Invalidations coalesce while either fence is outstanding. Paint receives a
@@ -194,7 +195,7 @@ scoped writable borrow; failed paint cancels it before attachment. Surface
 retirement abandons mappings without waiting for release and clears callback
 contexts; an asynchronous display sync fence can establish dismissal before
 native focus. The resident drains each role's own input without discarding
-its sibling's events, and releases the connection only after both roles retire.
+its sibling's events, and releases the connection only after both transient roles and the optional panel registry retire.
 
 The native surface keeps layer configure dimensions in logical coordinates.
 Fractional-scale v1 and viewporter are used together: round physical extents
@@ -508,3 +509,20 @@ Before substantial work, ask:
 6. Which invariant belongs in code/comments/tests after the work is complete?
 
 If those answers are crisp, the implementation process can stay lightweight.
+
+
+## Opt-in programmable shell
+
+Only an explicitly selected resident configuration admits Lua. Default native
+picker invocation remains independent of shell configuration and discovers
+external facts fresh. A single generation owns bounded output templates and
+immutable role plans, while the resident owns native capability effects and
+surface lifetimes. Native component geometry is shared by hit testing and
+painting. The optional interpreter exists only for panel callbacks; Lua never
+owns Wayland, a filesystem/process handle, notification intake, app discovery,
+launch, or clipboard. The native event loop routes input only to the matching
+surface. No duplicate loopback control call, watcher thread, per-panel clock
+or persistent app/icon index is introduced. Malformed configuration fails
+before capability admission; panel-local failures retire that owner, not the
+resident, until explicit restart. The shared display is retired on wire
+failure rather than replaying operations.
