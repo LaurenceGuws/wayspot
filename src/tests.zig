@@ -34,6 +34,7 @@ test {
         @import("shell_composition.zig"),
         @import("shell_generation.zig"),
         @import("shell_panels.zig"),
+        @import("shell_desktop.zig"),
         @import("picker/composition.zig"),
         @import("notifications/composition.zig"),
         @import("stop.zig"),

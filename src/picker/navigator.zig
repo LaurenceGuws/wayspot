@@ -324,7 +324,8 @@ pub const FailureDiagnostic = struct {
     code: Text(96),
     message: Text(512),
 
-    fn log(self: *const FailureDiagnostic, allocator: Allocator, operation: []const u8) void {
+    /// Report a validated bounded native refusal at its operation boundary.
+    pub fn log(self: *const FailureDiagnostic, allocator: Allocator, operation: []const u8) void {
         if (@import("builtin").is_test) return;
         // Quote structured data rather than emitting arbitrary stderr or terminal controls.
         const reply = std.json.Stringify.valueAlloc(allocator, .{
@@ -336,7 +337,8 @@ pub const FailureDiagnostic = struct {
     }
 };
 
-fn snowmanFailure(allocator: Allocator, bytes: []const u8) !?FailureDiagnostic {
+/// Decode a bounded command or CLI refusal without trusting unstructured output.
+pub fn snowmanFailure(allocator: Allocator, bytes: []const u8) !?FailureDiagnostic {
     if (bytes.len > 16 * 1024) return null;
     const Failure = struct {
         schema: []const u8,
@@ -424,6 +426,94 @@ const SnowDesktop = struct {
     human: ?SnowHuman,
 };
 
+const SnowWorkspace = struct {
+    id: SnowId,
+    kind: enum { ordinary, managed },
+    owner: ?struct { registration_id: SnowId },
+    window_count: usize,
+    mapped_window_count: usize,
+    presented_output_id: ?SnowId,
+};
+const SnowMonitor = struct {
+    name: []const u8,
+    enabled: bool,
+    logical_output_id: ?SnowId,
+};
+const SnowJoinedDesktop = struct {
+    incarnation_id: ?[]const u8,
+    windows_mapped_filter: ?bool,
+    windows: []SnowWindow,
+    human: ?SnowHuman,
+    workspaces: []SnowWorkspace,
+    monitors: []SnowMonitor,
+};
+
+/// One exact human-owned workspace, ordered numerically rather than lexically.
+pub const WorkspaceRecord = struct {
+    id: u64,
+    label: WorkspaceId,
+    occupied: bool,
+    presented_output: ?u64,
+};
+const WorkspaceMonitor = struct { name: MonitorId, output: u64 };
+
+/// Bounded workspace and monitor projection, from the same joined revision as windows.
+pub const WorkspaceSnapshot = struct {
+    records: [32]WorkspaceRecord = undefined,
+    count: usize = 0,
+    monitors: [32]WorkspaceMonitor = undefined,
+    monitor_count: usize = 0,
+
+    /// Borrow a one-based visible record.
+    pub fn at(self: *const WorkspaceSnapshot, slot: u32) ?*const WorkspaceRecord {
+        if (slot == 0 or slot > self.count) return null;
+        return &self.records[slot - 1];
+    }
+
+    /// Compare the compositor-reported logical output to this panel's current name.
+    pub fn activeOn(self: *const WorkspaceSnapshot, record: *const WorkspaceRecord, name: []const u8) bool {
+        const output = record.presented_output orelse return false;
+        for (self.monitors[0..self.monitor_count]) |*monitor| {
+            if (monitor.output == output and std.mem.eql(u8, monitor.name.slice(), name)) return true;
+        }
+        return false;
+    }
+
+    fn less(_: void, a: WorkspaceRecord, b: WorkspaceRecord) bool {
+        return a.id < b.id;
+    }
+
+    fn fromJoined(desktop: SnowJoinedDesktop) !WorkspaceSnapshot {
+        var result: WorkspaceSnapshot = .{};
+        if (desktop.workspaces.len > result.records.len or desktop.monitors.len > result.monitors.len) return error.WorkspaceObservationBounds;
+        for (desktop.workspaces, 0..) |workspace, index| {
+            if (workspace.mapped_window_count > workspace.window_count) return error.CompositorReplyMalformed;
+            for (desktop.workspaces[0..index]) |prior| if (prior.id == workspace.id) return error.DuplicateStableId;
+            // Managed but human-owned workspaces are selectable; agent-owned
+            // workspaces are deliberately not part of a human panel selector.
+            if (workspace.owner != null) continue;
+            const id = @backingInt(workspace.id);
+            result.records[result.count] = .{
+                .id = id,
+                .label = try numericText(WorkspaceId, id),
+                .occupied = workspace.mapped_window_count != 0,
+                .presented_output = if (workspace.presented_output_id) |output| @backingInt(output) else null,
+            };
+            result.count += 1;
+        }
+        for (desktop.monitors, 0..) |monitor, index| {
+            const name = try MonitorId.exact(monitor.name);
+            for (desktop.monitors[0..index]) |prior| if (std.mem.eql(u8, prior.name, monitor.name)) return error.DuplicateStableId;
+            if (!monitor.enabled) continue;
+            const output = monitor.logical_output_id orelse continue;
+            result.monitors[result.monitor_count] = .{ .name = name, .output = @backingInt(output) };
+            result.monitor_count += 1;
+        }
+        std.mem.sort(WorkspaceRecord, result.records[0..result.count], {}, less);
+        return result;
+    }
+};
+
 fn SnowReply(comptime Data: type) type {
     return struct { schema: []const u8, ok: bool, operation: []const u8, serial: u64, data: Data };
 }
@@ -431,7 +521,17 @@ fn SnowReply(comptime Data: type) type {
 /// Snowman supplies canonical numeric IDs and logical focus history. Its
 /// scene status is participation evidence, never proof of unobscured pixels.
 pub fn parseSnowman(allocator: Allocator, bytes: []const u8) !Snapshot {
-    const observed = try decodeSnowman(SnowReply(SnowDesktop), allocator, bytes, "desktop_get");
+    return parseSnowmanImpl(false, allocator, bytes, null);
+}
+
+/// Validate both projections in one decode of the same authoritative watch packet.
+/// The existing window-only picker path retains its original decode type.
+pub fn parseSnowmanJoined(allocator: Allocator, bytes: []const u8, workspaces: *WorkspaceSnapshot) !Snapshot {
+    return parseSnowmanImpl(true, allocator, bytes, workspaces);
+}
+
+fn parseSnowmanImpl(comptime joined: bool, allocator: Allocator, bytes: []const u8, workspaces: ?*WorkspaceSnapshot) !Snapshot {
+    const observed = try decodeSnowman(SnowReply(if (joined) SnowJoinedDesktop else SnowDesktop), allocator, bytes, "desktop_get");
     defer observed.deinit();
     const desktop = observed.value.data;
     if (desktop.windows_mapped_filter != true) return error.CompositorReplyMalformed;
@@ -479,6 +579,7 @@ pub fn parseSnowman(allocator: Allocator, bytes: []const u8) !Snapshot {
         snapshot.count += 1;
     }
     std.mem.sort(Window, snapshot.windows[0..snapshot.count], {}, windowLess);
+    if (joined) workspaces.?.* = try WorkspaceSnapshot.fromJoined(desktop);
     return snapshot;
 }
 
@@ -511,6 +612,42 @@ fn verifySnowmanFocus(allocator: Allocator, result: *const ProcessResult, id: u6
     if (receipt.window_id != @as(SnowId, @fromBackingInt(@intCast(id))) or !receipt.keyboard_focused or !receipt.pointer_focused or
         !std.mem.eql(u8, receipt.status, "applied") or !std.mem.eql(u8, receipt.policy, "greedy")) return error.CompositorFocusMismatch;
     if (!@import("builtin").is_test) std.log.info("window focus applied id={d}", .{id});
+}
+
+/// Select one exact workspace without nominating or requiring a focused window.
+pub fn focusWorkspace(operations: Native, allocator: Allocator, id: []const u8, incarnation: ?[32]u8) !void {
+    const selected = try numericId(id);
+    const expected = incarnation orelse return error.SnowmanIncarnationUnavailable;
+    var result = try operations.run(allocator, &.{ "snowman", "workspace", "focus", id, "--expect-incarnation", &expected }, max_action_reply);
+    defer result.deinit(allocator);
+    if (!result.succeeded) {
+        if (try snowmanFailure(allocator, result.stderr)) |failure| {
+            failure.log(allocator, "workspace_focus");
+            if (std.mem.eql(u8, failure.code.slice(), "incarnation_mismatch")) return error.SnowmanIncarnationChanged;
+        }
+        return error.WorkspaceFocusRejected;
+    }
+    try verifyWorkspaceFocus(allocator, result.stdout, selected);
+    std.log.info("workspace focus applied id={d}", .{selected});
+}
+
+fn verifyWorkspaceFocus(allocator: Allocator, bytes: []const u8, id: u64) !void {
+    const Receipt = struct {
+        status: []const u8,
+        workspace_id: SnowId,
+        output_id: SnowId,
+        window_id: ?SnowId,
+        policy: []const u8,
+        keyboard_focused: bool,
+        pointer_focused: bool,
+    };
+    const parsed = try decodeSnowman(SnowReply(Receipt), allocator, bytes, "workspace_focus");
+    defer parsed.deinit();
+    const receipt = parsed.value.data;
+    // Empty workspaces legitimately clear both physical foci. The exact
+    // workspace/output receipt, not window focus flags, establishes selection.
+    if (@backingInt(receipt.workspace_id) != id or !std.mem.eql(u8, receipt.status, "applied") or
+        !std.mem.eql(u8, receipt.policy, "greedy")) return error.WorkspaceFocusMismatch;
 }
 
 /// Do not wait for notify-send's D-Bus reply on the resident's UI thread:
@@ -942,4 +1079,31 @@ test "Snowman empty joined desktop is a valid zero-window snapshot" {
     try std.testing.expectEqual(@as(usize, 0), snapshot.count);
     try std.testing.expectEqualStrings(fixture_incarnation, &snapshot.snowman_incarnation.?);
     try std.testing.expectEqual(@as(usize, 0), (try Matches.init(&snapshot, "")).count);
+}
+
+test "joined native workspace projection filters ownership and sorts numerically" {
+    const t = std.testing;
+    const json = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":1,\"data\":{\"incarnation_id\":\"0123456789abcdef0123456789abcdef\",\"windows_mapped_filter\":true,\"windows\":[],\"human\":{\"focused_window\":null,\"recent_window_count\":0,\"recent_window_ids\":[]},\"workspaces\":[{\"id\":10,\"kind\":\"ordinary\",\"owner\":null,\"window_count\":1,\"mapped_window_count\":1,\"presented_output_id\":2},{\"id\":2,\"kind\":\"managed\",\"owner\":null,\"window_count\":0,\"mapped_window_count\":0,\"presented_output_id\":1},{\"id\":3,\"kind\":\"managed\",\"owner\":{\"registration_id\":1},\"window_count\":0,\"mapped_window_count\":0,\"presented_output_id\":null}],\"monitors\":[{\"name\":\"A\",\"enabled\":true,\"logical_output_id\":1},{\"name\":\"B\",\"enabled\":true,\"logical_output_id\":2}]}}";
+    var spaces: WorkspaceSnapshot = .{};
+    const windows = try parseSnowmanJoined(t.allocator, json, &spaces);
+    try t.expectEqual(@as(usize, 0), windows.count);
+    try t.expectEqual(@as(usize, 2), spaces.count);
+    try t.expectEqual(@as(u64, 2), spaces.at(1).?.id);
+    try t.expectEqualStrings("10", spaces.at(2).?.label.slice());
+    try t.expect(spaces.at(2).?.occupied and !spaces.at(1).?.occupied);
+    try t.expect(spaces.activeOn(spaces.at(1).?, "A") and !spaces.activeOn(spaces.at(1).?, "B"));
+    try t.expect(spaces.activeOn(spaces.at(2).?, "B"));
+    const wrong = try std.mem.replaceOwned(u8, t.allocator, json, "\"id\":3", "\"id\":2");
+    defer t.allocator.free(wrong);
+    try t.expectError(error.DuplicateStableId, parseSnowmanJoined(t.allocator, wrong, &spaces));
+    const invalid = try std.mem.replaceOwned(u8, t.allocator, json, "\"mapped_window_count\":1", "\"mapped_window_count\":2");
+    defer t.allocator.free(invalid);
+    try t.expectError(error.CompositorReplyMalformed, parseSnowmanJoined(t.allocator, invalid, &spaces));
+}
+
+test "workspace focus admits a verified empty workspace but refuses wrong identity" {
+    const t = std.testing;
+    const frame = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"workspace_focus\",\"serial\":1,\"data\":{\"workspace_id\":3,\"output_id\":1,\"window_id\":null,\"policy\":\"greedy\",\"status\":\"applied\",\"keyboard_focused\":false,\"pointer_focused\":false}}";
+    try verifyWorkspaceFocus(t.allocator, frame, 3);
+    try t.expectError(error.WorkspaceFocusMismatch, verifyWorkspaceFocus(t.allocator, frame, 2));
 }

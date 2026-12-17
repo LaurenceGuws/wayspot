@@ -277,13 +277,237 @@ enabled in the JSON. A panel's `action = "picker"` is a native request and is
 refused when the picker is disabled.
 
 Panels are top-centered per-output layers, selected by exact Wayland output
-name or a single wildcard. Each panel reserves its configured height along the top edge. Fixed dimensions,
-bounded Row/Column trees, Labels, Clock, Buttons and native picker/notification
+name or a single wildcard. Each panel reserves its configured height along the top edge. Fixed roots and bounded flexible Row/Column trees, Labels, Clock, Buttons and native picker/notification
 slots are supported; this is not unrestricted widget sizing or a plugin API.
 The picker remains on-demand; the direct standalone command keeps native
 defaults and never parses Lua. Static roles compile into native presentation
 plans, and the interpreter is retained only for explicit panel callbacks.
 Callbacks return a bounded text/color update; desktop actions remain native.
+
+A shell can also declare up to 16 named, bounded signed integer properties.
+Panel labels subscribe by name and buttons make native adjustments:
+
+```lua
+return Shell {
+    properties = {
+        { name = "count", initial = 0, min = 0, max = 10 },
+    },
+    panels = {
+        Panel {
+            id = 1, width = 320, height = 48, padding = 8, gap = 8, color = 0x121218,
+            children = {
+                Button { id = 2, width = 80, height = 32, color = 0x315070,
+                         text = "-", adjust = { property = "count", delta = -1 } },
+                Label { id = 3, width = 80, height = 32, color = 0x1d212b, bind = "count" },
+                Button { id = 4, width = 80, height = 32, color = 0x315070,
+                         text = "+", adjust = { property = "count", delta = 1 } },
+            },
+        },
+    },
+}
+```
+
+Property names are unique ASCII identifiers, 1–31 bytes, and cannot shadow
+native bindings. Adjustments saturate at the declared bounds; unchanged values
+cause no presentation. State is shared by all output occurrences and survives
+output removal/reappearance, but resets on resident restart. An adjustment is
+exclusive with native capability actions and Lua callbacks. The read-only
+`picker_visible` label observes actual native visibility (`Visible` or `Hidden`)
+even when a picker is summoned outside the panel. As with clock and receipt
+bindings, native changes invalidate only subscribed panels; the whole affected
+panel is repainted, not individual widgets. Native adjustments and bindings
+require no retained interpreter, polling, or per-frame Lua.
+
+For non-root panel components, an integer extent is still exact.
+A Row or Column may use `width = "fit"` or `height = "fit"` to wrap its
+visible children's geometry plus padding and gaps. Any non-root panel
+component may use `"fill"` per axis:
+
+```lua
+Panel {
+    id = 1, width = 640, height = 48, padding = 8, gap = 4, color = 0x121218,
+    children = {
+        Row {
+            id = 2, width = "fit", height = "fill", padding = 0, gap = 2, color = 0,
+            children = Workspaces { limit = 4, item = function(i)
+                return WorkspaceItem { id = 10+i, width = 48, height = "fill",
+                                       color = 0x303040, active_color = 0x217a50 }
+            end },
+        },
+        Row {
+            id = 3, width = "fill", height = "fill", padding = 0, gap = 2, color = 0,
+            children = Windows { limit = 4, item = function(i)
+                return WindowItem { id = 20+i, width = "fill", height = "fill", color = 0x406070 }
+            end },
+        },
+    },
+}
+```
+
+Each flexible dimension first reserves its existing minimum (24 logical
+pixels wide, 20 high) and every container reserves its descendants' minimum
+requirements. The remaining main-axis space is divided equally among fill
+children, earlier siblings receiving one extra pixel when needed. Cross-axis
+fill uses the available inner extent. A fill child inside a fitting axis
+contributes its minimum, not an unbounded demand. A fitting empty container
+retains its minimum and padding, not its absent children. The maximum tree must
+fit before admission; visibility reflow is native and fences in-flight presses.
+Root panel geometry, picker and banner geometry are unchanged; wrapping,
+weights and dynamic root dimensions are not part of this layout contract.
+
+For text-bearing panel leaves (Label, Clock, Button, WindowItem and
+WorkspaceItem), use width = "fit" with an explicit max_width in logical
+pixels. For example:
+
+    Label { id = 9, width = "fit", max_width = 160, height = "fill",
+            color = 0x303040, bind = "picker_visible" }
+
+The full maximum width is reserved at admission, including currently hidden
+items; the actual displayed width is the shaped Wattle advance rounded up
+plus both horizontal insets, between the existing 24-pixel minimum and the
+admitted cap. Longer captions are clipped by their native child canvas,
+not allowed to enlarge the admitted tree. Geometry is measured using the
+existing painter at the output's actual density, only on a damaged frame.
+No separate font owner or persistent text-measurement cache. The new
+rectangles are used for that paint and adopted for hit testing only after
+presentation; a geometry-changing frame cancels pending presses. Text height
+remains fixed or fill. The same rule applies to static, native bound and
+record text, and explicit callback captions.
+
+For a bounded collection, a row or column may use
+`Repeat{property="count", limit=4, item=function(i) ... end}` as its entire
+children declaration. The factory is called exactly once per index at
+admission, and each result needs a unique component ID. At runtime the
+first `count` item roots are visible; their descendants follow normal tree
+ownership. The count property must have nonnegative bounds within the limit,
+and the entire maximum tree must fit both the existing node budget and its
+admitted fixed root and container extents. A reusable Lua function may produce any admitted
+panel component or nested tree.
+
+A non-root panel component can also declare a condition:
+
+    Label {
+        id = 10, width = 80, height = 32, color = 0x1d212b,
+        text = "Expanded",
+        when = { property = "mode", equals = 2 },
+    }
+
+Use exactly one of `equals` or `at_least` against a named integer property.
+The repeat item root already owns its count predicate; independent
+conditions are allowed on its descendants. Hidden subtrees reserve neither
+sibling space nor a gap, receive no pointer input, and subscribe to no
+label source. The panel root and explicit container extents stay fixed,
+including when a collection is empty, unless a child container explicitly uses flexible sizing. Stable node slots preserve local
+callback state through hide/show within an output occurrence. Reflow
+cancels pending presses against the old geometry. Neither membership
+changes nor condition evaluation require Lua at runtime. This is a
+bounded count-backed collection, not an arbitrary dynamic data provider or general expression engine.
+
+### Native window collection
+
+A panel row or column can also use a Snowman-backed collection:
+
+```lua
+Row {
+    id = 2, width = 400, height = 32, padding = 0, gap = 4, color = 0x202830,
+    children = Windows {
+        limit = 2,
+        item = function(i)
+            return WindowItem { id = 100 + i, width = 196, height = 32, color = 0x315070 }
+        end,
+    },
+}
+```
+
+The factory supplies uniquely keyed fixed-size item styles once, at admission.
+Each visible slot displays the title (application ID fallback) of a live
+mapped window from the native focus-ordered snapshot. A click focuses the
+exact observed window ID and compositor incarnation through the existing
+verified focus operation. Position and even identical titles are never identity.
+Membership, reorder and title edits invalidate only affected visible panels;
+old presses are cancelled on a changed projection. Changes outside the
+bounded visible prefix and unrelated geometry changes do not damage panels.
+One optional nonblocking same-process Snowman command watch supplies all
+outputs; no polling, helper, persistent index or Lua runtime is needed.
+Unsupported, timed-out, malformed or lost providers empty the list and stay
+failed until restart; other panel controls and resident capabilities remain.
+The first snapshot has a two-second deadline. A collection owns its entire
+container children declaration and currently supports only WindowItem buttons,
+not arbitrary record expressions or actions.
+
+### Native workspace collection
+
+A row or column may use Workspaces instead of Windows. For example:
+
+```lua
+Row {
+    id = 5, width = 240, height = 32, padding = 0, gap = 4, color = 0x202830,
+    children = Workspaces {
+        limit = 4,
+        item = function(i)
+            return WorkspaceItem {
+                id = 200 + i, width = 56, height = 32, color = 0x303040,
+                occupied_color = 0x704030, active_color = 0x217a50,
+            }
+        end,
+    },
+}
+```
+
+The fixed slots display exact numeric human-owned ordinary or managed workspace
+IDs in numeric order. Agent-owned workspaces are excluded. Optional
+active_color wins when the workspace is presented on this panel's output;
+otherwise occupied_color applies if at least one window is mapped, else the
+base color. Both optional colors default to color. A click selects the exact
+observed workspace and incarnation with Snowman's verified workspace-focus
+receipt, including an empty workspace; it does not nominate a window.
+Windows and Workspaces share one joined watch and one atomic revision.
+Identity or effective visible style changes invalidate only affected panels;
+slot replacement cancels a pending press. Hidden records are bounded out.
+No additional periodic timer, helper or interpreter is retained. The same
+bounded initial deadline and fail-closed provider policy apply to both
+collections.
+
+A native tray collection is opt-in and requires the resident's existing
+tray capability. It may be a row or column's direct children:
+
+```lua
+Row {
+    id = 300, width = "fit", height = 32, padding = 0, gap = 4,
+    color = 0x202830,
+    children = TrayItems {
+        limit = 8,
+        item = function(i)
+            return TrayItem { id = 300 + i, width = 32, height = 32,
+                              color = 0x303040 }
+        end,
+    },
+}
+```
+
+TrayItems admits at most 12 fixed styles. Active registrations appear in
+watcher order; passive items are excluded, and empty slots do not occupy
+space. Native SNI pixmaps or the same bounded named PNG lookup used by the
+picker supply icons; missing icons show the item title. The icon is centered
+within its fixed/fill cell; text-fit widths are not supported for tray items.
+Left and middle clicks send Activate and SecondaryActivate to the registered
+unique bus owner. Right clicks and menu-only items prefer an advertised
+D-BusMenu in a compositor-positioned XDG popup parented to the exact panel;
+when unavailable, ContextMenu remains the fallback. The panel shares the
+picker's bounded scrollable menu model and authenticates the current action
+before dispatch. The initial panel popup is pointer-only: moving away,
+summoning the picker, or retiring the origin dismisses it. Keyboard grab
+and outside-click interception are separate work. Coordinates for direct
+SNI activation follow the existing surface-local convention. No Lua
+callback or persistent index is involved.
+
+A single optional completion descriptor and at most one bounded transient
+fetch serve all declared panel trays. Authenticated registration and item
+metadata signals refresh the projection, not a periodic poll. Membership
+changes retire old targets; input is disarmed until current metadata is
+available. Status reports shell_tray_state and shell_tray_count separately
+from the watcher registration count. A failed fetch waits for a subsequent
+authoritative change rather than retrying in a loop.
 
 The sample is installed under share/wayspot/examples. Only load configurations you trust. File size, heap, Lua instructions and
 structure are bounded; IO, OS, package loading, dynamic code loading and
@@ -291,7 +515,7 @@ metatable creation are not exposed. Invalid configurations refuse startup
 before capability resources are acquired. A panel runtime failure retires its
 registry/surfaces and leaves other capabilities running; a shared display loss
 retires its graphical roles. Status exposes `shell_panel_state` (disabled,
-active, failed), `shell_panels`, `panel_registry` and `shell_lua_bytes`. Restart the resident to
+active, failed), `shell_panels`, `panel_registry`, `shell_presentations` (the current host lifetime) and `shell_lua_bytes`. Restart the resident to
 recover failed panels or select a new configuration; no automatic reload or
 watcher is provided. An inherited `WAYLAND_SOCKET` cannot be used with shell
 configuration. No X11 backend is added.
@@ -477,7 +701,14 @@ bounded pixmaps or named icons, and refreshes the tray while it is open.
 Left and middle click send standard activation methods. Right click, or an
 item that primarily represents a menu, opens its D-BusMenu inside the picker
 when available; otherwise Wayspot asks the application to show its context
-menu. Menus support selection and submenus. No tray icon database is stored,
+menu. The shared menu owner requests AboutToShow before fetching each opened
+parent, supports a 12-row scrolling/keyboard viewport over up to 128 admitted
+rows (256 raw children), and reports overflow instead of retaining a silent
+prefix. Separators and disabled items are non-actions; hidden rows are not
+presented. Open menus subscribe to the exact unique owner's layout and
+property signals and retire on owner loss. Revalidation before dispatch
+refuses changed menu choices; only the advertised item ID is sent.
+No tray icon database is stored,
 and an unavailable watcher never prevents the application picker from opening.
 
 ### Notifications

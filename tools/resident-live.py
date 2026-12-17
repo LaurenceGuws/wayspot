@@ -1349,7 +1349,7 @@ def verify_tray_canary(names):
     assert status()["picker_visible"]
     assert len(events("canary-menu", "action")) == 2
     click("right", 495, 23)
-    wait(lambda: len(events("canary-menu", "layout")) == 2, "reopen")
+    wait(lambda: len(events("canary-menu", "layout")) >= 2, "reopen")
     wait(lambda: menu_pixels(3), "reopened menu pixels")
     # Direct keyboard activation of the first enabled row.
     key("down")
@@ -1357,7 +1357,7 @@ def verify_tray_canary(names):
     actions.append(action("canary-menu", 3, "Menu", 0x356BFF, id=7))
     wait(lambda: menu_pixels(0), "menu closed after activation")
     click("right", 495, 23)
-    wait(lambda: len(events("canary-menu", "layout")) == 3, "third root layout")
+    wait(lambda: len(events("canary-menu", "layout")) >= 3, "third root layout")
     wait(lambda: menu_pixels(3), "menu visible")
     click("left", 420, 104)
     wait(
@@ -1401,6 +1401,37 @@ def verify_tray_canary(names):
     item.stdin.close()
     assert item.wait(timeout=5) == 0
     wait(lambda: status()["tray_items"] == 0, "replacement unregistered")
+    run(cli, "workspace", "focus", "1", "--sticky")
+    item = start([canary, "long"], "canary-long", control=True)
+    wait(lambda: status()["tray_items"] == 1 and events("canary-long", "registered"), "long menu registered")
+    wait(lambda: canary_pixels(0x203040), "long initial pixels")
+    run(cli, "workspace", "focus", "2", "--sticky")
+    summon("long")
+    click("right", 495, 23)
+    wait(lambda: events("canary-long", "prepare") == [{"event": "prepare", "parent": 0}], "lazy root preparation")
+    wait(lambda: menu_pixels(12), "bounded visible viewport")
+    for _ in range(30):
+        key("down")
+    action_pixels = wait(lambda: menu_pixels(12), "long menu scrolled to last row")
+    (out / "long-menu-last.ppm").write_bytes(action_pixels)
+    key("enter")
+    late = action("canary-long", 1, "Menu", 0x00A0C0, id=99)
+    wait(lambda: menu_pixels(0), "late Quit action retired")
+    click("right", 495, 23)
+    wait(lambda: menu_pixels(12), "long menu reopened")
+    subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.StatusNotifierItem-4242-1",
+                    "--object-path", "/TrayMenu", "--method", "org.wayspot.TestFixture.Compact"],
+                   env=env, check=True, timeout=5, capture_output=True)
+    wait(lambda: events("canary-long", "compact"), "revision signal sent")
+    (out / "compact-menu.ppm").write_bytes(wait(lambda: menu_pixels(1), "signal reconciles without input"))
+    click("left", 420, 50)
+    changed = action("canary-long", 2, "Menu", 0x00A0C0, id=99)
+    wait(lambda: menu_pixels(0), "updated Quit action retired")
+    key("escape")
+    wait(lambda: not status()["picker_visible"], "long picker retired")
+    item.stdin.close()
+    assert item.wait(timeout=5) == 0
+    wait(lambda: status()["tray_items"] == 0, "long item retired")
     send("exit", "stopped")
     assert input_actor.wait(timeout=5) == 0
     assert_no_gpu(resident)
@@ -1413,7 +1444,10 @@ def verify_tray_canary(names):
         "canary_sha256": hashlib.sha256(canary.read_bytes()).hexdigest(),
         "actor_sha256": hashlib.sha256(actor.read_bytes()).hexdigest(),
         "compositor_sha256": hashlib.sha256(snow.read_bytes()).hexdigest(),
-        "actions": actions + [context],
+        "actions": actions + [context, late, changed],
+        "late_lazy_quit": True,
+        "signal_reconciliation": True,
+        "long_preparations": events("canary-long", "prepare"),
         "layouts": events("canary-menu", "layout"),
         "disabled_row_and_escape": True,
         "actual_icon_menu_and_action_pixels": True,
@@ -1652,6 +1686,13 @@ try:
         "panel_registry": False,
         "shell_panels": 0,
         "shell_panel_state": "disabled",
+        "shell_presentations": 0,
+        "shell_window_state": "disabled",
+        "shell_window_count": 0,
+        "shell_workspace_state": "disabled",
+        "shell_workspace_count": 0,
+        "shell_tray_state": "disabled",
+        "shell_tray_count": 0,
         "shell_lua_bytes": 0,
     }, state
     assert not owner("org.freedesktop.Notifications") and not owner(

@@ -199,6 +199,49 @@ pub const Snapshot = struct {
         return snapshot;
     }
 
+    /// Fetches the resident's authenticated registrations directly by unique bus owner.
+    /// No self-query round trip through the watcher, no well-known-name replacement race.
+    pub fn readRegistered(allocator: std.mem.Allocator, items: []const watcher.Item, limit: usize, canceled: *const std.atomic.Value(bool)) !Snapshot {
+        var result: Snapshot = .{};
+        errdefer result.deinit(allocator);
+        if (canceled.load(.acquire)) return result;
+        const conn = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse return error.TrayBusUnavailable;
+        defer {
+            dbus.dbus_connection_close(conn);
+            dbus.dbus_connection_unref(conn);
+        }
+        dbus.dbus_connection_set_exit_on_disconnect(conn, 0);
+        dbus.dbus_connection_set_max_message_size(conn, 256 * 1024);
+        dbus.dbus_connection_set_max_message_unix_fds(conn, 0);
+        for (items[0..@min(items.len, capacity)]) |*item| {
+            if (result.count >= limit) break;
+            if (canceled.load(.acquire)) break;
+            var entry: Entry = .{};
+            errdefer entry.deinit(allocator);
+            try entry.setName(item.senderName(), item.pathName());
+            entry.copyTitle(item.serviceName());
+            try fetch(&entry, conn, allocator, canceled);
+            if (entry.passive) {
+                entry.deinit(allocator);
+            } else {
+                result.entries[result.count] = entry;
+                result.count += 1;
+            }
+        }
+        return result;
+    }
+
+    /// Compares the complete visible record, including owned pixel content.
+    pub fn sameAt(self: *const Snapshot, other: *const Snapshot, index: usize) bool {
+        if (index >= self.count or index >= other.count) return index >= self.count and index >= other.count;
+        var a = self.entries[index];
+        var b = other.entries[index];
+        const same_pixels = if (a.pixels) |pixels| if (b.pixels) |next| std.mem.eql(u32, pixels, next) else false else b.pixels == null;
+        a.pixels = null;
+        b.pixels = null;
+        return same_pixels and std.meta.eql(a, b);
+    }
+
     /// Sends the selected item's activation without waiting for an action reply.
     /// Connection acquisition and transport flushing remain synchronous.
     pub fn activate(self: *const Snapshot, index: usize, x: i32, y: i32, button: u8) !void {

@@ -19,7 +19,15 @@ pub fn build(b: *Build) void {
     tests.addAnonymousImport("shell-example.lua", .{ .root_source_file = b.path("assets/examples/shell.lua") });
     addDependencies(b, target, optimize, wattle, product, tests, tray);
 
-    if (!@import("build.lua.zig").add(b, target, optimize, &.{ product, tests })) return;
+    const Link = enum { auto, system, bundled };
+    const lua_link = b.option(Link, "lua-link", "auto: compatible native system else pinned bundled; system: require it; bundled: pinned source") orelse .auto;
+    const lua = b.dependency("lua_mod", .{ .target = target, .optimize = optimize, .@"lua-link" = lua_link });
+    product.addImport("lua_mod", lua.module("lua"));
+    tests.addImport("lua_mod", lua.module("lua"));
+    // Only bundled selection publishes a license path; the module owns selection.
+    if (lua.builder.named_lazy_paths.get("lua-license")) |license| {
+        b.getInstallStep().dependOn(&b.addInstallFile(license, "share/licenses/lua/lua.h").step);
+    }
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product });
     const source_tests = b.addTest(.{ .root_module = tests });
     const canary = b.addExecutable(.{ .name = "wayspot-tray-canary", .root_module = tray });
@@ -230,7 +238,6 @@ fn addChecks(b: *Build, test_step: *Build.Step) void {
     const formatting = b.addFmt(.{
         .paths = &.{
             b.path("build.zig"),
-            b.path("build.lua.zig"),
             b.path("build.zig.zon"),
             b.path("src"),
             b.path("tools"),

@@ -3,9 +3,9 @@
 const std = @import("std");
 const dbus = @import("dbus_c");
 
-/// Maximum visible menu rows retained for one opened layout.
-pub const capacity = 12;
-const child_capacity = capacity + 8;
+/// Maximum retained rows per opened parent; viewport extent is independent.
+pub const capacity = 128;
+const child_capacity = 256;
 const property_capacity = 32;
 const call_timeout_ms = 140;
 
@@ -17,6 +17,7 @@ pub const Row = struct {
     enabled: bool = true,
     visible: bool = true,
     submenu: bool = false,
+    separator: bool = false,
 
     /// Borrows the row's validated UTF-8 label.
     pub fn text(self: *const Row) []const u8 {
@@ -29,25 +30,46 @@ pub const Menu = struct {
     rows: [capacity]Row = undefined,
     count: usize = 0,
     parent: i32 = 0,
+    revision: u32 = 0,
 
     fn append(self: *Menu, row: Row) !void {
-        if (row.id <= 0 or !row.visible or row.length == 0) return;
+        if (row.id <= 0 or !row.visible or (row.length == 0 and !row.separator)) return;
         for (self.rows[0..self.count]) |existing| {
             if (existing.id == row.id) return error.MenuDuplicateId;
         }
-        if (self.count == self.rows.len) return;
+        if (self.count == self.rows.len) return error.MenuRowLimit;
         self.rows[self.count] = row;
+        if (row.separator) self.rows[self.count].enabled = false;
         self.count += 1;
+    }
+
+    /// Compare admitted presentation and action identity, not uninitialized tail storage.
+    pub fn same(self: *const Menu, other: *const Menu) bool {
+        if (self.parent != other.parent or self.revision != other.revision or self.count != other.count) return false;
+        for (self.rows[0..self.count], other.rows[0..other.count]) |a, b| {
+            if (!std.meta.eql(a, b)) return false;
+        }
+        return true;
     }
 };
 
 /// Fetches one level of the exact parent from a validated menu destination.
 /// Empty or malformed layout replies yield no menu; ambiguous action ids fail explicitly.
 pub fn fetch(service: [:0]const u8, path: [:0]const u8, parent: i32) !?Menu {
+    return fetchLayout(service, path, parent, true);
+}
+
+/// Refresh an already prepared parent without invoking application preparation repeatedly.
+pub fn refresh(service: [:0]const u8, path: [:0]const u8, parent: i32) !?Menu {
+    return fetchLayout(service, path, parent, false);
+}
+
+fn fetchLayout(service: [:0]const u8, path: [:0]const u8, parent: i32, prepare: bool) !?Menu {
     try validateDestination(service, path);
     if (parent < 0) return error.TrayMenuSelectionInvalid;
     const conn = open() orelse return null;
     defer close(conn);
+    if (prepare) try aboutToShow(conn, service, path, parent);
     const message = dbus.dbus_message_new_method_call(
         service.ptr,
         path.ptr,
@@ -80,6 +102,19 @@ pub fn fetch(service: [:0]const u8, path: [:0]const u8, parent: i32) !?Menu {
     var menu: Menu = .{ .parent = parent };
     try parseLayout(&menu, reply);
     return if (menu.count != 0) menu else null;
+}
+
+// Older exporters may not implement this optional preparation method. In that
+// case the subsequent authoritative GetLayout still determines availability.
+fn aboutToShow(conn: *dbus.DBusConnection, service: [:0]const u8, path: [:0]const u8, parent: i32) !void {
+    const message = dbus.dbus_message_new_method_call(service.ptr, path.ptr, "com.canonical.dbusmenu", "AboutToShow") orelse return error.OutOfMemory;
+    defer dbus.dbus_message_unref(message);
+    var iter: dbus.DBusMessageIter = undefined;
+    dbus.dbus_message_iter_init_append(message, &iter);
+    if (dbus.dbus_message_iter_append_basic(&iter, dbus.DBUS_TYPE_INT32, &parent) == 0) return error.OutOfMemory;
+    const reply = dbus.dbus_connection_send_with_reply_and_block(conn, message, call_timeout_ms, null) orelse return;
+    defer dbus.dbus_message_unref(reply);
+    if (dbus.dbus_message_has_signature(reply, "b") == 0) return error.InvalidMenuPreparation;
 }
 
 /// Sends the caller-selected action id without waiting for an application-side reply.
@@ -115,6 +150,80 @@ pub fn click(service: [:0]const u8, path: [:0]const u8, id: i32) !void {
         return error.OutOfMemory;
     if (dbus.dbus_connection_send(conn, message, null) == 0) return error.TrayMenuSendFailed;
     dbus.dbus_connection_flush(conn);
+}
+
+/// One open menu's event-driven subscription and authenticated unique destination.
+pub const Watch = struct {
+    connection: *dbus.DBusConnection,
+    owner: [160:0]u8 = @splat(0),
+    owner_len: usize = 0,
+    path: [160:0]u8 = @splat(0),
+    fd: i32,
+
+    /// Resolve the unique owner and subscribe to exact menu and ownership signals.
+    pub fn init(service: [:0]const u8, path: [:0]const u8) !Watch {
+        try validateDestination(service, path);
+        if (path.len >= 160) return error.MenuPathInvalid;
+        const conn = open() orelse return error.TrayBusUnavailable;
+        errdefer close(conn);
+        var fd: c_int = -1;
+        if (dbus.dbus_connection_get_unix_fd(conn, &fd) == 0 or fd < 0) return error.TrayBusUnavailable;
+        var self: Watch = .{ .connection = conn, .fd = fd };
+        @memcpy(self.path[0..path.len], path);
+        const request = dbus.dbus_message_new_method_call(dbus.DBUS_SERVICE_DBUS, dbus.DBUS_PATH_DBUS, dbus.DBUS_INTERFACE_DBUS, "GetNameOwner") orelse return error.OutOfMemory;
+        defer dbus.dbus_message_unref(request);
+        var iter: dbus.DBusMessageIter = undefined;
+        dbus.dbus_message_iter_init_append(request, &iter);
+        try appendString(&iter, service.ptr);
+        const reply = dbus.dbus_connection_send_with_reply_and_block(conn, request, call_timeout_ms, null) orelse return error.MenuOwnerUnavailable;
+        defer dbus.dbus_message_unref(reply);
+        if (dbus.dbus_message_has_signature(reply, "s") == 0 or dbus.dbus_message_iter_init(reply, &iter) == 0) return error.MenuOwnerUnavailable;
+        const name = readString(&iter) orelse return error.MenuOwnerUnavailable;
+        if (name.len == 0 or name.len >= self.owner.len or name[0] != ':') return error.MenuOwnerUnavailable;
+        @memcpy(self.owner[0..name.len], name);
+        self.owner_len = name.len;
+        var storage: [512]u8 = undefined;
+        const rule = try std.fmt.bufPrintSentinel(&storage, "type='signal',sender='{s}',path='{s}',interface='com.canonical.dbusmenu'", .{ name, path }, 0);
+        try addMatch(conn, rule);
+        const ownership = try std.fmt.bufPrintSentinel(&storage, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{s}'", .{service}, 0);
+        try addMatch(conn, ownership);
+        return self;
+    }
+
+    /// Borrow the exact unique destination, never a replacement well-known owner.
+    pub fn destination(self: *const Watch) [:0]const u8 {
+        return self.owner[0..self.owner_len :0];
+    }
+
+    /// Own the subscription only while a menu is visible.
+    pub fn deinit(self: *Watch) void {
+        close(self.connection);
+    }
+
+    /// Nonblocking bounded signal drain. Overflow or owner loss dismisses safely.
+    pub fn advance(self: *const Watch) enum { none, refresh, lost } {
+        if (dbus.dbus_connection_read_write(self.connection, 0) == 0) return .lost;
+        var changed = false;
+        for (0..64) |_| {
+            const message = dbus.dbus_connection_pop_message(self.connection) orelse return if (changed) .refresh else .none;
+            defer dbus.dbus_message_unref(message);
+            if (dbus.dbus_message_is_signal(message, dbus.DBUS_INTERFACE_DBUS, "NameOwnerChanged") != 0 and dbus.dbus_message_has_sender(message, dbus.DBUS_SERVICE_DBUS) != 0) return .lost;
+            if (dbus.dbus_message_has_sender(message, self.destination().ptr) == 0 or dbus.dbus_message_has_path(message, &self.path) == 0) continue;
+            if (dbus.dbus_message_is_signal(message, "com.canonical.dbusmenu", "LayoutUpdated") != 0 or dbus.dbus_message_is_signal(message, "com.canonical.dbusmenu", "ItemsPropertiesUpdated") != 0) changed = true;
+        }
+        return .lost;
+    }
+};
+
+fn addMatch(conn: *dbus.DBusConnection, rule: [:0]const u8) !void {
+    const message = dbus.dbus_message_new_method_call(dbus.DBUS_SERVICE_DBUS, dbus.DBUS_PATH_DBUS, dbus.DBUS_INTERFACE_DBUS, "AddMatch") orelse return error.OutOfMemory;
+    defer dbus.dbus_message_unref(message);
+    var iter: dbus.DBusMessageIter = undefined;
+    dbus.dbus_message_iter_init_append(message, &iter);
+    try appendString(&iter, rule.ptr);
+    const reply = dbus.dbus_connection_send_with_reply_and_block(conn, message, call_timeout_ms, null) orelse return error.MenuSubscriptionUnavailable;
+    defer dbus.dbus_message_unref(reply);
+    if (dbus.dbus_message_has_signature(reply, "") == 0) return error.MenuSubscriptionUnavailable;
 }
 
 fn validateDestination(service: [:0]const u8, path: [:0]const u8) !void {
@@ -164,6 +273,7 @@ fn parseLayout(menu: *Menu, reply: *dbus.DBusMessage) !void {
         dbus.dbus_message_has_signature(reply, "u(ia{sv}av)") == 0) return;
     var root: dbus.DBusMessageIter = undefined;
     if (dbus.dbus_message_iter_init(reply, &root) == 0) return;
+    dbus.dbus_message_iter_get_basic(&root, &menu.revision);
     if (dbus.dbus_message_iter_next(&root) == 0) return;
     var layout: dbus.DBusMessageIter = undefined;
     dbus.dbus_message_iter_recurse(&root, &layout);
@@ -179,8 +289,9 @@ fn parseLayout(menu: *Menu, reply: *dbus.DBusMessage) !void {
         var item: dbus.DBusMessageIter = undefined;
         dbus.dbus_message_iter_recurse(&children, &item);
         if (try parseRow(&item)) |row| try menu.append(row);
-        if (dbus.dbus_message_iter_next(&children) == 0) break;
+        if (dbus.dbus_message_iter_next(&children) == 0) return;
     }
+    if (dbus.dbus_message_iter_get_arg_type(&children) == dbus.DBUS_TYPE_VARIANT) return error.MenuChildLimit;
 }
 
 const Property = enum { label, enabled, visible, @"children-display", type };
@@ -235,7 +346,7 @@ fn applyProperty(row: *Row, property: Property, value: *dbus.DBusMessageIter) bo
         },
         .type => {
             const kind = readString(value) orelse return false;
-            if (std.mem.eql(u8, kind, "separator")) return false;
+            if (std.mem.eql(u8, kind, "separator")) row.separator = true;
         },
         .enabled, .visible => {
             if (dbus.dbus_message_iter_get_arg_type(value) != dbus.DBUS_TYPE_BOOLEAN)
@@ -392,7 +503,7 @@ test "malformed action attributes cannot default to an enabled visible row" {
     try std.testing.expectEqual(@as(i32, 9), menu.rows[0].id);
 }
 
-test "incomplete row structs and labelled separators never become actions" {
+test "incomplete row structs rejected and separators remain non-actions" {
     const reply = try layoutTest(0, &.{
         .{ .id = 7, .properties = &.{test_label}, .omit_children = true },
         .{ .id = 8, .properties = &.{
@@ -404,8 +515,10 @@ test "incomplete row structs and labelled separators never become actions" {
     defer dbus.dbus_message_unref(reply);
     var menu: Menu = .{};
     try parseLayout(&menu, reply);
-    try std.testing.expectEqual(@as(usize, 1), menu.count);
-    try std.testing.expectEqual(@as(i32, 9), menu.rows[0].id);
+    try std.testing.expectEqual(@as(usize, 2), menu.count);
+    try std.testing.expectEqual(@as(i32, 8), menu.rows[0].id);
+    try std.testing.expect(menu.rows[0].separator and !menu.rows[0].enabled);
+    try std.testing.expectEqual(@as(i32, 9), menu.rows[1].id);
 }
 
 test "oversized property list cannot hide an explicit disabled flag" {
@@ -451,24 +564,25 @@ test "recognized duplicate properties are refused and exact property bound is ad
     try std.testing.expect(!menu.rows[0].enabled);
 }
 
-test "row and scan limits retain only the bounded prefix" {
+test "late menu actions are retained and excessive menus refuse explicitly" {
     var rows: [child_capacity + 1]TestRow = undefined;
-    for (&rows, 0..) |*row, i| {
-        row.* = .{ .id = @intCast(i + 1), .properties = &.{test_label} };
-    }
-    const full = try layoutTest(0, &rows);
-    defer dbus.dbus_message_unref(full);
+    for (&rows, 0..) |*row, i| row.* = .{ .id = @intCast(i + 1), .properties = &.{test_label} };
+    rows[29].properties = &.{.{ .key = "label", .value = .{ .string = "Quit" } }};
+    const late = try layoutTest(0, rows[0..30]);
+    defer dbus.dbus_message_unref(late);
     var menu: Menu = .{};
-    try parseLayout(&menu, full);
-    try std.testing.expectEqual(capacity, menu.count);
-    try std.testing.expectEqual(@as(i32, capacity), menu.rows[capacity - 1].id);
-
+    try parseLayout(&menu, late);
+    try std.testing.expectEqual(@as(usize, 30), menu.count);
+    try std.testing.expectEqualStrings("Quit", menu.rows[29].text());
+    const full = try layoutTest(0, rows[0 .. capacity + 1]);
+    defer dbus.dbus_message_unref(full);
+    menu = .{};
+    try std.testing.expectError(error.MenuRowLimit, parseLayout(&menu, full));
     for (rows[0..child_capacity]) |*row| row.properties = &.{};
     const beyond = try layoutTest(0, &rows);
     defer dbus.dbus_message_unref(beyond);
     menu = .{};
-    try parseLayout(&menu, beyond);
-    try std.testing.expectEqual(@as(usize, 0), menu.count);
+    try std.testing.expectError(error.MenuChildLimit, parseLayout(&menu, beyond));
 }
 
 test "invalid destinations refuse before acquiring a bus connection" {

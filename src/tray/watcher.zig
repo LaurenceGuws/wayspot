@@ -17,7 +17,7 @@ const properties_interface: [*:0]const u8 = "org.freedesktop.DBus.Properties";
 const introspect_interface: [*:0]const u8 = "org.freedesktop.DBus.Introspectable";
 
 /// Unique DBus owner + item service/path. Never retain unbounded external text.
-const Item = struct {
+pub const Item = struct {
     service: [max_name:0]u8 = @splat(0),
     length: u8 = 0,
     path: [max_path:0]u8 = @splat(0),
@@ -44,13 +44,16 @@ const Item = struct {
         return result;
     }
 
-    fn serviceName(self: *const Item) [:0]const u8 {
+    /// Validated registered service name.
+    pub fn serviceName(self: *const Item) [:0]const u8 {
         return self.service[0..self.length :0];
     }
-    fn pathName(self: *const Item) [:0]const u8 {
+    /// Validated registered object path.
+    pub fn pathName(self: *const Item) [:0]const u8 {
         return self.path[0..self.path_length :0];
     }
-    fn senderName(self: *const Item) [:0]const u8 {
+    /// Authenticated unique bus owner of the registration.
+    pub fn senderName(self: *const Item) [:0]const u8 {
         return self.owner[0..self.owner_length :0];
     }
     fn identifier(self: *const Item, output: *[max_name + max_path + 1:0]u8) [:0]const u8 {
@@ -115,6 +118,9 @@ const State = struct {
 pub const Watcher = struct {
     connection: ?*dbus.DBusConnection = null,
     state: State = .{},
+    observe_items: bool = false,
+    revision: u64 = 0,
+    membership: u64 = 0,
 
     /// Acquires both watcher names and the authenticated owner-change subscription.
     pub fn open(self: *Watcher) !void {
@@ -130,6 +136,12 @@ pub const Watcher = struct {
         // Startup failure closes this connection and releases any acquired names.
         try ownName(conn, fd_name);
         try subscribeOwnerChanges(conn);
+        if (self.observe_items) {
+            try subscribe(conn, "type='signal',interface='org.kde.StatusNotifierItem'");
+            try subscribe(conn, "type='signal',interface='org.freedesktop.StatusNotifierItem'");
+            try subscribe(conn, "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.kde.StatusNotifierItem'");
+            try subscribe(conn, "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.StatusNotifierItem'");
+        }
     }
 
     /// Retires the private connection and its entire registration snapshot.
@@ -140,6 +152,8 @@ pub const Watcher = struct {
             self.connection = null;
         }
         self.state = .{};
+        self.revision +%= 1;
+        self.membership +%= 1;
     }
 
     /// Borrows the poll descriptor, or -1 when the watcher is closed.
@@ -154,6 +168,11 @@ pub const Watcher = struct {
     /// Returns the current admitted registration count.
     pub fn count(self: *const Watcher) usize {
         return self.state.count;
+    }
+
+    /// Borrows the authenticated registrations until the next watcher turn.
+    pub fn registrations(self: *const Watcher) []const Item {
+        return self.state.items[0..self.state.count];
     }
 
     /// Pumps at most 64 messages; true requests another immediate turn.
@@ -171,6 +190,10 @@ pub const Watcher = struct {
     fn dispatch(self: *Watcher, message: *dbus.DBusMessage) !void {
         if (dbus.dbus_message_is_signal(message, dbus.DBUS_INTERFACE_DBUS, "NameOwnerChanged") != 0)
             return self.ownerChanged(message);
+        if (self.observe_items and dbus.dbus_message_get_type(message) == dbus.DBUS_MESSAGE_TYPE_SIGNAL) {
+            self.itemChanged(message);
+            return;
+        }
         if (dbus.dbus_message_get_type(message) != dbus.DBUS_MESSAGE_TYPE_METHOD_CALL or
             dbus.dbus_message_has_path(message, watcher_path) == 0) return;
         if (dbus.dbus_message_has_interface(message, properties_interface) != 0) {
@@ -212,6 +235,28 @@ pub const Watcher = struct {
         );
     }
 
+    fn itemChanged(self: *Watcher, message: *dbus.DBusMessage) void {
+        const member = dbus.dbus_message_get_member(message) orelse return;
+        const name = std.mem.span(member);
+        const item_signal = dbus.dbus_message_has_interface(message, "org.kde.StatusNotifierItem") != 0 or
+            dbus.dbus_message_has_interface(message, "org.freedesktop.StatusNotifierItem") != 0;
+        if (item_signal) {
+            if (!std.mem.eql(u8, name, "NewIcon") and !std.mem.eql(u8, name, "NewStatus") and !std.mem.eql(u8, name, "NewTitle") and !std.mem.eql(u8, name, "NewAttentionIcon") and !std.mem.eql(u8, name, "NewOverlayIcon")) return;
+        } else {
+            if (dbus.dbus_message_is_signal(message, properties_interface, "PropertiesChanged") == 0 or dbus.dbus_message_has_signature(message, "sa{sv}as") == 0) return;
+            var iter: dbus.DBusMessageIter = undefined;
+            if (dbus.dbus_message_iter_init(message, &iter) == 0) return;
+            const iface = stringArg(&iter);
+            if (!std.mem.eql(u8, iface, "org.kde.StatusNotifierItem") and !std.mem.eql(u8, iface, "org.freedesktop.StatusNotifierItem")) return;
+        }
+        for (self.registrations()) |*item| {
+            if (dbus.dbus_message_has_sender(message, item.senderName().ptr) != 0 and dbus.dbus_message_has_path(message, item.pathName().ptr) != 0) {
+                self.revision +%= 1;
+                return;
+            }
+        }
+    }
+
     fn ownerChanged(self: *Watcher, message: *dbus.DBusMessage) !void {
         // A directed signal can bypass the match rule. Authenticate the bus
         // daemon's sender and object path before trusting an ownership event.
@@ -232,6 +277,8 @@ pub const Watcher = struct {
         for (0..max_items) |_| {
             var removed: Item = undefined;
             if (!self.state.unregister(name, previous_owner, &removed)) break;
+            self.revision +%= 1;
+            self.membership +%= 1;
             try self.signalItem("StatusNotifierItemUnregistered", &removed);
         }
     }
@@ -250,7 +297,11 @@ pub const Watcher = struct {
             return self.invalidArgs(message);
         const item = self.state.register(candidate) catch return self.invalidArgs(message);
         try self.replyEmpty(message);
-        if (item) |value| try self.signalItem("StatusNotifierItemRegistered", value);
+        if (item) |value| {
+            self.revision +%= 1;
+            self.membership +%= 1;
+            try self.signalItem("StatusNotifierItemRegistered", value);
+        }
     }
 
     fn propertyCall(self: *Watcher, message: *dbus.DBusMessage) !void {
@@ -477,6 +528,10 @@ fn stringArg(iter: *dbus.DBusMessageIter) []const u8 {
 }
 
 fn subscribeOwnerChanges(conn: *dbus.DBusConnection) !void {
+    try subscribe(conn, "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'");
+}
+
+fn subscribe(conn: *dbus.DBusConnection, rule: [*:0]const u8) !void {
     // The translated DBusError is opaque. Use an acknowledged AddMatch call
     // rather than relying on the unchecked convenience call with a null error.
     const request = dbus.dbus_message_new_method_call(
@@ -488,11 +543,7 @@ fn subscribeOwnerChanges(conn: *dbus.DBusConnection) !void {
     defer dbus.dbus_message_unref(request);
     var iter: dbus.DBusMessageIter = undefined;
     dbus.dbus_message_iter_init_append(request, &iter);
-    try appendString(
-        &iter,
-        "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus'," ++
-            "interface='org.freedesktop.DBus',member='NameOwnerChanged'",
-    );
+    try appendString(&iter, rule);
     const reply = dbus.dbus_connection_send_with_reply_and_block(conn, request, 150, null) orelse
         return error.TrayOwnerSubscriptionFailed;
     defer dbus.dbus_message_unref(reply);

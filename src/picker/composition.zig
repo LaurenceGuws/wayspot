@@ -3,6 +3,7 @@ const std = @import("std");
 const render = @import("wattle_render");
 const wattle = @import("wattle_ui");
 const shell = @import("../shell_composition.zig");
+const admission = @import("../shell_admission.zig");
 const geometry = @import("geometry.zig");
 const default_source = @embedFile("picker.lua");
 
@@ -11,8 +12,8 @@ pub fn compile(source: []const u8) !geometry.Layout {
     var config: shell.ShellConfig = undefined;
     const wrapped = try std.fmt.allocPrint(std.testing.allocator, "local role=(function()\n{s}\nend)()\nreturn Shell{{picker=role}}", .{source});
     defer std.testing.allocator.free(wrapped);
-    const vm = shell.shell_load(wrapped.ptr, wrapped.len, &config) orelse return error.PickerCompositionRefused;
-    defer shell.shell_close(vm);
+    const vm = admission.load(std.testing.allocator, wrapped, &config) catch return error.PickerCompositionRefused;
+    defer admission.close(std.testing.allocator, vm);
     if (config.count != 0 or config.has_picker == 0) return error.PickerTemplateCount;
     return fromTemplate(&config.picker);
 }

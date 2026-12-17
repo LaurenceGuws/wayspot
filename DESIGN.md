@@ -526,3 +526,124 @@ or persistent app/icon index is introduced. Malformed configuration fails
 before capability admission; panel-local failures retire that owner, not the
 resident, until explicit restart. The shared display is retired on wire
 failure rather than replaying operations.
+
+Named shell properties admit a dense bounded signed integer plan with native
+generation-wide current values. Bindings resolve to immutable numeric slots
+at admission; text is formatted only when the value changes. A native
+adjustment saturates in widened arithmetic and is exclusive with a Lua
+callback or desktop action. Output occurrences copy presentation geometry,
+not the property's state. A changed value invalidates only panels that
+subscribe, and equal values create no damage. Native picker visibility is
+observed from the resident lifecycle, not a loopback command or new timer.
+
+Repeat expands reusable component factories once inside protected admission.
+Every potential node uses its stable key and bounded native slot; the full
+maximum tree validates layout before live admission. A dense integer predicate
+selects visible membership, propagating hidden ancestors. Reflow uses the same
+native geometry path as admission, omits hidden siblings and gaps, and cancels
+pending presses on structural changes. Only visible label bindings subscribe
+(including clock ownership); structural dependencies remain watched while
+hidden. No runtime component allocation or factory invocation is introduced.
+
+### Native window records
+
+Shell Windows uses Snowman's authored command watch (one bounded nonblocking
+seqpacket under the existing display session; same UID and peer PID as the
+Wayland socket). Only enabled plans allocate the watch. The existing navigator
+decoder and verified focus action own window semantics; the shell does not
+invent a second parser or a compositor fallback. Native record identity is the
+observed incarnation plus exact numeric ID; slot positions are bounded layout
+only. Validate each entire snapshot before any replacement; compare visible
+identity and caption before damage, cancel stale presses, retain no hidden
+record beyond the admitted maximum prefix. Initial timeout is finite; after
+admission sleep on fd readiness only. The optional provider fails closed and
+retains other capabilities, without retry. No external helper or Lua runtime.
+
+### Joined workspace records
+
+Workspaces and Windows share the same optional authenticated Snowman desktop
+watch, with one typed decode when workspace fields are requested; ordinary
+picker discovery retains its prior narrow decode type. Human-owned ordinary and
+managed workspace records use numeric ID ordering; agent-owned records are
+excluded. A panel resolves active style against the joined enabled monitor
+name/logical output and presented workspace ID, not pointer focus; mapped
+occupancy supplies the secondary style. Compare visible record identity and
+effective color per panel before invalidation. Same immutable incarnation
+guards both focus operations. Workspace selection verifies the exact
+workspace/output receipt and does not require an application to receive input.
+No generalized provider machinery or independent workspace polling.
+
+### Bounded fit and fill layout
+
+A non-root panel container can fit its visible children structurally, and
+any non-root panel component can fill either axis. Fixed integer extents
+remain exact, including the role root and native picker/banner plans. Measure
+subtree minimums in reverse preorder with visible children only; reserve
+padding and gaps, use sum on main axis and max on cross axis. Fixed extents
+that cannot contain the maximum admitted tree refuse admission. Fill starts
+from the native minimum and adds equal shares of remaining main-axis pixels
+with stable first-sibling remainder; on the cross axis it consumes inner
+extent. Fit takes its subtree's minimum, including fill descendants'
+minimums, avoiding sizing cycles. An empty fit retains the component minimum
+and padding. The bounded top-down pass writes one rectangle array for paint
+and input. Reflow uses fixed stack arrays, only on changed membership;
+no retained interpreter, additional subscription or text-metrics cache.
+Flexible outer role dimensions are deferred.
+
+### Bounded intrinsic text width
+
+Non-root panel text leaves may fit width with a required numeric max_width.
+Admission measures the maximum tree using caps, not current captions; the
+actual measured pass can only reduce those extents. Wattle's existing
+frame painter measures the same UTF-8 string and density used for drawing;
+ceil the shaped logical advance and add horizontal insets, clamp to the
+24-pixel minimum and admitted cap. Oversized text is canvas-clipped, never
+allowed to exceed the maximum tree. No second font, new cache, provider,
+timer, helper or runtime Lua. Only visible fitted leaves are measured when
+a damaged frame is actually painted; fixed/fill text does not acquire
+measurement work. Stage the measured rectangles for that paint, commit them
+to input only on Surface.draw's presented result, and cancel old presses
+if geometry differs. Height remains fixed/fill, with no wrapping,
+ellipsis or dynamic role dimensions introduced.
+
+### Native tray collection
+
+The resident's sole StatusNotifierWatcher authenticates registrations and
+matching item metadata signals. Its monotonic membership and metadata
+revisions drive a bounded shared Feed only when a panel admits TrayItems.
+The transient worker copies authenticated registrations and fetches the
+existing SNI properties from the unique owner; cancellation and a completion
+eventfd fence asynchronous delivery. Stale results are discarded. Membership
+loss immediately clears old targets; metadata changes disarm input while a
+fresh snapshot is pending. No periodic scan and no competing watcher. Empty
+and passive records do not allocate visible slots; unchanged metadata does
+not repaint. The existing picker icon preparation is shared, with bounded
+per-output texture ownership and scale/retirement handling. Actual native
+panel rects plus the presented revision fence left/middle/right activation.
+Existing picker presentation and menu protocol remain unchanged. No X11 or
+generic provider framework.
+
+### Complete bounded tray menus
+
+The shared D-BusMenu owner separates the 128 admitted row / 256 raw child
+resource ceilings from the 12-row shared menu viewport. Excess layouts fail
+explicitly, never silently expose just a prefix; scrolling and keyboard
+navigation reach the tail. Separators remain non-actions. AboutToShow
+prepares root and submenu before GetLayout (legacy exporters may omit it).
+One private connection subscribes to exact unique-owner/path menu signals
+only while open; the resident and standalone poll sets borrow its fd.
+LayoutUpdated and ItemsPropertiesUpdated refetch the current level, with a
+presentation fence before changed choices are actionable. Each activation
+revalidates the current level and stable ID against the displayed layout;
+owner loss retires the subscription. No periodic menu scan or hidden worker.
+Panel and picker share the bounded viewport model. The panel has one
+transient XDG popup (layer-shell get_popup) parented to the exact existing
+panel surface and anchored to its presented tray rectangle. Placement and
+constraint adjustment belong to the compositor; the panel registry lease
+also owns this child without raising the two independent picker/banner
+lease limit. Popup graphics and authenticated menu subscription exist only
+while open. Signal-driven resizing uses XDG reposition, with changed geometry
+and stale mouse press fenced until the new configure is painted. The initial
+non-grabbing popup is pointer-only and does not register keyboard or IME
+eligibility. Pointer departure, parent retirement, tray revision and picker
+summon close it; no compositor grab/outside-click interception yet.

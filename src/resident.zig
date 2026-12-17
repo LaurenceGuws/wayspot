@@ -26,7 +26,11 @@ const PollSet = std.enums.EnumArray(enum {
     wallpaper,
     display,
     panel_clock,
+    panel_desktop,
+    panel_tray,
+    panel_menu,
     tray_worker,
+    menu_watch,
     clipboard_worker,
 }, posix.pollfd);
 
@@ -78,7 +82,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     } else null;
     defer if (generation) |*g| g.close();
     if (generation) |*g| {
-        if ((g.picker_plan != null and !config.picker) or (g.notification_plan != null and !config.notifications)) return error.ShellRoleDisabled;
+        if ((g.picker_plan != null and !config.picker) or (g.notification_plan != null and !config.notifications) or (g.tray_limit != 0 and !config.tray)) return error.ShellRoleDisabled;
         std.log.info("shell generation admitted panels={d} picker={} notification={} lua_bytes={d}", .{ g.panels.len, g.picker_plan != null, g.notification_plan != null, g.liveBytes() });
     }
     const picker_layout = if (generation) |*g| g.picker_plan orelse @import("picker/geometry.zig").Layout{} else @import("picker/geometry.zig").Layout{};
@@ -89,7 +93,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     defer control.deinit();
     var ui_owner: UiOwner = .{ .env = init.environ_map };
     const panels_configured = if (generation) |g| g.panels.len != 0 else false;
-    var panel_host: ?PanelHost = if (panels_configured) PanelHost.init(&ui_owner, init) catch |err| blk: {
+    var panel_host: ?PanelHost = if (panels_configured) PanelHost.init(&ui_owner, init, &generation.?, now(init.io)) catch |err| blk: {
         std.log.err("shell panels unavailable until resident restart: {t}", .{err});
         break :blk null;
     } else null;
@@ -105,7 +109,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     var wallpaper: ?Wallpaper = if (config.wallpaper) |root| try Wallpaper.init(init, root) else null;
     defer if (wallpaper) |*service| service.deinit();
     if (wallpaper) |*service| try service.reserveStandalone(&identity);
-    var tray: ?Watcher = if (config.tray) .{} else null;
+    var tray: ?Watcher = if (config.tray) .{ .observe_items = if (panel_host) |*host| host.trayFd() >= 0 else false } else null;
     defer if (tray) |*service| service.close();
     if (tray) |*service| try service.open();
     var clipboard: Clipboard.Resident = .{};
@@ -153,6 +157,12 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 };
             }
         }
+        if (tray) |*service| if (panel_host) |*host| {
+            host.syncTray(service) catch |err| {
+                std.log.err("shell tray reconciliation failed until resident restart: {t}", .{err});
+                retirePanels(&panel_host, &generation);
+            };
+        };
         const command = if (control_ready or due(control.deadline, tick)) try control.advance(tick) else null;
         control_ready = false;
         if (command) |action| {
@@ -185,7 +195,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                     } else control.reject(error.WallpaperDisabled);
                 },
                 .status => {
-                    var buffer: [640]u8 = undefined;
+                    var buffer: [1024]u8 = undefined;
                     var writer: std.Io.Writer = .fixed(&buffer);
                     try std.json.Stringify.value(.{
                         .schema = "wayspot-resident/v1",
@@ -204,7 +214,14 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         .native_ui_users = ui_owner.native_users,
                         .panel_registry = ui_owner.panel_registry,
                         .shell_panels = if (panel_host) |*host| host.count() else 0,
+                        .shell_presentations = if (panel_host) |*host| host.presentations() else 0,
                         .shell_panel_state = if (!panels_configured) "disabled" else if (panel_host != null) "active" else "failed",
+                        .shell_window_state = if (panel_host) |*host| if (host.window_enabled) host.desktop_state else "disabled" else "disabled",
+                        .shell_window_count = if (panel_host) |*host| host.windowCount() else 0,
+                        .shell_workspace_state = if (panel_host) |*host| if (host.workspace_enabled) host.desktop_state else "disabled" else "disabled",
+                        .shell_workspace_count = if (panel_host) |*host| host.workspaceCount() else 0,
+                        .shell_tray_state = if (panel_host) |*host| host.trayState() else "disabled",
+                        .shell_tray_count = if (panel_host) |*host| host.trayCount() else 0,
                         .shell_lua_bytes = if (generation) |*g| g.liveBytes() else 0,
                     }, .{}, &writer);
                     try writer.writeByte('\n');
@@ -239,7 +256,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         }
         var panel_summon = false;
         if (panel_host) |*host| {
-            panel_summon = host.tick(&generation.?) catch |err| blk: {
+            panel_summon = host.tick(&generation.?, current != null, now(init.io)) catch |err| blk: {
                 std.log.err("shell panels failed until resident restart: {t}", .{err});
                 retirePanels(&panel_host, &generation);
                 break :blk false;
@@ -269,6 +286,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         if (tray_retry) |end| shorten(&timeout, end -| time);
         if (control.deadline) |end| shorten(&timeout, end -| time);
         if (current) |session| shorten(&timeout, session.view.waitTimeout());
+        if (panel_host) |*host| if (host.desktopDeadline()) |end| shorten(&timeout, end -| time);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
@@ -278,8 +296,12 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
             .display = pollFd(ui_owner.nativeFd()),
             .panel_clock = pollFd(if (panel_host) |*host| host.clockFd() else -1),
+            .panel_desktop = pollFd(if (panel_host) |*host| host.desktopFd() else -1),
+            .panel_menu = pollFd(if (panel_host) |*host| host.menuFd() else -1),
+            .panel_tray = pollFd(if (panel_host) |*host| host.trayFd() else -1),
             .clipboard_worker = pollFd(if (current) |session| session.state.clipboardFd() else -1),
             .tray_worker = pollFd(if (current) |session| session.view.tray_wake_fd else -1),
+            .menu_watch = pollFd(if (current) |session| session.view.menuFd() else -1),
         });
         const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;
         if (ready == 0) continue;
@@ -298,12 +320,22 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             if (notifications) |*service| service.displayLost();
             retirePanels(&panel_host, &generation);
         };
+        if (panel_host) |*host| if (fds.get(.panel_desktop).revents != 0) {
+            host.desktopReady(fds.get(.panel_desktop).revents) catch |err| {
+                std.log.err("shell desktop reconciliation failed until resident restart: {t}", .{err});
+                retirePanels(&panel_host, &generation);
+            };
+        };
         if (panel_host) |*host| if (fds.get(.panel_clock).revents != 0) {
             host.clockReady() catch |err| {
                 std.log.err("shell panel clock failed until resident restart: {t}", .{err});
                 retirePanels(&panel_host, &generation);
             };
         };
+        if (fds.get(.panel_tray).revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
+            std.log.warn("panel tray completion descriptor failed", .{});
+            retirePanels(&panel_host, &generation);
+        }
         if (fds.get(.tray_worker).revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
             std.log.warn("picker tray wake descriptor failed", .{});
             closePicker(&current, .dismiss);

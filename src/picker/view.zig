@@ -15,7 +15,7 @@ const text_engine = @import("wattle_text");
 const visual = @import("wattle_text_visual");
 const composition = @import("wattle_ui_composition");
 const editor = @import("wattle_ui_editor");
-const codec = @import("wattle_image");
+const tray_icon = @import("../tray/icon.zig");
 const Canvas = render.Canvas;
 const Menu = wattle.Menu;
 const UiOwner = @import("../ui/owner.zig");
@@ -101,6 +101,8 @@ pub const Native = struct {
     tray_snapshot: tray.Snapshot = .{},
     tray_textures: [tray.capacity]?render.Texture = @splat(null),
     menu: ?OpenMenu = null,
+    menu_watch: ?tray_menu.Watch = null,
+    menu_repaint_pending: bool = false,
     pressed_row: ?usize = null,
 
     /// Acquires the shared display and a tray completion eventfd.
@@ -156,24 +158,27 @@ pub const Native = struct {
         };
         return switch (key) {
             xkb.XKB_KEY_Escape => if (native.menu != null) blk: {
-                native.menu = null;
+                native.closeMenu();
                 break :blk .redraw;
             } else .escape,
             xkb.XKB_KEY_BackSpace => if (native.menu != null) blk: {
-                native.menu = null;
+                native.closeMenu();
                 break :blk .redraw;
             } else .backspace,
             xkb.XKB_KEY_Tab, xkb.XKB_KEY_ISO_Left_Tab => blk: {
-                native.menu = null;
+                native.closeMenu();
                 break :blk .tab;
             },
-            xkb.XKB_KEY_Up => if (native.menu) |*menu| (if (menu.widget.move(.up)) .redraw else .ignored) else .up,
-            xkb.XKB_KEY_Down => if (native.menu) |*menu| (if (menu.widget.move(.down)) .redraw else .ignored) else .down,
-            xkb.XKB_KEY_Return, xkb.XKB_KEY_KP_Enter => if (native.menu) |*menu| (if (menu.widget.selected()) |index| native.clickMenu(index) else .ignored) else .enter,
+            xkb.XKB_KEY_Up => if (native.menu) |*menu| (if (menu.move(.up)) .redraw else .ignored) else .up,
+            xkb.XKB_KEY_Down => if (native.menu) |*menu| (if (menu.move(.down)) .redraw else .ignored) else .down,
+            xkb.XKB_KEY_Return, xkb.XKB_KEY_KP_Enter => if (native.menu) |*menu| (if (menu.widget.selected()) |index| native.clickMenu(menu.offset + index) else .ignored) else .enter,
             else => .ignored,
         };
     }
     fn closeMenu(native: *Native) void {
+        if (native.menu_watch) |*watch| watch.deinit();
+        native.menu_watch = null;
+        native.menu_repaint_pending = false;
         if (native.menu == null) return;
         native.menu = null;
         // Menu pixels are view-owned, even when the model refuses an edit.
@@ -219,9 +224,9 @@ pub const Native = struct {
             if (native.menu) |*menu| {
                 if (menu.widget.at(x, y)) |index| {
                     if (button == button_left)
-                        break :blk native.clickMenu(index);
+                        break :blk native.clickMenu(menu.offset + index);
                 }
-                native.menu = null;
+                native.closeMenu();
                 break :blk .redraw;
             }
             if (native.layout.trayAt(x, y, native.tray_snapshot.count)) |index| {
@@ -258,7 +263,8 @@ pub const Native = struct {
     fn scrollAction(native: *Native, rows: i8) picker.Event {
         native.pressed_row = null;
         native.pressed_control = null;
-        return if (native.menu != null) .ignored else .{ .scroll = rows };
+        if (native.menu) |*menu| return if (menu.scroll(rows)) .redraw else .ignored;
+        return .{ .scroll = rows };
     }
 
     /// Replaces the frame with the current terminated query.
@@ -267,6 +273,7 @@ pub const Native = struct {
         surface.invalidate();
         const result = try surface.draw(PaintContext{ .view = native, .frame = frame }, paintShm);
         if (result == .presented) {
+            native.menu_repaint_pending = false;
             if (!native.first_attach) {
                 native.first_attach = true;
                 std.log.info("native picker first attach", .{});
@@ -623,7 +630,7 @@ pub const Native = struct {
     // A running worker owns the eventfd wake. Reconsider the refresh time as
     // soon as it finishes, including when no new snapshot was available.
     fn timerDeadline(native: *const Native) u64 {
-        if (native.tray_worker == null) {
+        if (native.tray_worker == null and native.menu == null) {
             if (native.tray_next_refresh) |next| return @min(native.clock_deadline, next);
         }
         return native.clock_deadline;
@@ -657,6 +664,7 @@ pub const Native = struct {
             batch.count = 1;
             return;
         }
+        native.refreshOpenMenu();
         if (display.input.count == 0) {
             const repeated = try display.input.advanceRepeat(std.Io.Clock.awake.now(native.io));
             std.debug.assert(!repeated or display.input.count == 1);
@@ -679,7 +687,7 @@ pub const Native = struct {
             native.clock_deadline = now +| clockTimeout();
             surface.invalidate();
         }
-        if (native.tray_worker == null) {
+        if (native.tray_worker == null and native.menu == null) {
             if (native.tray_next_refresh) |next| {
                 if (now >= next) native.startTrayFetch();
             }
@@ -700,6 +708,7 @@ pub const Native = struct {
                 .{ .fd = native.tray_wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = native.stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = native.clipboardFd(), .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = native.menuFd(), .events = std.posix.POLL.IN, .revents = 0 },
             };
             const ready = try std.posix.poll(&fds, @intCast(native.waitTimeout()));
             if (ready == 0) continue;
@@ -954,7 +963,7 @@ pub const Native = struct {
     }
 
     fn clearTray(native: *Native) void {
-        native.menu = null;
+        native.closeMenu();
         native.destroyTrayTextures();
         native.tray_snapshot.deinit(std.heap.page_allocator);
     }
@@ -972,70 +981,26 @@ pub const Native = struct {
         }
     }
 
-    fn prepareIcon(native: *Native, source: render.PixelView) !render.Texture {
-        // Bound retained resources by the actual physical icon size, not
-        // by the decoded PNG dimensions. No hidden global image cache.
-        const side: u32 = @max(1, @as(u32, @intFromFloat(@round(pixels.icon_size * native.canvas_scale))));
-        if (side > max_icon_side) return error.IconScaleTooLarge;
-        const bytes = try native.allocator.alloc(u8, @as(usize, side) * side * 4);
-        defer native.allocator.free(bytes);
-        const extent: render.Extent = .{ .width = side, .height = side };
-        try render.resizeRgba(source, bytes, extent, side * 4, bytes.len);
-        return native.renderer.?.createTexture(try render.PixelView.init(bytes, .{ .extent = extent, .stride_bytes = side * 4, .max_bytes = bytes.len, .format = .rgba8 }));
+    fn iconContext(native: *Native) tray_icon.Context {
+        return .{
+            .allocator = native.allocator,
+            .renderer = native.renderer.?,
+            .io = native.io,
+            .home = native.home,
+            .side = @max(1, @as(u32, @intFromFloat(@round(pixels.icon_size * native.canvas_scale)))),
+        };
     }
 
     fn preparePng(native: *Native, bytes: []const u8) !render.Texture {
-        var decoded = try codec.decode(native.allocator, .png, bytes, .{
-            .max_encoded_bytes = image.encoded_capacity,
-            .max_side = image.side_capacity,
-            .max_pixels = image.side_capacity * image.side_capacity,
-            .max_output_bytes = image.side_capacity * image.side_capacity * 4,
-            .max_allocated_bytes = 32 * 1024 * 1024,
-            .max_chunks = 4096,
-        });
-        defer decoded.deinit();
-        return native.prepareIcon(try render.PixelView.init(decoded.pixels, .{
-            .extent = .{ .width = decoded.width, .height = decoded.height },
-            .stride_bytes = decoded.width * 4,
-            .max_bytes = decoded.pixels.len,
-            .format = .rgba8,
-        }));
+        const ctx = native.iconContext();
+        if (ctx.side > max_icon_side) return error.IconScaleTooLarge;
+        return ctx.preparePng(bytes);
     }
 
     fn makeTrayTexture(native: *Native, entry: *const tray.Entry) !?render.Texture {
-        if (entry.pixels) |raw| {
-            // The host owns native numeric ARGB words, not RGBA byte
-            // order. Preserve straight alpha without mutating its snapshot.
-            if (entry.width == 0 or entry.height == 0 or entry.width > 128 or entry.height > 128 or raw.len != @as(usize, entry.width) * entry.height) return error.InvalidTrayPixels;
-            const rgba = try native.allocator.alloc(u8, raw.len * 4);
-            defer native.allocator.free(rgba);
-            for (raw, 0..) |word, index| {
-                rgba[index * 4 ..][0..4].* = .{ @truncate(word >> 16), @truncate(word >> 8), @truncate(word), @truncate(word >> 24) };
-            }
-            return try native.prepareIcon(try render.PixelView.init(rgba, .{
-                .extent = .{ .width = entry.width, .height = entry.height },
-                .stride_bytes = @as(usize, entry.width) * 4,
-                .max_bytes = rgba.len,
-                .format = .rgba8,
-            }));
-        }
-        // A named icon is an external XDG fact, resolved fresh as before.
-        if (entry.iconText().len == 0) return null;
-        var candidates: icon_path.Paths = .{ .home = native.home, .icon = entry.iconText() };
-        while (try candidates.next()) |filename| {
-            const bytes = image.readRegular(native.io, native.allocator, filename, 128 * 1024 - 1) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            defer native.allocator.free(bytes);
-            if (image.inspect(bytes) != null) continue;
-            const texture = native.preparePng(bytes) catch |err| switch (err) {
-                error.InvalidImage, error.UnsupportedFormat, error.LimitExceeded => continue,
-                else => return err,
-            };
-            return texture;
-        }
-        return null;
+        const ctx = native.iconContext();
+        if (ctx.side > max_icon_side) return error.IconScaleTooLarge;
+        return ctx.makeTrayTexture(entry);
     }
 
     /// The clock and tray borrow one toolbar-local drawing region. Their
@@ -1077,32 +1042,53 @@ pub const Native = struct {
 
     // The picker owns the exact SNI item and parsed protocol rows. A
     // replacement of either closes the menu and its navigation together.
-    const OpenMenu = struct {
-        item: usize,
-        data: tray_menu.Menu,
-        widget: Menu,
+    const OpenMenu = @import("../tray/viewport.zig").Viewport;
 
-        fn init(item: usize, data: tray_menu.Menu, bar: render.Rect) OpenMenu {
-            std.debug.assert(data.count <= tray_menu.capacity);
-            return .{
-                .item = item,
-                .data = data,
-                // zig-audit: acknowledge catch_unreachable
-                // reason: Fixed positive width/pitch, count bounded by tray_menu.capacity.
-                .widget = Menu.init(.{ .x = bar.x + 390, .y = bar.y + 34, .width = 306, .height = 27 * @as(u32, @intCast(data.count)) }, 27) catch unreachable,
-            };
+    /// Borrow the menu signal descriptor while the popup is open.
+    pub fn menuFd(native: *const Native) i32 {
+        return if (native.menu_watch) |watch| watch.fd else -1;
+    }
+
+    fn refreshOpenMenu(native: *Native) void {
+        const watch = if (native.menu_watch) |*w| w else return;
+        switch (watch.advance()) {
+            .none => {},
+            .lost => native.closeMenu(),
+            .refresh => {
+                const menu = if (native.menu) |*m| m else return;
+                const item = &native.tray_snapshot.entries[menu.item];
+                const next = tray_menu.refresh(watch.destination(), item.menuPath(), menu.data.parent) catch |err| blk: {
+                    std.log.warn("menu refresh failed: {t}", .{err});
+                    break :blk null;
+                };
+                if (next) |data| {
+                    if (!menu.data.same(&data)) {
+                        native.menu = OpenMenu.init(menu.item, data, native.layout.toolbar);
+                        native.menu_repaint_pending = true;
+                        if (native.native_surface) |surface| surface.invalidate();
+                    }
+                } else native.closeMenu();
+            },
         }
-    };
+    }
 
     /// Prefer a real DBusMenu on right click or menu-only items; otherwise
     /// call the SNI item's own ContextMenu/Activate method.
     fn openTray(native: *Native, index: usize, button: u8, x: f32, y: f32) picker.Event {
         const item = &native.tray_snapshot.entries[index];
         if ((button == button_right or item.item_is_menu) and item.menu_len > 0) {
-            if (tray_menu.fetch(item.serviceName(), item.menuPath(), 0) catch null) |menu| {
-                native.menu = OpenMenu.init(index, menu, native.layout.toolbar);
-                return .redraw;
-            }
+            if (tray_menu.Watch.init(item.serviceName(), item.menuPath())) |value| {
+                var watch = value;
+                if (tray_menu.fetch(watch.destination(), item.menuPath(), 0) catch |err| blk: {
+                    std.log.warn("tray menu fetch failed: {t}", .{err});
+                    break :blk null;
+                }) |menu| {
+                    native.menu_watch = watch;
+                    native.menu = OpenMenu.init(index, menu, native.layout.toolbar);
+                    return .redraw;
+                }
+                watch.deinit();
+            } else |err| std.log.warn("tray menu subscription failed: {t}", .{err});
         }
         native.trayClick(index, button, x, y);
         return .ignored;
@@ -1112,23 +1098,36 @@ pub const Native = struct {
         const menu = if (native.menu) |*value| value else return .ignored;
         // The widget chooses a row; only the protocol owner authorizes an
         // enabled action and knows its stable external menu ID.
-        if (index >= menu.data.count or !menu.data.rows[index].enabled) return .ignored;
+        if (native.menu_repaint_pending or index >= menu.data.count or !menu.data.rows[index].enabled) return .ignored;
         const row = &menu.data.rows[index];
         const item = &native.tray_snapshot.entries[menu.item];
+        const watch = if (native.menu_watch) |*w| w else return .ignored;
+        const current = tray_menu.refresh(watch.destination(), item.menuPath(), menu.data.parent) catch |err| blk: {
+            std.log.warn("tray menu revalidation failed: {t}", .{err});
+            break :blk null;
+        } orelse {
+            native.closeMenu();
+            return .redraw;
+        };
+        if (!menu.data.same(&current)) {
+            native.menu = OpenMenu.init(menu.item, current, native.layout.toolbar);
+            native.menu_repaint_pending = true;
+            return .redraw;
+        }
         if (row.submenu) {
             // Navigation failure cannot authorize the parent's Event action.
             // Keep the current parent available for retry or dismissal.
-            const submenu = tray_menu.fetch(item.serviceName(), item.menuPath(), row.id) catch |err| {
+            const submenu = tray_menu.fetch(watch.destination(), item.menuPath(), row.id) catch |err| {
                 std.log.warn("tray submenu fetch failed: {s}", .{@errorName(err)});
                 return .ignored;
             } orelse return .ignored;
             native.menu = OpenMenu.init(menu.item, submenu, native.layout.toolbar);
             return .redraw;
         }
-        tray_menu.click(item.serviceName(), item.menuPath(), row.id) catch |err| {
+        tray_menu.click(watch.destination(), item.menuPath(), row.id) catch |err| {
             std.log.warn("tray menu action failed: {s}", .{@errorName(err)});
         };
-        native.menu = null;
+        native.closeMenu();
         return .redraw;
     }
 
@@ -1136,8 +1135,8 @@ pub const Native = struct {
         const menu = if (native.menu) |*value| value else return;
         const panel = try root.child(menu.widget.layout.bounds);
         const painter = native.text orelse return error.TextNotInitialized;
-        for (menu.data.rows[0..menu.data.count], 0..) |*row, index| {
-            try menu.widget.drawRow(panel, painter, index, .{ .label = row.text(), .enabled = row.enabled, .submenu = row.submenu });
+        for (menu.data.rows[menu.offset..][0..menu.widget.layout.count()], 0..) |*row, index| {
+            try menu.widget.drawRow(panel, painter, index, .{ .label = if (row.separator) "────────" else row.text(), .enabled = row.enabled, .submenu = row.submenu });
         }
     }
 
@@ -1438,6 +1437,8 @@ test "single window metadata stays quiet" {
 test "native key events expose the window finder mode toggle" {
     var native: Native = undefined;
     native.menu = null;
+    native.menu_watch = null;
+    native.native_surface = null;
     const event: Input.Event = .{ .surface = .display, .value = .{ .key = .{ .code = 15, .symbol = xkb.XKB_KEY_Tab, .pressed = true, .repeatable = false, .modifiers = .{} } } };
     try std.testing.expectEqual(picker.Event.tab, try native.translateShm(event));
 }
@@ -1717,7 +1718,7 @@ test "canvas menu matches direct drawing for root, disabled and nested rows at m
         .{ .count = 0, .hovered = null },
         .{ .count = 1, .hovered = 0 },
         .{ .count = 3, .hovered = 1 },
-        .{ .count = tray_menu.capacity, .hovered = 10 },
+        .{ .count = Native.OpenMenu.viewport_rows, .hovered = 10 },
     };
     const logical: shm.Extent = .{ .width = pixels.window_width, .height = pixels.window_height };
     for ([_]u32{ 120, 150, 180, 192, 210, 240 }) |scale| {
@@ -2022,7 +2023,8 @@ test "tray fetch failure retains the prior snapshot but successful empty fetch r
     try std.testing.expect(native.tray_worker == null and native.tray_worker_snapshot == null);
     try std.testing.expectEqual(@as(usize, 1), native.tray_snapshot.count);
     try std.testing.expect(native.menu != null);
-    try std.testing.expectEqual(@as(u64, 7_000), native.timerDeadline());
+    // An open menu owns its own signal descriptor; periodic tray fetch must not dismiss it.
+    try std.testing.expectEqual(@as(u64, 60_000), native.timerDeadline());
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
     native.clock_deadline = 5_000;
     try std.testing.expectEqual(@as(u64, 5_000), native.timerDeadline());
@@ -2232,4 +2234,22 @@ test "compiled picker geometry moves row, tray, clipboard and query anchor toget
     const shifted = try layout.query.caret(painter, "abc");
     try std.testing.expectEqual(original.x - 4, shifted.x);
     try std.testing.expectEqual(original.y - 8, shifted.y);
+}
+
+test "bounded tray viewport reaches every late row by keyboard and scroll" {
+    var data: tray_menu.Menu = .{ .count = 30 };
+    for (data.rows[0..data.count], 0..) |*row, i| row.* = .{ .id = @intCast(i + 1) };
+    var view = Native.OpenMenu.init(0, data, pixels.toolbar);
+    try std.testing.expectEqual(@as(usize, 12), view.widget.layout.count());
+    for (0..30) |_| try std.testing.expect(view.move(.down));
+    try std.testing.expectEqual(@as(usize, 18), view.offset);
+    try std.testing.expectEqual(@as(usize, 29), view.offset + view.widget.selected().?);
+    for (0..29) |_| try std.testing.expect(view.move(.up));
+    try std.testing.expectEqual(@as(usize, 0), view.offset);
+    try std.testing.expectEqual(@as(usize, 0), view.widget.selected().?);
+    try std.testing.expect(view.scroll(127));
+    try std.testing.expectEqual(@as(usize, 18), view.offset);
+    try std.testing.expect(view.scroll(-128));
+    try std.testing.expectEqual(@as(usize, 0), view.offset);
+    try std.testing.expect(!view.scroll(-1));
 }

@@ -96,7 +96,7 @@ pub const Event = struct {
 };
 const Seat = struct { global: u32, object: wl.Seat, caps: wl.Seat.Capability = .{} };
 /// One target per visible role and output panel.
-pub const max_targets = 34;
+pub const max_targets = 35;
 const Target = struct { id: wire.ObjectId, keyboard: bool };
 const Repeat = struct { code: u32, deadline: std.Io.Timestamp, interval: std.Io.Duration };
 const Masks = struct { depressed: u32 = 0, latched: u32 = 0, locked: u32 = 0, group: u32 = 0 };

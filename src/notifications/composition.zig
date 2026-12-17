@@ -4,6 +4,7 @@ const std = @import("std");
 const render = @import("wattle_render");
 const native_ui = @import("wattle_ui");
 const shell = @import("../shell_composition.zig");
+const admission = @import("../shell_admission.zig");
 const history = @import("history.zig");
 
 /// Logical notification extent, shared by admission and rendering.
@@ -41,8 +42,8 @@ pub const Plan = struct {
         var config: shell.ShellConfig = undefined;
         const wrapped = try std.fmt.allocPrint(std.testing.allocator, "local role=(function()\n{s}\nend)()\nreturn Shell{{notification=role}}", .{source});
         defer std.testing.allocator.free(wrapped);
-        const vm = shell.shell_load(wrapped.ptr, wrapped.len, &config) orelse return error.NotificationCompositionRefused;
-        defer shell.shell_close(vm);
+        const vm = admission.load(std.testing.allocator, wrapped, &config) catch return error.NotificationCompositionRefused;
+        defer admission.close(std.testing.allocator, vm);
         if (config.count != 0 or config.has_notification == 0) return error.NotificationTemplateCount;
         return fromTemplate(&config.notification);
     }

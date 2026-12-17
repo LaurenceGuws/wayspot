@@ -121,8 +121,8 @@ fn menuRow(children: *Iter, id: i32, label: [*:0]const u8, enabled: bool, submen
     try close(children, &variant);
 }
 
-fn menuLayout(iter: *Iter, parent: i32) !void {
-    try put(iter, dbus.DBUS_TYPE_UINT32, @as(u32, 1));
+fn menuLayout(iter: *Iter, parent: i32, state: *const State) !void {
+    try put(iter, dbus.DBUS_TYPE_UINT32, state.revision);
     var root = try open(iter, dbus.DBUS_TYPE_STRUCT, null);
     errdefer dbus.dbus_message_iter_abandon_container_if_open(iter, &root);
     try put(&root, dbus.DBUS_TYPE_INT32, parent);
@@ -131,7 +131,12 @@ fn menuLayout(iter: *Iter, parent: i32) !void {
     try close(&root, &dict);
     var children = try open(&root, dbus.DBUS_TYPE_ARRAY, "v");
     errdefer dbus.dbus_message_iter_abandon_container_if_open(&root, &children);
-    if (parent == 0) {
+    if (parent == 0 and state.long_menu and state.prepared) {
+        if (!state.compact) {
+            for (0..29) |i| try menuRow(&children, @as(i32, @intCast(i)) + 100, "Advertised action", true, false);
+        }
+        try menuRow(&children, 99, "Quit", true, false);
+    } else if (parent == 0) {
         try menuRow(&children, 7, "Open Canary", true, false);
         try menuRow(&children, 8, "Disabled", false, false);
         try menuRow(&children, 9, "More", true, true);
@@ -164,6 +169,10 @@ const Action = enum { Activate, SecondaryActivate, ContextMenu, Menu };
 const State = struct {
     io: std.Io,
     has_menu: bool,
+    long_menu: bool = false,
+    prepared: bool = false,
+    compact: bool = false,
+    revision: u32 = 1,
     compositor: ?wl.Compositor = null,
     shm: ?wl.Shm = null,
     shell: ?xdg.WmBase = null,
@@ -284,17 +293,34 @@ fn respond(state: *State, bus: *Bus, message: *Message) !void {
         const x = readInt(&input);
         if (dbus.dbus_message_iter_next(&input) == 0) return error.DbusArguments;
         try state.action(kind, x, readInt(&input), 0);
+    } else if (state.has_menu and equal(path, menu_path) and matches(message, menu_iface, "AboutToShow", "i")) {
+        if (dbus.dbus_message_iter_init(message, &input) == 0) return error.DbusArguments;
+        const parent = readInt(&input);
+        state.prepared = true;
+        try put(&output, dbus.DBUS_TYPE_BOOLEAN, @as(dbus.dbus_bool_t, 1));
+        try state.emit("{{\"event\":\"prepare\",\"parent\":{d}}}", .{parent});
+    } else if (state.long_menu and equal(path, menu_path) and matches(message, "org.wayspot.TestFixture", "Compact", "")) {
+        state.compact = true;
+        state.revision += 1;
+        const signal = dbus.dbus_message_new_signal(menu_path, menu_iface, "LayoutUpdated") orelse return error.OutOfMemory;
+        defer dbus.dbus_message_unref(signal);
+        var args: Iter = undefined;
+        dbus.dbus_message_iter_init_append(signal, &args);
+        try put(&args, dbus.DBUS_TYPE_UINT32, state.revision);
+        try put(&args, dbus.DBUS_TYPE_INT32, @as(i32, 0));
+        try send(bus, signal);
+        try state.emit("{{\"event\":\"compact\"}}", .{});
     } else if (state.has_menu and equal(path, menu_path) and matches(message, menu_iface, "GetLayout", "iias")) {
         if (dbus.dbus_message_iter_init(message, &input) == 0) return error.DbusArguments;
         const parent = readInt(&input);
         if (parent != 0 and parent != 9) return error.UnexpectedMenuParent;
-        try menuLayout(&output, parent);
+        try menuLayout(&output, parent, state);
         try state.emit("{{\"event\":\"layout\",\"parent\":{d}}}", .{parent});
     } else if (state.has_menu and equal(path, menu_path) and matches(message, menu_iface, "Event", "isvu")) {
         if (dbus.dbus_message_iter_init(message, &input) == 0) return error.DbusArguments;
         const id = readInt(&input);
         if (dbus.dbus_message_iter_next(&input) == 0) return error.DbusArguments;
-        if ((id != 7 and id != 10) or !equal(readString(&input), "clicked")) return error.UnexpectedMenuAction;
+        if ((id != 7 and id != 10 and !(state.long_menu and id == 99)) or !equal(readString(&input), "clicked")) return error.UnexpectedMenuAction;
         try state.action(.Menu, 0, 0, id);
     } else {
         const failure = dbus.dbus_message_new_error(message, "org.freedesktop.DBus.Error.UnknownMethod", "Unsupported canary method") orelse return error.OutOfMemory;
@@ -319,7 +345,7 @@ fn register(bus: *Bus) !void {
 /// Run only inside an explicitly provisioned private fixture.
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 2 or (!std.mem.eql(u8, args[1], "menu") and !std.mem.eql(u8, args[1], "context"))) return error.UsageCanaryMenuOrContext;
+    if (args.len != 2 or (!std.mem.eql(u8, args[1], "menu") and !std.mem.eql(u8, args[1], "context") and !std.mem.eql(u8, args[1], "long"))) return error.UsageCanaryMenuOrContext;
     const env = init.environ_map;
     const runtime = env.get("XDG_RUNTIME_DIR") orelse return error.PrivateRuntimeRequired;
     const expected = env.get("WAYSPOT_CANARY_RUNTIME") orelse return error.PrivateRuntimeRequired;
@@ -327,7 +353,7 @@ pub fn main(init: std.process.Init) !void {
     const parent = std.fs.path.dirname(runtime) orelse return error.PrivateRuntimeRequired;
     const address = try std.fmt.allocPrint(init.arena.allocator(), "unix:path={s}/bus", .{parent});
     if (!std.mem.eql(u8, env.get("DBUS_SESSION_BUS_ADDRESS") orelse "", address)) return error.PrivateBusRequired;
-    var state: State = .{ .io = init.io, .has_menu = std.mem.eql(u8, args[1], "menu") };
+    var state: State = .{ .io = init.io, .has_menu = !std.mem.eql(u8, args[1], "context"), .long_menu = std.mem.eql(u8, args[1], "long") };
     var conn = try Connection.connect(init.gpa, init.io, env);
     defer conn.deinit();
     const s = &conn.session;

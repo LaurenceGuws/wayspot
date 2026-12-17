@@ -1,6 +1,6 @@
 //! Native Wayland layer lifetimes and release-fenced CPU presentation.
 //! No renderer, toolkit, compositor CLI, timer or thread belongs here.
-//! One native connection can own a picker, a banner, and per-output panels.
+//! One native connection can own a picker, a banner, per-output panels and one panel popup.
 //! Its caller drives the fd and retires it when all leases close.
 const std = @import("std");
 const linux = std.os.linux;
@@ -9,19 +9,21 @@ const ObjectId = @import("wayland-wire").ObjectId;
 const present = @import("wayland-present");
 const wl = @import("wayland-protocols").wl;
 const zwlr = @import("wayland-protocols").zwlr;
+const xdg = @import("wayland-protocols").xdg;
 const wp = @import("wayland-protocols").wp;
 const Allocator = std.mem.Allocator;
 /// Input owner shared by native graphical roles.
 pub const Input = @import("input.zig");
 
 /// Native layer role determines slot and input policy.
-pub const Role = enum { picker, notification, panel };
+pub const Role = enum { picker, notification, tray_popup, panel };
 /// Maximum total buffers per role, including busy stale shapes.
 pub const max_buffers: usize = 3;
-/// Two transient graphical roles independent of panel registry slots.
+/// Independent picker and notification leases; panel popup borrows its parent lease.
 pub const max_legacy_roles: usize = 2;
-/// One panel per admitted output and two transient roles.
-pub const max_surfaces: usize = max_outputs + max_legacy_roles;
+const panel_popup_slots: usize = 1;
+/// One panel per admitted output and three transient roles.
+pub const max_surfaces: usize = max_outputs + max_legacy_roles + panel_popup_slots;
 comptime {
     std.debug.assert(max_surfaces == Input.max_targets);
 }
@@ -94,11 +96,13 @@ pub const Display = struct {
     allocator: Allocator,
     conn: Connection,
     compositor: ?wl.Compositor = null,
+    wm_base: ?xdg.WmBase = null,
+    popup_reposition: bool = false,
     manager: ?zwlr.LayerShellV1 = null,
     shm: ?*present.Shm = null,
     viewporter: ?wp.Viewporter = null,
     fractional_manager: ?wp.FractionalScaleManagerV1 = null,
-    globals: [5]?u32 = @splat(null),
+    globals: [6]?u32 = @splat(null),
     outputs: [max_outputs]?Output = @splat(null),
     input: Input = .{},
     discovery_done: bool = false,
@@ -227,6 +231,11 @@ pub const Display = struct {
             self.compositor = try registry.bind(session, global.name, wl.Compositor, @min(global.version, 6));
             self.globals[0] = global.name;
             self.input.cursor.compositor = self.compositor;
+        } else if (std.mem.eql(u8, global.interface, "xdg_wm_base") and self.wm_base == null) {
+            self.wm_base = try registry.bind(session, global.name, xdg.WmBase, @min(global.version, 3));
+            self.globals[5] = global.name;
+            self.popup_reposition = global.version >= 3;
+            try conn.setListener(self.wm_base.?, self, onWmBase);
         } else if (std.mem.eql(u8, global.interface, "wl_shm") and self.shm == null) {
             const object = try registry.bind(session, global.name, wl.Shm, 1);
             self.shm = try .create(self.allocator, conn, object);
@@ -263,6 +272,12 @@ pub const Display = struct {
                 return;
             }
             return error.NativeOutputLimit;
+        }
+    }
+
+    fn onWmBase(_: *Display, conn: *Connection, base: xdg.WmBase, event: xdg.WmBase.Event) !void {
+        switch (event) {
+            .ping => |ping| try base.pong(&conn.session, ping.serial),
         }
     }
 
@@ -326,6 +341,10 @@ pub const Surface = struct {
     fractional: ?wp.FractionalScaleV1 = null,
     surface: ?wl.Surface = null,
     layer: ?zwlr.LayerSurfaceV1 = null,
+    xdg_surface: ?xdg.Surface = null,
+    popup: ?xdg.Popup = null,
+    pending_popup_extent: ?Extent = null,
+    popup_token: u32 = 0,
     pool: ?*present.BufferPool = null,
     presenter: ?*present.Presenter = null,
     dirty: bool = true,
@@ -337,16 +356,28 @@ pub const Surface = struct {
     /// must be a currently bound object on this connection. The heap address
     /// stays stable for protocol callback lifetime.
     pub fn create(display: *Display, role: Role, requested: Extent, output: ?wl.Output) !*Surface {
+        if (role == .tray_popup) return error.NativePopupParentRequired;
+        return createRole(display, role, requested, output, null);
+    }
+
+    /// Make an XDG popup parented to an exact existing layer surface.
+    pub fn createPopup(parent: *Surface, requested: Extent, anchor: [4]i32) !*Surface {
+        if (parent.role != .panel or parent.closed or parent.display.wm_base == null) return error.NativePopupUnavailable;
+        return createRole(parent.display, .tray_popup, requested, null, .{ .parent = parent, .anchor = anchor });
+    }
+
+    const PopupParent = struct { parent: *Surface, anchor: [4]i32 };
+    fn createRole(display: *Display, role: Role, requested: Extent, output: ?wl.Output, popup_parent: ?PopupParent) !*Surface {
         try requested.validate();
         if (display.status() != .ready) return error.NativeDisplayNotReady;
         const target_index = if (output) |target| display.outputIndex(target) orelse return error.NativeOutputUnknown else null;
         if (display.surfaces >= max_surfaces) return error.NativeSurfaceLimit;
         // Preserve the singleton pair's original admission limit independent of panels.
-        if (role != .panel and display.occupied[0] != null and display.occupied[1] != null) return error.NativeSurfaceLimit;
-        const slot = if (role == .panel) max_legacy_roles + (target_index orelse return error.NativeOutputRequired) else @backingInt(role);
+        if (role != .panel and role != .tray_popup and display.occupied[0] != null and display.occupied[1] != null) return error.NativeSurfaceLimit;
+        const slot = if (role == .panel) max_legacy_roles + panel_popup_slots + (target_index orelse return error.NativeOutputRequired) else @backingInt(role);
         if (display.occupied[slot] != null) return error.NativeRoleAlreadyOwned;
         const self = try display.allocator.create(Surface);
-        self.* = .{ .display = display, .role = role, .slot = slot, .target_global = if (role == .panel) display.outputs[target_index.?].?.global else null, .requested = requested };
+        self.* = .{ .display = display, .role = role, .slot = slot, .target_global = if (role == .panel) display.outputs[target_index.?].?.global else if (popup_parent) |p| p.parent.target_global else null, .requested = requested };
         display.surfaces += 1;
         display.occupied[slot] = self;
         errdefer {
@@ -359,6 +390,8 @@ pub const Surface = struct {
         const session = &conn.session;
         const surface = try display.compositor.?.createSurface(session);
         self.surface = surface;
+        // A non-grabbing panel popup is pointer-only. Do not claim the
+        // picker's keyboard or text-input state merely by mapping it.
         display.input.register(slot, surface, role == .picker);
         try conn.setListener(surface, self, onSurface);
         // Fractional scaling is a pair: never request fractional hints when
@@ -370,10 +403,26 @@ pub const Surface = struct {
         }
         self.pool = try .create(display.allocator, conn, display.shm.?, .{ .max_buffers = max_buffers });
         self.presenter = try .create(display.allocator, conn, surface);
+        if (popup_parent) |p| {
+            const base = display.wm_base.?;
+            const positioner = try popupPositioner(display, requested, p.anchor);
+            const xs = try base.getXdgSurface(session, surface);
+            self.xdg_surface = xs;
+            try conn.setListener(xs, self, onXdgSurface);
+            const popup = try xs.getPopup(session, null, positioner);
+            self.popup = popup;
+            try conn.setListener(popup, self, onPopup);
+            try p.parent.layer.?.getPopup(session, popup);
+            try positioner.destroy(session);
+            try surface.commit(session);
+            try display.flush();
+            return self;
+        }
         const layer = try display.manager.?.getLayerSurface(session, surface, output, if (role == .picker) .overlay else .top, switch (role) {
             .picker => "wayspot-picker",
             .notification => "wayspot-notification",
             .panel => "wayspot-shell-panel",
+            .tray_popup => return error.NativePopupParentRequired,
         });
         self.layer = layer;
         try conn.setListener(layer, self, onLayer);
@@ -382,6 +431,7 @@ pub const Surface = struct {
             .picker => .{},
             .notification => .{ .top = true, .right = true },
             .panel => .{ .top = true },
+            .tray_popup => return error.NativePopupParentRequired,
         });
         try layer.setExclusiveZone(session, if (role == .panel) @intCast(requested.height) else -1);
         try layer.setKeyboardInteractivity(session, if (role == .picker) .exclusive else .none);
@@ -389,6 +439,66 @@ pub const Surface = struct {
         try surface.commit(session);
         try display.flush();
         return self;
+    }
+
+    fn popupPositioner(display: *Display, requested: Extent, anchor: [4]i32) !xdg.Positioner {
+        const session = &display.conn.session;
+        const positioner = try display.wm_base.?.createPositioner(session);
+        errdefer positioner.destroy(session) catch {
+            display.failed = true;
+        };
+        try positioner.setSize(session, @intCast(requested.width), @intCast(requested.height));
+        try positioner.setAnchorRect(session, anchor[0], anchor[1], anchor[2], anchor[3]);
+        try positioner.setAnchor(session, .bottom);
+        try positioner.setGravity(session, .bottom);
+        try positioner.setConstraintAdjustment(session, .{ .slide_x = true, .flip_y = true, .slide_y = true });
+        return positioner;
+    }
+
+    /// Resize an existing compositor-positioned popup; gate input until the new configure is painted.
+    pub fn resizePopup(self: *Surface, requested: Extent, anchor: [4]i32) !void {
+        try requested.validate();
+        if (!self.display.popup_reposition or self.closed) return error.NativePopupRepositionUnavailable;
+        const popup = self.popup orelse return error.NativePopupParentRequired;
+        const session = &self.display.conn.session;
+        errdefer self.display.failed = true;
+        const positioner = try popupPositioner(self.display, requested, anchor);
+        self.popup_token +%= 1;
+        try popup.reposition(session, positioner, self.popup_token);
+        try positioner.destroy(session);
+        self.extent = null;
+        self.pending_popup_extent = null;
+        self.dirty = true;
+        self.requested = requested;
+        try self.display.flush();
+    }
+
+    fn onPopup(self: *Surface, conn: *Connection, _: xdg.Popup, event: xdg.Popup.Event) !void {
+        switch (event) {
+            .configure => |cfg| {
+                const size: Extent = .{ .width = std.math.cast(u32, cfg.width) orelse return error.InvalidSurfaceExtent, .height = std.math.cast(u32, cfg.height) orelse return error.InvalidSurfaceExtent };
+                try size.validate();
+                self.pending_popup_extent = size;
+            },
+            .popup_done => {
+                self.closed = true;
+                try self.display.input.forget(conn, self.slot);
+            },
+            else => {},
+        }
+    }
+
+    fn onXdgSurface(self: *Surface, conn: *Connection, xs: xdg.Surface, event: xdg.Surface.Event) !void {
+        switch (event) {
+            .configure => |cfg| {
+                try xs.ackConfigure(&conn.session, cfg.serial);
+                if (self.pending_popup_extent) |size| {
+                    if (!std.meta.eql(size, self.requested)) return;
+                    if (self.extent == null or !std.meta.eql(self.extent.?, size)) self.dirty = true;
+                    self.extent = size;
+                }
+            },
+        }
     }
 
     fn onLayer(self: *Surface, conn: *Connection, layer: zwlr.LayerSurfaceV1, event: zwlr.LayerSurfaceV1.Event) !void {
@@ -555,6 +665,18 @@ pub const Surface = struct {
             display.failed = true;
         };
         if (self.presenter) |presenter| presenter.destroy();
+        if (self.popup) |popup| {
+            retireListener(conn, popup.id);
+            popup.destroy(&conn.session) catch {
+                display.failed = true;
+            };
+        }
+        if (self.xdg_surface) |xs| {
+            retireListener(conn, xs.id);
+            xs.destroy(&conn.session) catch {
+                display.failed = true;
+            };
+        }
         if (self.layer) |layer| {
             retireListener(conn, layer.id);
             layer.destroy(&conn.session) catch {

@@ -120,7 +120,7 @@ scope:
       purpose: retain StatusNotifierWatcher D-Bus registration ownership
       resident_process: true
       interface: KDE and freedesktop StatusNotifierWatcher; D-BusMenu actions
-      presentation: icons and menus only in the existing picker toolbar
+      presentation: icons and complete bounded scrollable menus in the existing picker toolbar; optional native shell tray icon cells and bounded pointer-only XDG menu popups
       persistent_derived_state: false
 
   resident:
@@ -131,6 +131,12 @@ scope:
     lifecycle: one sequential owner; individually enabled capabilities; no derived picker state while hidden
     graphical_lifetime: one native Wayland UI connection, independent transient surface leases and optional panel registry; native Wattle picker/notification/wallpaper drawing; no SDL runtime or build dependency
     shell: opt-in startup-only bounded Wayland composition; exact/wildcard per-output panels, immutable native picker/banner plans, optional callback interpreter; native capabilities retain authority; failed panels require explicit restart
+    shell_workspaces: human-owned ordinary and managed workspaces; bounded numeric ID slots, per-output active and mapped occupancy colors, exact guarded native selection; shares the joined desktop watch with windows
+    shell_windows: opt-in native Snowman desktop watch; bounded focus-ordered mapped records; exact incarnation and ID focus; one shared nonblocking descriptor, no helper, retry or persistent index
+    shell_tray: opt-in bounded authenticated StatusNotifier registrations; one shared transient fetch and eventfd; native icon projection and unique-owner activation; shared bounded D-BusMenu viewport with one compositor-positioned pointer-only popup; no periodic scan
+    reactive_properties: up to 16 named bounded integers, generation-wide shared state, native adjustments and picker visibility, selective invalidation, no retained interpreter for callback-free plans
+    dynamic_composition: protected admission-only count-backed repeated factories and integer conditions, fixed maximum tree bounds, native visible layout, hidden input and label subscription retirement
+    flexible_layout: non-root panel fit containers and fill children; fixed root and role extents; maximum-tree admission, deterministic native minimum and remaining-space allocation; text leaves support width fit with explicit cap and existing Wattle frame measurement; presented rectangles fence input
     clipboard: optional dedicated watcher thread, no UI lease, readiness and failures exposed in clipboard_state
     external_effects: bounded tray fetch and clipboard history jobs; synchronous image and CLI/menu effects remain
     compatibility: standalone commands retained; competing owners refused
