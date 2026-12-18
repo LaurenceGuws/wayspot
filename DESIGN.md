@@ -626,7 +626,7 @@ generic provider framework.
 ### Complete bounded tray menus
 
 The shared D-BusMenu owner separates the 128 admitted row / 256 raw child
-resource ceilings from the 12-row shared menu viewport. Excess layouts fail
+resource ceilings from the content-sized shared menu viewport. The picker is bounded by its canvas and the panel popup by the output and SHM budget; only overflow scrolls. Separators are compact graphical lines. Excess layouts fail
 explicitly, never silently expose just a prefix; scrolling and keyboard
 navigation reach the tail. Separators remain non-actions. AboutToShow
 prepares root and submenu before GetLayout (legacy exporters may omit it).

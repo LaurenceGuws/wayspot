@@ -1499,7 +1499,7 @@ return Shell{panels={
     point(A, 30, 85)
     for _ in range(40):
         event("idle-source-axis", "synced")
-    click(A, 30, 380)
+    click(A, 30, 680)
     wait(lambda: path1.exists() and path1.read_text().startswith("MENU 99 clicked"), "late lazy Quit action")
     popup(B, path1)
     frame("tray-long-scaled", B, 100, 380, (30, 34, 44))

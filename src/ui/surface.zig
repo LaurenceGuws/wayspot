@@ -80,6 +80,10 @@ pub const Output = struct {
     scale: u32 = scale_unit,
     pending_scale: u32 = scale_unit,
     ready: bool = false,
+    mode: Extent = .{ .width = 0, .height = 0 },
+    pending_mode: Extent = .{ .width = 0, .height = 0 },
+    transform: wl.Output.Transform = .normal,
+    pending_transform: wl.Output.Transform = .normal,
     name_bytes: [96]u8 = undefined,
     name_len: usize = 0,
     /// Borrow the committed output name for exact selector matching.
@@ -292,6 +296,10 @@ pub const Display = struct {
         const i = self.outputIndex(object) orelse return;
         const output = &self.outputs[i].?;
         switch (event) {
+            .geometry => |hint| output.pending_transform = hint.transform,
+            .mode => |hint| if (hint.flags.current and hint.width > 0 and hint.height > 0) {
+                output.pending_mode = .{ .width = @intCast(hint.width), .height = @intCast(hint.height) };
+            },
             .scale => |hint| output.pending_scale = try integerScale(hint.factor),
             .name => |hint| {
                 if (hint.name.len == 0 or hint.name.len > output.name_bytes.len or !std.unicode.utf8ValidateSlice(hint.name)) return error.NativeOutputName;
@@ -300,6 +308,8 @@ pub const Display = struct {
             },
             .done => {
                 output.ready = true;
+                output.mode = output.pending_mode;
+                output.transform = output.pending_transform;
                 if (output.scale == output.pending_scale) return;
                 output.scale = output.pending_scale;
                 for (self.occupied) |item| if (item) |surface| {
@@ -439,6 +449,29 @@ pub const Surface = struct {
         try surface.commit(session);
         try display.flush();
         return self;
+    }
+
+    /// Available logical height below the top panel, bounded by the popup
+    /// SHM allocation policy. The compositor still owns final popup placement.
+    pub fn popupHeightLimit(self: *const Surface) ?u32 {
+        const global = self.target_global orelse return null;
+        for (self.display.outputs) |slot| {
+            const out = slot orelse continue;
+            if (out.global != global) continue;
+            const physical = switch (out.transform) {
+                .@"90", .@"270", .flipped_90, .flipped_270 => out.mode.width,
+                else => out.mode.height,
+            };
+            const logical = @as(u64, physical) * scale_unit / self.scale_120;
+            const available = logical -| (self.extent orelse self.requested).height;
+            const width_px = scaledPixels(306, self.scale_120) catch return null;
+            if (width_px > 4096) return null;
+            const max_px = @min(4096, max_buffer_bytes / (4 * width_px));
+            const max_logical = @as(u64, max_px) * scale_unit / self.scale_120;
+            const limit: u32 = @intCast(@min(available, @min(max_logical, 4096)));
+            return if (limit >= 27) limit else null;
+        }
+        return null;
     }
 
     fn popupPositioner(display: *Display, requested: Extent, anchor: [4]i32) !xdg.Positioner {

@@ -702,7 +702,7 @@ Left and middle click send standard activation methods. Right click, or an
 item that primarily represents a menu, opens its D-BusMenu inside the picker
 when available; otherwise Wayspot asks the application to show its context
 menu. The shared menu owner requests AboutToShow before fetching each opened
-parent, supports a 12-row scrolling/keyboard viewport over up to 128 admitted
+parent, sizes each menu to its contents and scrolls only when its available height is exceeded, over up to 128 admitted
 rows (256 raw children), and reports overflow instead of retaining a silent
 prefix. Separators and disabled items are non-actions; hidden rows are not
 presented. Open menus subscribe to the exact unique owner's layout and

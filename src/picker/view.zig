@@ -17,7 +17,6 @@ const composition = @import("wattle_ui_composition");
 const editor = @import("wattle_ui_editor");
 const tray_icon = @import("../tray/icon.zig");
 const Canvas = render.Canvas;
-const Menu = wattle.Menu;
 const UiOwner = @import("../ui/owner.zig");
 const tray = @import("../tray/host.zig");
 const tray_menu = @import("../tray/menu.zig");
@@ -171,7 +170,7 @@ pub const Native = struct {
             },
             xkb.XKB_KEY_Up => if (native.menu) |*menu| (if (menu.move(.up)) .redraw else .ignored) else .up,
             xkb.XKB_KEY_Down => if (native.menu) |*menu| (if (menu.move(.down)) .redraw else .ignored) else .down,
-            xkb.XKB_KEY_Return, xkb.XKB_KEY_KP_Enter => if (native.menu) |*menu| (if (menu.widget.selected()) |index| native.clickMenu(menu.offset + index) else .ignored) else .enter,
+            xkb.XKB_KEY_Return, xkb.XKB_KEY_KP_Enter => if (native.menu) |*menu| (if (menu.selected()) |index| native.clickMenu(menu.offset + index) else .ignored) else .enter,
             else => .ignored,
         };
     }
@@ -193,7 +192,7 @@ pub const Native = struct {
         return .{ .text = text };
     }
     fn motionAction(native: *Native, x: f32, y: f32) picker.Event {
-        if (native.menu) |*menu| return if (menu.widget.hover(x, y)) .redraw else .ignored;
+        if (native.menu) |*menu| return if (menu.hover(x, y)) .redraw else .ignored;
         return if (native.layout.results.at(x, y)) |row| .{ .hover = row } else .ignored;
     }
     fn clipControl(native: *const Native, x: f32, y: f32) ?picker.Event {
@@ -222,7 +221,7 @@ pub const Native = struct {
             native.pressed_row = null;
             native.pressed_control = null;
             if (native.menu) |*menu| {
-                if (menu.widget.at(x, y)) |index| {
+                if (menu.at(x, y)) |index| {
                     if (button == button_left)
                         break :blk native.clickMenu(menu.offset + index);
                 }
@@ -1133,11 +1132,8 @@ pub const Native = struct {
 
     fn drawMenu(native: *Native, root: Canvas) !void {
         const menu = if (native.menu) |*value| value else return;
-        const panel = try root.child(menu.widget.layout.bounds);
         const painter = native.text orelse return error.TextNotInitialized;
-        for (menu.data.rows[menu.offset..][0..menu.widget.layout.count()], 0..) |*row, index| {
-            try menu.widget.drawRow(panel, painter, index, .{ .label = if (row.separator) "────────" else row.text(), .enabled = row.enabled, .submenu = row.submenu });
-        }
+        try menu.draw(root, painter);
     }
 
     fn firstMissing(native: *const Native, frame: *const picker.Frame) !?u16 {
@@ -1523,15 +1519,15 @@ test "tray menu overlays only its bounded picker rectangle and remains navigable
     @memcpy(menu.rows[1].label[0..8], "Disabled");
     menu.count = 2;
     native.menu = Native.OpenMenu.init(0, menu, pixels.toolbar);
-    try std.testing.expectEqual(@as(?usize, 0), native.menu.?.widget.at(420, 45));
-    try std.testing.expectEqual(@as(?usize, 1), native.menu.?.widget.at(420, 74));
-    try std.testing.expectEqual(@as(?usize, null), native.menu.?.widget.at(300, 45));
-    try std.testing.expectEqual(@as(?usize, null), native.menu.?.widget.at(420, 120));
+    try std.testing.expectEqual(@as(?usize, 0), native.menu.?.at(420, 45));
+    try std.testing.expectEqual(@as(?usize, 1), native.menu.?.at(420, 74));
+    try std.testing.expectEqual(@as(?usize, null), native.menu.?.at(300, 45));
+    try std.testing.expectEqual(@as(?usize, null), native.menu.?.at(420, 120));
     try std.testing.expectEqual(picker.Event.redraw, native.motionAction(420, 45));
-    try std.testing.expectEqual(@as(?usize, 0), native.menu.?.widget.hovered);
+    try std.testing.expectEqual(@as(?usize, 0), native.menu.?.hovered);
     try std.testing.expectEqual(picker.Event.ignored, native.motionAction(420, 45));
     try std.testing.expectEqual(picker.Event.redraw, native.keyAction(xkb.XKB_KEY_Down));
-    try std.testing.expectEqual(@as(?usize, 1), native.menu.?.widget.hovered);
+    try std.testing.expectEqual(@as(?usize, 1), native.menu.?.hovered);
     // Disabled selections never reach external I/O, by either route.
     try std.testing.expectEqual(picker.Event.ignored, native.keyAction(xkb.XKB_KEY_Return));
     try std.testing.expectEqual(picker.Event.ignored, native.buttonDown(button_left, 420, 74));
@@ -1701,7 +1697,7 @@ test "canvas menu matches direct drawing for root, disabled and nested rows at m
                 }
             } else {
                 native.menu = Native.OpenMenu.init(0, data, pixels.toolbar);
-                native.menu.?.widget.hovered = hovered;
+                native.menu.?.hovered = hovered;
                 try native.drawMenu(root);
             }
             try drawing.end();
@@ -1718,7 +1714,7 @@ test "canvas menu matches direct drawing for root, disabled and nested rows at m
         .{ .count = 0, .hovered = null },
         .{ .count = 1, .hovered = 0 },
         .{ .count = 3, .hovered = 1 },
-        .{ .count = Native.OpenMenu.viewport_rows, .hovered = 10 },
+        .{ .count = 17, .hovered = 10 },
     };
     const logical: shm.Extent = .{ .width = pixels.window_width, .height = pixels.window_height };
     for ([_]u32{ 120, 150, 180, 192, 210, 240 }) |scale| {
@@ -1750,7 +1746,7 @@ test "open menu owns its exact tray identity and clears navigation on replacemen
     rows.rows[1] = .{ .id = 8, .enabled = false };
     native.menu = Native.OpenMenu.init(1, rows, pixels.toolbar);
     try std.testing.expectEqual(picker.Event.redraw, native.motionAction(420, 77));
-    try std.testing.expectEqual(@as(?usize, 1), native.menu.?.widget.hovered);
+    try std.testing.expectEqual(@as(?usize, 1), native.menu.?.hovered);
     try std.testing.expectEqual(picker.Event.ignored, native.scrollAction(1));
     try std.testing.expectEqual(picker.Event.redraw, native.buttonDown(button_left, 300, 100));
     try std.testing.expect(native.menu == null);
@@ -1759,9 +1755,9 @@ test "open menu owns its exact tray identity and clears navigation on replacemen
     rows.rows[0].id = 10;
     native.menu = Native.OpenMenu.init(2, rows, pixels.toolbar);
     try std.testing.expectEqual(@as(usize, 2), native.menu.?.item);
-    try std.testing.expectEqual(@as(?usize, null), native.menu.?.widget.hovered);
-    try std.testing.expectEqual(@as(?usize, 0), native.menu.?.widget.selected());
-    try std.testing.expectEqual(@as(?usize, null), native.menu.?.widget.at(420, 77));
+    try std.testing.expectEqual(@as(?usize, null), native.menu.?.hovered);
+    try std.testing.expectEqual(@as(?usize, 0), native.menu.?.selected());
+    try std.testing.expectEqual(@as(?usize, null), native.menu.?.at(420, 77));
     native.clearTray();
     try std.testing.expect(native.menu == null);
 }
@@ -2240,15 +2236,15 @@ test "bounded tray viewport reaches every late row by keyboard and scroll" {
     var data: tray_menu.Menu = .{ .count = 30 };
     for (data.rows[0..data.count], 0..) |*row, i| row.* = .{ .id = @intCast(i + 1) };
     var view = Native.OpenMenu.init(0, data, pixels.toolbar);
-    try std.testing.expectEqual(@as(usize, 12), view.widget.layout.count());
+    try std.testing.expectEqual(@as(usize, 17), view.count());
     for (0..30) |_| try std.testing.expect(view.move(.down));
-    try std.testing.expectEqual(@as(usize, 18), view.offset);
-    try std.testing.expectEqual(@as(usize, 29), view.offset + view.widget.selected().?);
+    try std.testing.expectEqual(@as(usize, 13), view.offset);
+    try std.testing.expectEqual(@as(usize, 29), view.offset + view.selected().?);
     for (0..29) |_| try std.testing.expect(view.move(.up));
     try std.testing.expectEqual(@as(usize, 0), view.offset);
-    try std.testing.expectEqual(@as(usize, 0), view.widget.selected().?);
+    try std.testing.expectEqual(@as(usize, 0), view.selected().?);
     try std.testing.expect(view.scroll(127));
-    try std.testing.expectEqual(@as(usize, 18), view.offset);
+    try std.testing.expectEqual(@as(usize, 13), view.offset);
     try std.testing.expect(view.scroll(-128));
     try std.testing.expectEqual(@as(usize, 0), view.offset);
     try std.testing.expect(!view.scroll(-1));

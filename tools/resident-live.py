@@ -1257,7 +1257,7 @@ def verify_tray_canary(names):
         for i in range(count):
             if color_at(data, 280 + 690, 100 + 42 + 27 * i + 10) not in colors:
                 return None
-        if color_at(data, 280 + 690, 100 + 42 + 27 * count + 10) in colors:
+        if count != 17 and color_at(data, 280 + 690, 100 + 42 + 27 * count + 10) in colors:
             return None
         return raw
 
@@ -1409,16 +1409,16 @@ def verify_tray_canary(names):
     summon("long")
     click("right", 495, 23)
     wait(lambda: events("canary-long", "prepare") == [{"event": "prepare", "parent": 0}], "lazy root preparation")
-    wait(lambda: menu_pixels(12), "bounded visible viewport")
+    wait(lambda: menu_pixels(17), "bounded visible viewport")
     for _ in range(30):
         key("down")
-    action_pixels = wait(lambda: menu_pixels(12), "long menu scrolled to last row")
+    action_pixels = wait(lambda: menu_pixels(17), "long menu scrolled to last row")
     (out / "long-menu-last.ppm").write_bytes(action_pixels)
     key("enter")
     late = action("canary-long", 1, "Menu", 0x00A0C0, id=99)
     wait(lambda: menu_pixels(0), "late Quit action retired")
     click("right", 495, 23)
-    wait(lambda: menu_pixels(12), "long menu reopened")
+    wait(lambda: menu_pixels(17), "long menu reopened")
     subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.StatusNotifierItem-4242-1",
                     "--object-path", "/TrayMenu", "--method", "org.wayspot.TestFixture.Compact"],
                    env=env, check=True, timeout=5, capture_output=True)
@@ -1432,6 +1432,41 @@ def verify_tray_canary(names):
     item.stdin.close()
     assert item.wait(timeout=5) == 0
     wait(lambda: status()["tray_items"] == 0, "long item retired")
+    run(cli, "workspace", "focus", "1", "--sticky")
+    item = start([canary, "teams"], "canary-teams", control=True)
+    wait(lambda: status()["tray_items"] == 1 and events("canary-teams", "registered"), "Teams-shaped exporter registered")
+    wait(lambda: canary_pixels(0x203040), "Teams-shaped initial pixels")
+    run(cli, "workspace", "focus", "2", "--sticky")
+    summon("teams")
+    click("right", 495, 23)
+    def teams_pixels():
+        raw, data = capture(right)
+        def at(x, y):
+            return color_at(data, 280 + x, 100 + y)
+        top = 42
+        for i in range(17):
+            if i in (6, 11, 14):
+                if at(600, top + 4) != (79, 88, 103):
+                    return None
+                top += 9
+            else:
+                if at(690, top + 10) not in ((30, 34, 44), (56, 66, 83)):
+                    return None
+                top += 27
+        if top != 447 or at(690, top + 4) in ((30, 34, 44), (56, 66, 83)):
+            return None
+        return raw
+    (out / "teams-full-menu.ppm").write_bytes(wait(teams_pixels, "all 17 Teams rows and three exact separator lines visible"))
+    click("left", 420, 208)
+    assert not events("canary-teams", "action")
+    click("left", 420, 433)
+    teams = action("canary-teams", 1, "Menu", 0x00A0C0, id=114)
+    wait(lambda: menu_pixels(0), "Teams-shaped Quit retired")
+    key("escape")
+    wait(lambda: not status()["picker_visible"], "Teams-shaped picker retired")
+    item.stdin.close()
+    assert item.wait(timeout=5) == 0
+    wait(lambda: status()["tray_items"] == 0, "Teams-shaped item retired")
     send("exit", "stopped")
     assert input_actor.wait(timeout=5) == 0
     assert_no_gpu(resident)
@@ -1444,7 +1479,8 @@ def verify_tray_canary(names):
         "canary_sha256": hashlib.sha256(canary.read_bytes()).hexdigest(),
         "actor_sha256": hashlib.sha256(actor.read_bytes()).hexdigest(),
         "compositor_sha256": hashlib.sha256(snow.read_bytes()).hexdigest(),
-        "actions": actions + [context, late, changed],
+        "actions": actions + [context, late, changed, teams],
+        "teams_full_menu_without_scroll": True,
         "late_lazy_quit": True,
         "signal_reconciliation": True,
         "long_preparations": events("canary-long", "prepare"),

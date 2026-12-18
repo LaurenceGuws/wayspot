@@ -271,7 +271,7 @@ const Popup = struct {
     entered: bool = false,
 
     fn extent(menu: *const MenuViewport) shm.Extent {
-        return .{ .width = menu.widget.layout.bounds.width, .height = menu.widget.layout.bounds.height };
+        return .{ .width = menu.bounds.width, .height = menu.bounds.height };
     }
 
     fn paint(self: *Popup, frame: shm.Frame) !void {
@@ -284,9 +284,7 @@ const Popup = struct {
         errdefer drawing.abort() catch |err| std.log.err("popup frame abort: {t}", .{err});
         try drawing.clear(rgb(0x202830));
         const root = try drawing.canvas();
-        for (self.menu.data.rows[self.menu.offset..][0..self.menu.widget.layout.count()], 0..) |*row, index| {
-            try self.menu.widget.drawRow(root, self.graphics.painter.?, index, .{ .label = if (row.separator) "────────" else row.text(), .enabled = row.enabled, .submenu = row.submenu });
-        }
+        try self.menu.draw(root, self.graphics.painter.?);
         try drawing.end();
     }
 
@@ -296,7 +294,7 @@ const Popup = struct {
 
     fn replace(self: *Popup, data: tray_menu.Menu) !void {
         const previous = extent(&self.menu);
-        self.menu = MenuViewport.positioned(data, 0, 0);
+        self.menu = MenuViewport.positioned(data, 0, 0, self.menu.limit);
         self.pressed = null;
         self.presented = false;
         if (!std.meta.eql(previous, extent(&self.menu))) {
@@ -347,7 +345,7 @@ const Panels = struct {
         var transferred = false;
         defer if (!transferred) watch.deinit();
         const data = try tray_menu.fetch(watch.destination(), item.menuPath(), 0) orelse return false;
-        const menu = MenuViewport.positioned(data, 0, 0);
+        const menu = MenuViewport.positioned(data, 0, 0, parent.surface.popupHeightLimit() orelse return false);
         const anchor: [4]i32 = .{ rect.x, rect.y, @intCast(rect.width), @intCast(rect.height) };
         const popup = try self.allocator.create(Popup);
         errdefer self.allocator.destroy(popup);
@@ -361,7 +359,7 @@ const Panels = struct {
 
     fn tickPopup(self: *Panels) !void {
         const p = self.popup orelse return;
-        if (p.surface.closed) return self.closePopup();
+        if (p.surface.closed or p.parent.surface.popupHeightLimit() != p.menu.limit) return self.closePopup();
         switch (p.watch.advance()) {
             .none => {},
             .lost => return self.closePopup(),
@@ -377,7 +375,7 @@ const Panels = struct {
             switch (event.value) {
                 .pointer_enter, .motion => |point| {
                     p.entered = true;
-                    if (p.menu.widget.hover(@floatCast(point.x), @floatCast(point.y))) p.surface.invalidate();
+                    if (p.menu.hover(@floatCast(point.x), @floatCast(point.y))) p.surface.invalidate();
                 },
                 .pointer_leave => {
                     p.pressed = null;
@@ -392,7 +390,7 @@ const Panels = struct {
                 },
                 .button => |button| {
                     if (button.code != 272) continue;
-                    const row = if (p.presented) p.menu.widget.at(@floatCast(button.at.x), @floatCast(button.at.y)) else null;
+                    const row = if (p.presented) p.menu.at(@floatCast(button.at.x), @floatCast(button.at.y)) else null;
                     if (button.pressed) {
                         p.pressed = if (row) |i| p.menu.offset + i else null;
                     } else {

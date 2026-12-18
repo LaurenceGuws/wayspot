@@ -110,7 +110,7 @@ fn menuRow(children: *Iter, id: i32, label: [*:0]const u8, enabled: bool, submen
     try put(&row, dbus.DBUS_TYPE_INT32, id);
     var dict = try open(&row, dbus.DBUS_TYPE_ARRAY, "{sv}");
     errdefer dbus.dbus_message_iter_abandon_container_if_open(&row, &dict);
-    try property(&dict, "label", "s", dbus.DBUS_TYPE_STRING, label);
+    if (label[0] == 0) try property(&dict, "type", "s", dbus.DBUS_TYPE_STRING, @as([*:0]const u8, "separator")) else try property(&dict, "label", "s", dbus.DBUS_TYPE_STRING, label);
     try property(&dict, "enabled", "b", dbus.DBUS_TYPE_BOOLEAN, @as(dbus.dbus_bool_t, @intFromBool(enabled)));
     if (submenu) try property(&dict, "children-display", "s", dbus.DBUS_TYPE_STRING, @as([*:0]const u8, "submenu"));
     try close(&row, &dict);
@@ -131,7 +131,11 @@ fn menuLayout(iter: *Iter, parent: i32, state: *const State) !void {
     try close(&root, &dict);
     var children = try open(&root, dbus.DBUS_TYPE_ARRAY, "v");
     errdefer dbus.dbus_message_iter_abandon_container_if_open(&root, &children);
-    if (parent == 0 and state.long_menu and state.prepared) {
+    if (parent == 0 and state.teams_menu) {
+        const ids = [_]i32{ 58, 59, 60, 61, 62, 65, 66, 84, 88, 93, 103, 104, 105, 111, 112, 113, 114 };
+        const labels = [_][*:0]const u8{ "Open", "Join Meeting", "Return to Teams", "Refresh", "Hide", "Debug", "", "Settings", "App Icon", "Zoom", "Notifications", "", "About", "Help", "", "Quit (Clear Storage)", "Quit" };
+        for (ids, labels) |id, label| try menuRow(&children, id, label, label[0] != 0, id == 65 or id == 84 or id == 88 or id == 93 or id == 103 or id == 111);
+    } else if (parent == 0 and state.long_menu and state.prepared) {
         if (!state.compact) {
             for (0..29) |i| try menuRow(&children, @as(i32, @intCast(i)) + 100, "Advertised action", true, false);
         }
@@ -170,6 +174,7 @@ const State = struct {
     io: std.Io,
     has_menu: bool,
     long_menu: bool = false,
+    teams_menu: bool = false,
     prepared: bool = false,
     compact: bool = false,
     revision: u32 = 1,
@@ -320,7 +325,7 @@ fn respond(state: *State, bus: *Bus, message: *Message) !void {
         if (dbus.dbus_message_iter_init(message, &input) == 0) return error.DbusArguments;
         const id = readInt(&input);
         if (dbus.dbus_message_iter_next(&input) == 0) return error.DbusArguments;
-        if ((id != 7 and id != 10 and !(state.long_menu and id == 99)) or !equal(readString(&input), "clicked")) return error.UnexpectedMenuAction;
+        if ((id != 7 and id != 10 and !(state.long_menu and id == 99) and !(state.teams_menu and id == 114)) or !equal(readString(&input), "clicked")) return error.UnexpectedMenuAction;
         try state.action(.Menu, 0, 0, id);
     } else {
         const failure = dbus.dbus_message_new_error(message, "org.freedesktop.DBus.Error.UnknownMethod", "Unsupported canary method") orelse return error.OutOfMemory;
@@ -345,7 +350,7 @@ fn register(bus: *Bus) !void {
 /// Run only inside an explicitly provisioned private fixture.
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 2 or (!std.mem.eql(u8, args[1], "menu") and !std.mem.eql(u8, args[1], "context") and !std.mem.eql(u8, args[1], "long"))) return error.UsageCanaryMenuOrContext;
+    if (args.len != 2 or (!std.mem.eql(u8, args[1], "menu") and !std.mem.eql(u8, args[1], "context") and !std.mem.eql(u8, args[1], "long") and !std.mem.eql(u8, args[1], "teams"))) return error.UsageCanaryMenuOrContext;
     const env = init.environ_map;
     const runtime = env.get("XDG_RUNTIME_DIR") orelse return error.PrivateRuntimeRequired;
     const expected = env.get("WAYSPOT_CANARY_RUNTIME") orelse return error.PrivateRuntimeRequired;
@@ -353,7 +358,7 @@ pub fn main(init: std.process.Init) !void {
     const parent = std.fs.path.dirname(runtime) orelse return error.PrivateRuntimeRequired;
     const address = try std.fmt.allocPrint(init.arena.allocator(), "unix:path={s}/bus", .{parent});
     if (!std.mem.eql(u8, env.get("DBUS_SESSION_BUS_ADDRESS") orelse "", address)) return error.PrivateBusRequired;
-    var state: State = .{ .io = init.io, .has_menu = !std.mem.eql(u8, args[1], "context"), .long_menu = std.mem.eql(u8, args[1], "long") };
+    var state: State = .{ .io = init.io, .has_menu = !std.mem.eql(u8, args[1], "context"), .long_menu = std.mem.eql(u8, args[1], "long"), .teams_menu = std.mem.eql(u8, args[1], "teams") };
     var conn = try Connection.connect(init.gpa, init.io, env);
     defer conn.deinit();
     const s = &conn.session;
