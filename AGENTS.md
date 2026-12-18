@@ -56,10 +56,11 @@ notification banners and the picker use render/UI. Select the exact UI
 and image packages, with visual layout for the picker, rather than the
 entire Wattle distribution. Preserve STB, Wattle Text, Unicode and font
 provenance and license notices. Do not duplicate those sources or
-reintroduce SDL into Wayspot. Wattle Window owns wallpaper presentation;
-image selection, crop and rotation stay here. Application editing, tray,
-notifications and window focus remain product-owned. Protocol XML used by the resident lives under
-`protocols/`. Changes to Wattle must qualify the actual consumer before
+reintroduce SDL into Wayspot. Wattle Window owns production surfaces and
+seat input. Product policy, including image selection, editing, tray,
+notifications and window focus, stays here. Only the independent tray test
+actor builds its own Wayland protocol bindings. Changes to Wattle must
+qualify the actual consumer before
 updating its exact commit and content hash.
 
 ## Working loop

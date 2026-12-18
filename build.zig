@@ -16,10 +16,11 @@ pub fn build(b: *Build) void {
         .optimize = optimize,
         .packages = @as([]const []const u8, &.{ "wayland_client", "window" }),
         .@"window-backends" = .native,
-        .@"window-input" = false,
+        .@"window-input" = true,
     });
     const clipboard = platform.module("wattle_wayland_client");
     const wallpaper_window = platform.module("wattle_window_native_cpu");
+    const ui_window = platform.module("wattle_window_native");
 
     const cli = b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli");
     const product = rootModule(b, target, optimize, "src/main.zig");
@@ -27,6 +28,8 @@ pub fn build(b: *Build) void {
     const tray = rootModule(b, target, optimize, "tools/tray_canary.zig");
     product.addImport("wattle_window", wallpaper_window);
     tests.addImport("wattle_window", wallpaper_window);
+    product.addImport("wattle_ui_window", ui_window);
+    tests.addImport("wattle_ui_window", ui_window);
     product.addImport("cli", cli);
     tests.addImport("cli", cli);
     product.addImport("wattle_wayland_client", clipboard);
@@ -87,7 +90,7 @@ pub fn build(b: *Build) void {
     // The private compositor gates are opt-in. The canary is never a desktop service.
     b.step("tray-canary", "Build the disposable tray canary")
         .dependOn(&b.addInstallArtifact(canary, .{}).step);
-    addLiveTests(b, executable.getEmittedBin(), source_tests.getEmittedBin(), canary.getEmittedBin());
+    addLiveTests(b, executable.getEmittedBin(), canary.getEmittedBin());
 }
 
 fn rootModule(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, path: []const u8) *Build.Module {
@@ -114,33 +117,21 @@ fn addDependencies(
     const dbus_c = dbus_translate.createModule();
 
     const wayland_dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
-    const layer_xml = b.path("protocols/wlr-layer-shell-unstable-v1.xml");
-    const viewport_xml = b.path("protocols/viewporter.xml");
-    const xml = wayland_dep.namedLazyPath("wayland-protocols");
     const protocols = @import("wayland").addProtocols(b, wayland_dep, .{
         .target = target,
         .optimize = optimize,
-        .extra = &.{
-            layer_xml,
-            viewport_xml,
-            xml.path(b, "staging/ext-data-control/ext-data-control-v1.xml"),
-            xml.path(b, "staging/fractional-scale/fractional-scale-v1.xml"),
-            xml.path(b, "unstable/text-input/text-input-unstable-v3.xml"),
-            xml.path(b, "stable/tablet/tablet-v2.xml"),
-            xml.path(b, "staging/cursor-shape/cursor-shape-v1.xml"),
-        },
     });
     const present = @import("wayland").addPresent(b, wayland_dep, protocols);
 
-    // The tray canary needs the same Wayland and D-Bus bindings,
-    // but none of the product's rendering, keyboard or wallpaper dependencies.
     for ([_]*Build.Module{ product, tests, tray }) |root| {
         root.linkSystemLibrary("dbus-1", .{});
         root.addImport("dbus_c", dbus_c);
-        root.addImport("wayland-client", wayland_dep.module("client"));
-        root.addImport("wayland-protocols", protocols);
-        root.addImport("wayland-present", present);
     }
+    // The independent test actor may still speak raw Wayland; the product
+    // and its tests use only the Wattle Window surface and input owners.
+    tray.addImport("wayland-client", wayland_dep.module("client"));
+    tray.addImport("wayland-protocols", protocols);
+    tray.addImport("wayland-present", present);
 
     const sql = b.addTranslateC(.{
         .root_source_file = headers.add("wayspot-sql.h", "#include <sqlite3.h>\n"),
@@ -165,15 +156,6 @@ fn addDependencies(
     });
     const time_c = time_translate.createModule();
 
-    const xkb_header = headers.add("wayspot-xkb.h",
-        \\#include <xkbcommon/xkbcommon.h>
-        \\#include <xkbcommon/xkbcommon-names.h>
-        \\#include <xkbcommon/xkbcommon-compose.h>
-        \\
-    );
-    const xkb_translate = b.addTranslateC(.{ .root_source_file = xkb_header, .target = target, .optimize = optimize });
-    xkb_translate.linkSystemLibrary("xkbcommon", .{});
-    const xkb_c = xkb_translate.createModule();
     const roots = [_]*Build.Module{ product, tests };
     for (roots) |root| {
         for ([_][]const u8{
@@ -181,14 +163,11 @@ fn addDependencies(
             "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition",
             "wattle_text",      "wattle_text_visual",
         }) |name| root.addImport(name, wattle.module(name));
-        root.addImport("wayland-wire", wayland_dep.module("protocol"));
         root.addImport("time_c", time_c);
         root.addImport("canberra_c", sound_c);
         root.linkSystemLibrary("libcanberra", .{});
         root.addImport("sqlite", sqlite);
         root.linkSystemLibrary("sqlite3", .{});
-        root.addImport("xkb_c", xkb_c);
-        root.linkSystemLibrary("xkbcommon", .{});
     }
 }
 
@@ -214,20 +193,10 @@ fn addChecks(b: *Build, test_step: *Build.Step) void {
     check.dependOn(test_step);
 }
 
-fn addLiveTests(b: *Build, wayspot: Build.LazyPath, tests: Build.LazyPath, canary: Build.LazyPath) void {
-    const surface_fixture = b.path("tools/native-surface-live.py");
+fn addLiveTests(b: *Build, wayspot: Build.LazyPath, canary: Build.LazyPath) void {
     const resident = b.path("tools/resident-live.py");
     const cli_picker = liveTest(b, "python3", b.path("tools/cli_picker_live.py"), wayspot);
     b.step("cli-picker-live", "Compare actual picker startup and resident command dispatch in a private session").dependOn(&cli_picker.step);
-    const surface = liveTest(b, "python3", surface_fixture, tests);
-    b.step("native-surface-live", "Prove the Wayland surface owner on an explicit private compositor").dependOn(&surface.step);
-    const scale = liveTest(b, "python3", surface_fixture, tests);
-    scale.addArg("--mixed");
-    b.step("native-scale-live", "Prove real mixed-density layers and in-place scale changes").dependOn(&scale.step);
-    const input = liveTest(b, "python3", surface_fixture, tests);
-    input.addArg("--input");
-    b.step("native-input-live", "Prove actual Wayland keyboard and pointer events on a private seat").dependOn(&input.step);
-
     const wallpaper = liveTest(b, "bash", b.path("tools/wallpaper-live.sh"), wayspot);
     b.step("wallpaper-live", "Prove Wayland wallpaper against explicit isolated compositor").dependOn(&wallpaper.step);
     const shell = liveTest(b, "python3", b.path("tools/shell-live.py"), wayspot);

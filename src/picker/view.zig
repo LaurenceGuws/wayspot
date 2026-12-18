@@ -27,7 +27,7 @@ const button_right: u8 = 3;
 const time = @import("time_c");
 const shm = @import("../ui/surface.zig");
 const Input = shm.Input;
-const xkb = @import("xkb_c");
+const xkb = shm.keysyms;
 
 /// Zig owns one layer and its CPU canvas for the picker lifetime.
 pub const View = struct {
@@ -77,6 +77,7 @@ pub const View = struct {
     canvas: ?render.Target = null,
     canvas_scale: f32 = 1,
     first_attach: bool = false,
+    ime_rect: [4]i32 = .{ 20, 52, 1, 20 },
     stop_fd: std.posix.fd_t = -1,
     applications: []const apps.App,
     allocator: std.mem.Allocator,
@@ -132,8 +133,8 @@ pub const View = struct {
         if (display.status() != .ready) return error.WaylandDisplayNotReady;
         self.wayland_surface = try shm.Surface.create(display, .picker, .{ .width = pixels.window_width, .height = pixels.window_height }, null);
         errdefer self.retireSurface();
-        while (self.wayland_surface.?.extent == null and !self.wayland_surface.?.closed) try self.readUntil(start);
-        if (self.wayland_surface.?.closed) return error.PickerClosed;
+        while (self.wayland_surface.?.configured() == null and !self.wayland_surface.?.closed()) try self.readUntil(start);
+        if (self.wayland_surface.?.closed()) return error.PickerClosed;
     }
 
     /// Waits on Wayland readiness and bounded visible deadlines.
@@ -271,6 +272,7 @@ pub const View = struct {
         const surface = self.wayland_surface.?;
         surface.invalidate();
         const result = try surface.draw(PaintContext{ .view = self, .frame = frame }, paintShm);
+        if (result == .presented) try surface.setImeContext(frame.query, self.ime_rect, frame.query_from_ime);
         if (result == .presented) {
             self.menu_repaint_pending = false;
             if (!self.first_attach) {
@@ -642,13 +644,13 @@ pub const View = struct {
 
     /// Milliseconds until the next useful turn, shared by both event loops.
     pub fn waitTimeout(self: *const View) u64 {
-        if (self.wayland_surface.?.drawBlocker() == null) return 0;
+        if (self.wayland_surface.?.canDraw()) return 0;
         const now = std.Io.Clock.awake.now(self.io);
         const restore = if (self.model) |model| model.restoreDeadline() else std.math.maxInt(u64);
         const timer = @min(self.timerDeadline(), restore) -| @as(u64, @intCast(now.toMilliseconds()));
-        const deadline = self.wayland_display.?.input.repeatDeadline() orelse return timer;
-        const delta = @max(0, now.durationTo(deadline).toNanoseconds());
-        const repeat: u64 = @intCast(@divTrunc(delta + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+        const deadline = self.wayland_display.?.repeatDeadline() orelse return timer;
+        const delta = deadline -| (shm.inputNow() catch return timer);
+        const repeat = delta / std.time.ns_per_ms + @as(u64, @intFromBool(delta % std.time.ns_per_ms != 0));
         return @min(timer, repeat);
     }
 
@@ -658,22 +660,19 @@ pub const View = struct {
         std.debug.assert(batch.count == 0 and !batch.more);
         const display = self.wayland_display.?;
         const surface = self.wayland_surface.?;
-        if (surface.closed or display.failed) {
+        if (surface.closed() or display.failed) {
             batch.items[0] = .quit;
             batch.count = 1;
             return;
         }
         self.refreshOpenMenu();
-        if (display.input.count == 0) {
-            const repeated = try display.input.advanceRepeat(std.Io.Clock.awake.now(self.io));
-            std.debug.assert(!repeated or display.input.count == 1);
-        }
+        try display.advanceRepeat();
         while (batch.count < batch.items.len) {
-            const event = display.input.popFor(surface.surface.?.id) orelse break;
+            const event = (try surface.nextEvent()) orelse break;
             batch.items[batch.count] = try self.translateShm(event);
             batch.count += 1;
         }
-        batch.more = display.input.hasFor(surface.surface.?.id);
+        batch.more = surface.hasEvents();
         if (try self.trayReady()) surface.invalidate();
         if (self.model) |model| {
             if (model.clipboardReady() and batch.count < batch.items.len) {
@@ -691,7 +690,7 @@ pub const View = struct {
                 if (now >= next) self.startTrayFetch();
             }
         }
-        if (batch.count < batch.items.len and surface.drawBlocker() == null) {
+        if (batch.count < batch.items.len and surface.canDraw()) {
             batch.items[batch.count] = .redraw;
             batch.count += 1;
         }
@@ -703,7 +702,7 @@ pub const View = struct {
             try self.waylandEvents(&batch);
             if (batch.count != 0 or batch.more) return batch;
             var fds = [_]std.posix.pollfd{
-                .{ .fd = self.ui_owner.displayFd(), .events = std.posix.POLL.IN, .revents = 0 },
+                self.ui_owner.displayPollFd(),
                 .{ .fd = self.tray_wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = self.stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = self.clipboardFd(), .events = std.posix.POLL.IN, .revents = 0 },
@@ -737,7 +736,7 @@ pub const View = struct {
     }
 
     fn coordinates(self: *const View, point: Input.Point) struct { x: f32, y: f32 } {
-        const extent = self.wayland_surface.?.extent.?;
+        const extent = self.wayland_surface.?.configured().?;
         const w: f64 = @floatFromInt(extent.width);
         const h: f64 = @floatFromInt(extent.height);
         const scale = @min(w / pixels.window_width, h / pixels.window_height);
@@ -745,9 +744,12 @@ pub const View = struct {
     }
 
     fn translateShm(self: *View, event: Input.Event) !picker.Event {
-        return switch (event.value) {
-            .keyboard_enter => .redraw,
-            .keyboard_leave, .ime_cancel => blk: {
+        return switch (event) {
+            .keyboard_enter, .ime_enter => blk: {
+                if (self.wayland_surface) |surface| surface.invalidate();
+                break :blk .redraw;
+            },
+            .keyboard_leave, .ime_leave => blk: {
                 self.pressed_row = null;
                 self.pressed_control = null;
                 break :blk .cancel_preedit;
@@ -762,12 +764,12 @@ pub const View = struct {
                 break :blk self.keyAction(key.symbol);
             },
             .ime => |edit| blk: {
-                const commit = try picker.Text.init(edit.commit.slice());
-                const preedit = try picker.Text.init(edit.preedit.slice());
+                const commit = try picker.Text.init(edit.batch.commit.utf8());
+                const preedit = try picker.Text.init(edit.batch.preedit.text.utf8());
                 self.closeMenu();
                 self.pressed_row = null;
                 self.pressed_control = null;
-                break :blk .{ .edit = .{ .commit = commit, .preedit = preedit, .delete_before = edit.delete_before, .delete_after = edit.delete_after, .cursor_begin = edit.cursor_begin, .cursor_end = edit.cursor_end } };
+                break :blk .{ .edit = .{ .commit = commit, .preedit = preedit, .delete_before = edit.batch.before, .delete_after = edit.batch.after, .cursor_begin = edit.batch.preedit.begin, .cursor_end = edit.batch.preedit.end } };
             },
             .pointer_enter, .motion => |point| blk: {
                 const at = self.coordinates(point);
@@ -837,10 +839,7 @@ pub const View = struct {
             try drawing.end();
             break :blk anchor;
         };
-        const display = self.wayland_display.?;
-        if (display.input.ime_manager != null) {
-            try display.input.setImeContext(&display.conn, context.frame.query, imeCursorRect(frame.logical_extent, caret), context.frame.query_from_ime);
-        }
+        self.ime_rect = imeCursorRect(frame.logical_extent, caret);
         try copyCanvas(target, frame);
     }
 
@@ -1435,7 +1434,7 @@ test "Wayland key events expose the window finder mode toggle" {
     self.menu = null;
     self.menu_watch = null;
     self.wayland_surface = null;
-    const event: Input.Event = .{ .surface = .display, .value = .{ .key = .{ .code = 15, .symbol = xkb.XKB_KEY_Tab, .pressed = true, .repeatable = false, .modifiers = .{} } } };
+    const event: Input.Event = .{ .key = .{ .code = 15, .symbol = xkb.XKB_KEY_Tab, .serial = 1, .time = 0, .pressed = true, .repeatable = false, .modifiers = .{} } };
     try std.testing.expectEqual(picker.Event.tab, try self.translateShm(event));
 }
 
@@ -1961,21 +1960,13 @@ test "failed submenu navigation never activates its parent row" {
     try std.testing.expectEqual(@as(i32, 9), self.menu.?.data.rows[0].id);
 }
 
-test "text closes a menu and invalidates pixels independently of query admission" {
+test "text closes a menu independently of query admission" {
     var owner: UiOwner = .{};
-    var surface: shm.Surface = .{
-        .display = undefined,
-        .role = .picker,
-        .slot = 0,
-        .requested = .{ .width = pixels.window_width, .height = pixels.window_height },
-        .dirty = false,
-    };
-    var self: View = .{ .ui_owner = &owner, .wayland_surface = &surface, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
+    var self: View = .{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
     self.menu = View.OpenMenu.init(0, .{}, pixels.toolbar);
     const event = try self.textAction("a");
     try std.testing.expectEqualStrings("a", event.text.slice());
     try std.testing.expect(self.menu == null);
-    try std.testing.expect(surface.dirty);
 }
 
 fn failedTrayFixture(self: *View) void {

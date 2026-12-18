@@ -567,24 +567,12 @@ sensitive-copy support. `zig build clipboard-live` uses the same private
 fixture but runs only the clipboard cases. It requires sensitive-copy
 support and checks exact restore without recapturing the restored item.
 
-The opt-in `zig build native-surface-live` gate exercises the candidate
-Wayland SHM surface owner on a disposable single-output Snowman session. Set
-`SNOWMAN_COMPOSITOR`, `WAYSPOT_TEST_SCRATCH`, and `WAYSPOT_PROOF_DIR` as above.
-It witnesses actual CPU-rendered glyphs and independent picker/banner
-retirement; ordinary tests exercise delayed buffer release and failed wire
-operations on real socketpairs. `zig build native-scale-live` uses the same
-explicit private fixture paths (and the matching `snowman` CLI next to the
-compositor) to check a 1x banner and a picker whose output changes between
-1x, 1.5x, 1.75x and 2x. It checks actual buffer sizes, scale-matched text and
-composed pixels without recreating the surfaces. `zig build native-input-live`
-uses the matching `snowman-sim-client` next to the private compositor to
-exercise real Wayland keymap, key and matched pointer events on a 1.75x layer,
-including the rendered fallback cursor. The source-test graph links
-libxkbcommon for keyboard decoding and compose. Socketpair tests also
-exercise repeat deadlines, compose, cursor-shape and text-input-v3 done
-transactions. The actual picker edit adapter is covered by source tests;
-real IME remains outstanding. Both picker and notification roles now use
-the Wattle UI by default, without an accelerated backend.
+Wattle Window owns surface, buffer, scaling, keyboard, pointer and IME
+mechanisms. Its socket and compositor tests cover those boundaries.
+Wayspot's `resident-live` and `shell-live` cover actual product pixels,
+input, multiple displays and shared display lifetime; `tray-live` exercises
+the product's status-notifier and menu path. Actual IME provider interaction
+remains a separate acceptance case.
 
 The opt-in `zig build tray-live` gate uses the same explicit private fixture
 paths and the matching source-built `SNOWMAN_SIM_CLIENT`. The Zig
@@ -880,8 +868,9 @@ Wattle dependency is explicitly CPU-only; its legacy comparison graph
 is not a Wayspot build or test dependency.
 The pinned cli-mod dependency owns command admission, discovery, help and
 shell registrations. Wayspot owns capability execution and application ranking.
-System FreeType and HarfBuzz provide text support. Wayspot still owns
-picker and shell surface/input handling and uses libxkbcommon and D-Bus.
+System FreeType and HarfBuzz provide text support. Wattle Window owns
+production UI presentation and seat input; Wayspot owns behavior and uses
+D-Bus for desktop services.
 The clipboard trial also links system SQLite 3. Notifications link system libcanberra
 and use the freedesktop sound theme.
 `zig build test` runs product and Wattle tests. No sibling checkout is

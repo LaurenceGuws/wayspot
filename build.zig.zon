@@ -7,7 +7,7 @@
         .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#3ae8ffd3a00a2992df85124fa1a839390fb084f4", .hash = "lua_mod-0.1.0-dev-Y3AD4aN3AAA119cE4C9zcsViGZJmhAIXnJ98b_5SxG-J" },
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
         .wayland = .{ .path = "vendor/zig-wayland-native" },
-        .wattle_wayland = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#0ff299a3a08911928f5bfaf3058f9214a349052c", .hash = "wattle-0.1.0-LJ0dhK21sAEeP6VDpbkoQSlgKh7n4RK9fsXvWrsljkS7" },
+        .wattle_wayland = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#2703764212e741a6d61b286f5ab2a86161d8eecc", .hash = "wattle-0.1.0-LJ0dhMsVsQGTmpaG525YaiA5mLAPOY6KFNXt1Zs7e9Ja" },
         .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#5780272ce1e3866807b482d01882191a85afda2c", .hash = "wattle-0.1.0-LJ0dhNjlqwGYHK1xPIczegsPYfgqwXfwfTCm1qAS5VA7" },
     },
     .paths = .{
@@ -17,7 +17,6 @@
         "build.zig",
         "build.zig.zon",
         "assets",
-        "protocols",
         "src",
         "tools",
         "vendor/zig-wayland-native",

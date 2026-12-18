@@ -5,7 +5,7 @@ const shm = @import("surface.zig");
 
 // One visible-session owner. Standalone and resident roles borrow the same
 // API; the resident retains no connection while all leases are cold.
-env: ?*const std.process.Environ.Map = null,
+env: ?*std.process.Environ.Map = null,
 connection: ?*shm.Display = null,
 transient_leases: u8 = 0,
 panel_registry: bool = false,
@@ -35,7 +35,7 @@ fn ensureDisplay(self: *Self, allocator: std.mem.Allocator, io: std.Io) !*shm.Di
     }
     std.debug.assert(self.transient_leases == 0 and !self.panel_registry);
     const env = self.env orelse return error.WaylandDisplayEnvironment;
-    const display = try shm.Display.open(allocator, io, env);
+    const display = try shm.Display.open(allocator, env);
     errdefer display.destroy();
     const start = std.Io.Clock.awake.now(io);
     while (display.status() == .discovering) try readBefore(display, io, start);
@@ -74,7 +74,7 @@ pub fn readBefore(display: *shm.Display, io: std.Io, start: std.Io.Timestamp) !v
     while (true) {
         if (display.failed) return error.WaylandConnectionFailed;
         const timeout = try remainingBefore(start, std.Io.Clock.awake.now(io));
-        var fds = [_]std.posix.pollfd{.{ .fd = display.fd(), .events = std.posix.POLL.IN, .revents = 0 }};
+        var fds = [_]std.posix.pollfd{display.pollFd()};
         const result = linux.poll(&fds, fds.len, timeout);
         switch (linux.errno(result)) {
             .SUCCESS => {
@@ -82,7 +82,7 @@ pub fn readBefore(display: *shm.Display, io: std.Io, start: std.Io.Timestamp) !v
                 // Do not start a blocking read after the wait budget expired.
                 const remaining = try remainingBefore(start, std.Io.Clock.awake.now(io));
                 std.debug.assert(remaining > 0);
-                return display.readReady();
+                return display.advance(fds[0].revents);
             },
             .INTR => {
                 try io.checkCancel();
@@ -115,9 +115,9 @@ test "Wayland wait budget uses the original monotonic start" {
     try std.testing.expectError(error.DisplayClockInvalid, remainingBefore(start, .fromNanoseconds(-1)));
 }
 
-/// Borrows the display descriptor, or -1 when no role or registry holds a lease.
-pub fn displayFd(self: *const Self) std.posix.fd_t {
-    return if (self.connection) |display| display.fd() else -1;
+/// Borrows display readiness, or a disabled poll entry when no lease is live.
+pub fn displayPollFd(self: *const Self) std.posix.pollfd {
+    return if (self.connection) |display| display.pollFd() else .{ .fd = -1, .events = 0, .revents = 0 };
 }
 
 /// Consume the outer loop's readiness once, before either role changes the lease.
@@ -128,5 +128,5 @@ pub fn readDisplay(self: *Self, events: i16) !void {
         display.failed = true;
         return error.WaylandConnectionFailed;
     }
-    if (events & std.posix.POLL.IN != 0) try display.readReady();
+    try display.advance(events);
 }

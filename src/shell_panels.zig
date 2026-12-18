@@ -239,7 +239,7 @@ fn paint(ctx: Paint, frame: shm.Frame) !void {
 const Panel = struct {
     surface: *shm.Surface,
     occurrence: u64,
-    global: u32,
+    global: u64,
     name_bytes: [96]u8,
     name_len: usize,
     composition: Composition,
@@ -323,7 +323,7 @@ const Popup = struct {
 const Panels = struct {
     allocator: std.mem.Allocator,
     slots: [shm.max_outputs]?*Panel = @splat(null),
-    suppressed: [shm.max_outputs]?u32 = @splat(null),
+    suppressed: [shm.max_outputs]?u64 = @splat(null),
     next_occurrence: u64 = 1,
     presentations: u64 = 0,
     popup: ?*Popup = null,
@@ -340,7 +340,7 @@ const Panels = struct {
 
     fn openPopup(self: *Panels, parent: *Panel, item: *const tray.Entry, rect: render.Rect) !bool {
         self.closePopup();
-        if (parent.surface.display.wm_base == null) return false;
+        if (!parent.surface.display.supportsPopup()) return false;
         var watch = try tray_menu.Watch.init(item.serviceName(), item.menuPath());
         var transferred = false;
         defer if (!transferred) watch.deinit();
@@ -359,7 +359,7 @@ const Panels = struct {
 
     fn tickPopup(self: *Panels) !void {
         const p = self.popup orelse return;
-        if (p.surface.closed or p.parent.surface.popupHeightLimit() != p.menu.limit) return self.closePopup();
+        if (p.surface.closed() or p.parent.surface.popupHeightLimit() != p.menu.limit) return self.closePopup();
         switch (p.watch.advance()) {
             .none => {},
             .lost => return self.closePopup(),
@@ -371,8 +371,8 @@ const Panels = struct {
                 if (!p.menu.data.same(&data)) try p.replace(data);
             },
         }
-        while (p.surface.display.input.popFor(p.surface.surface.?.id)) |event| {
-            switch (event.value) {
+        while (try p.surface.nextEvent()) |event| {
+            switch (event) {
                 .pointer_enter, .motion => |point| {
                     p.entered = true;
                     if (p.menu.hover(@floatCast(point.x), @floatCast(point.y))) p.surface.invalidate();
@@ -416,7 +416,7 @@ const Panels = struct {
     fn retire(self: *Panels, i: usize) !void {
         const p = self.slots[i] orelse return;
         if (self.popup) |popup| if (popup.parent == p) self.closePopup();
-        std.log.info("PANEL_RETIRE output={s} global={d} occurrence={d} surface_id={d}", .{ p.name(), p.global, p.occurrence, @backingInt(p.surface.surface.?.id) });
+        std.log.info("PANEL_RETIRE output={s} global={d} occurrence={d} surface_id={d}", .{ p.name(), p.global, p.occurrence, p.surface.id() });
         self.slots[i] = null;
         defer self.allocator.destroy(p);
         p.graphics.close();
@@ -426,12 +426,12 @@ const Panels = struct {
         for (0..self.slots.len) |i| self.retire(i) catch |err| std.log.err("panel retirement: {t}", .{err});
     }
     fn reconcile(self: *Panels, display: *shm.Display, g: *const Generation, bindings: *const Bindings) !void {
-        for (display.outputs, 0..) |out, i| {
-            if (self.suppressed[i] != null and (out == null or out.?.global != self.suppressed[i].?)) self.suppressed[i] = null;
+        for (display.outputs(), 0..) |out, i| {
+            if (self.suppressed[i] != null and (out == null or @backingInt(out.?.id) != self.suppressed[i].?)) self.suppressed[i] = null;
             if (self.slots[i]) |p| {
-                if (out == null or out.?.global != p.global or g.select(p.name()) == null) {
+                if (out == null or @backingInt(out.?.id) != p.global or g.select(p.name()) == null) {
                     try self.retire(i);
-                } else if (p.surface.closed) {
+                } else if (p.surface.closed()) {
                     // A compositor-closed role is not a retry trigger. Wait for
                     // a new registry occurrence rather than remapping in a loop.
                     self.suppressed[i] = p.global;
@@ -440,8 +440,8 @@ const Panels = struct {
             }
             if (self.slots[i] != null) continue;
             const output = out orelse continue;
-            if (!output.ready or self.suppressed[i] == output.global) continue;
-            const selected = g.select(output.name()) orelse continue;
+            if (self.suppressed[i] == @backingInt(output.id)) continue;
+            const selected = g.select(output.name) orelse continue;
             var composition = g.instantiate(selected);
             composition.window_count = if (bindings.collection) |list| list.windows.count else 0;
             composition.workspace_count = if (bindings.collection) |list| list.workspaces.count else 0;
@@ -451,19 +451,20 @@ const Panels = struct {
             _ = try composition.refresh(&bindings.properties);
             const p = try self.allocator.create(Panel);
             errdefer self.allocator.destroy(p);
-            const surface = try shm.Surface.create(display, .panel, composition.extent(), output.object);
+            const surface = try shm.Surface.create(display, .panel, composition.extent(), output.id);
             p.* = .{
                 .surface = surface,
                 .occurrence = self.next_occurrence,
-                .global = output.global,
-                .name_bytes = output.name_bytes,
-                .name_len = output.name_len,
+                .global = @backingInt(output.id),
+                .name_bytes = undefined,
+                .name_len = output.name.len,
                 .composition = composition,
                 .graphics = .{ .allocator = self.allocator, .occurrence = self.next_occurrence },
             };
+            @memcpy(p.name_bytes[0..p.name_len], output.name);
             self.next_occurrence += 1;
             self.slots[i] = p;
-            std.log.info("PANEL_CREATE output={s} global={d} occurrence={d} surface_id={d}", .{ p.name(), p.global, p.occurrence, @backingInt(surface.surface.?.id) });
+            std.log.info("PANEL_CREATE output={s} global={d} occurrence={d} surface_id={d}", .{ p.name(), p.global, p.occurrence, surface.id() });
         }
     }
     fn binds(self: *const Panels, binding: u32) bool {
@@ -534,16 +535,16 @@ const Panels = struct {
         };
     }
 
-    fn drain(self: *Panels, display: *shm.Display, g: *const Generation, bindings: *Bindings, generation: u32) !bool {
+    fn drain(self: *Panels, g: *const Generation, bindings: *Bindings, generation: u32) !bool {
         var summon = false;
         for (self.slots) |slot| {
             const p = slot orelse continue;
-            while (display.input.popFor(p.surface.surface.?.id)) |event| {
-                switch (event.value) {
+            while (try p.surface.nextEvent()) |event| {
+                switch (event) {
                     .pointer_leave => {
                         p.pressed = null;
                         if (self.popup) |popup| {
-                            if (popup.parent == p and !popup.entered and display.input.pointer_focus != popup.surface.surface.?.id) self.closePopup();
+                            if (popup.parent == p and !popup.entered and !popup.surface.hasPointer()) self.closePopup();
                         }
                     },
                     .button => |button| {
@@ -656,7 +657,7 @@ const Panels = struct {
                 self.presentations +|= 1;
                 p.presented_generation = generation;
                 p.presented_revision = p.revision;
-                std.log.debug("PRESENT output={s} occurrence={d} generation={d} revision={d} scale={d} lua_bytes={d} surface_id={d}", .{ p.name(), p.occurrence, generation, p.revision, p.surface.scale_120, g.liveBytes(), @backingInt(p.surface.surface.?.id) });
+                std.log.debug("PRESENT output={s} occurrence={d} generation={d} revision={d} scale={d} lua_bytes={d} surface_id={d}", .{ p.name(), p.occurrence, generation, p.revision, p.surface.scale(), g.liveBytes(), p.surface.id() });
             }
         };
     }
@@ -821,7 +822,7 @@ pub const Host = struct {
         }
         try self.panels.reconcile(self.display, generation, &self.bindings);
         if (picker_visible) self.panels.closePopup();
-        const summon = try self.panels.drain(self.display, generation, &self.bindings, 1);
+        const summon = try self.panels.drain(generation, &self.bindings, 1);
         if (summon) self.panels.closePopup();
         self.panels.tickPopup() catch |err| {
             std.log.warn("panel popup failed: {t}", .{err});

@@ -588,7 +588,7 @@ fn reconnectWait(err: anyerror) ?i64 {
 
 /// Standalone compatibility entrypoint, driven by the same sequential service
 /// used by the unified resident. When hidden, no graphical connection is retained.
-pub fn run(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, home: ?[]const u8, env: *const std.process.Environ.Map) !void {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, home: ?[]const u8, env: *std.process.Environ.Map) !void {
     const stop = try Stop.open();
     defer stop.close();
     var ui_owner: UiOwner = .{ .env = env };
@@ -617,7 +617,7 @@ fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
         var fds = [_]std.posix.pollfd{
             .{ .fd = stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = try service.fd(), .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = service.ui_owner.displayFd(), .events = std.posix.POLL.IN, .revents = 0 },
+            service.ui_owner.displayPollFd(),
         };
         const ready = try std.posix.poll(&fds, timeout);
         if (fds[0].revents != 0) {

@@ -63,7 +63,7 @@ pub const Banner = struct {
 
     /// Whether the compositor has retired the layer.
     pub fn closed(banner: *const Banner) bool {
-        return if (banner.wayland_surface) |surface| surface.closed or surface.display.failed else false;
+        return if (banner.wayland_surface) |surface| surface.closed() or surface.display.failed else false;
     }
 
     /// Invalidate layout and try to draw the newest presentation.
@@ -76,9 +76,8 @@ pub const Banner = struct {
     pub fn turn(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !bool {
         const surface = banner.wayland_surface orelse return false;
         if (banner.closed()) return error.BannerClosed;
-        const input = &surface.display.input;
-        while (input.popFor(surface.surface.?.id)) |event| {
-            switch (event.value) {
+        while (try surface.nextEvent()) |event| {
+            switch (event) {
                 .button => |button| {
                     if (button.code != 272 or !button.pressed) continue;
                     const presented = banner.presented orelse continue;

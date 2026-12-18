@@ -294,7 +294,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
-            .display = pollFd(ui_owner.displayFd()),
+            .display = ui_owner.displayPollFd(),
             .panel_clock = pollFd(if (panel_host) |*host| host.clockFd() else -1),
             .panel_desktop = pollFd(if (panel_host) |*host| host.desktopFd() else -1),
             .panel_menu = pollFd(if (panel_host) |*host| host.menuFd() else -1),
