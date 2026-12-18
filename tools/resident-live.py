@@ -8,7 +8,8 @@ import json, os, re, shutil, statistics, struct, subprocess, tempfile, time, zli
 # baseline is an optional explicit comparison executable.
 import sys
 
-assert len(sys.argv) == 2 or (len(sys.argv) == 4 and sys.argv[2] == "--tray-canary")
+clipboard_only = len(sys.argv) == 3 and sys.argv[2] == "--clipboard-only"
+assert len(sys.argv) == 2 or clipboard_only or (len(sys.argv) == 4 and sys.argv[2] == "--tray-canary")
 canary = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
 candidate = Path(sys.argv[1]).resolve()
 repo = Path(__file__).resolve().parent.parent
@@ -771,15 +772,17 @@ def picker_only_ab(names):
 
 def roles(name, role):
     if role in ("picker", "notification"):
-        return log(name).count(f"native {role} first attach") + log(name).count(
-            f'"wayspot-{role}")'
-        )
+        return sum(log(name).count(marker) for marker in (
+            f"{role} surface first attach", f"native {role} first attach", f'"wayspot-{role}")'
+        ))
     return log(name).count(f'"wayspot-{role}")')
 
 
 def new_attach(name, role, offset=0):
     text = log(name)[offset:]
-    if role in ("picker", "notification") and f"native {role} first attach" in text:
+    if role in ("picker", "notification") and any(marker in text for marker in (
+        f"{role} surface first attach", f"native {role} first attach"
+    )):
         return True
     m = re.search(
         r'get_layer_surface\(new id zwlr_layer_surface_v1[#@](\d+), wl_surface[#@](\d+),[^\n]+"wayspot-'
@@ -794,6 +797,8 @@ def new_attach(name, role, offset=0):
 
 def verify_clipboard():
     """Exercise capture with no visible UI, using only the disposable seat."""
+    import hashlib
+    import socket
     import sqlite3
     from contextlib import closing
 
@@ -887,6 +892,28 @@ def verify_clipboard():
         assert not send.search(trace), "requested sensitive clipboard data"
         sensitive = {"requests": 0, "retained": False, "replaced": True}
         last = after
+    # Use the same private restore endpoint as the picker. Select an older
+    # row so a successful paste cannot accidentally read the current copy.
+    retained = rows()
+    with closing(sqlite3.connect(directory / "clipboard.sqlite3")) as db:
+        copy_id, token = db.execute("SELECT id, token FROM copies ORDER BY id LIMIT 1").fetchone()
+    signature = hashlib.sha256(
+        os.fsencode(runtime) + b"\0" + os.fsencode(env["WAYLAND_DISPLAY"])
+    ).hexdigest()[:32]
+    restore = hashlib.sha256(
+        b"wayspot-restore-v1" + signature.encode("ascii") + os.fsencode(directory)
+    ).hexdigest()[:32]
+    tick = time.monotonic_ns() // 1_000_000
+    packet = bytes([1, 0]) + struct.pack("<q", copy_id) + token + tick.to_bytes(6, "little")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as caller:
+        caller.settimeout(5)
+        caller.connect("\0wayspot-resident:" + restore)
+        assert caller.send(packet) == len(packet)
+        receipt = caller.recv(128)
+        assert receipt == b"ok\n", receipt
+    restored = run("wl-paste", "--seat", "seat0", "--no-newline", "--type", "text/plain")
+    assert restored.stdout.encode("utf-8") == retained[0][0], restored.stdout
+    assert rows() == retained, "restore was captured back into its own history"
     assert stop(again) == 0
     stop(last)
     return {
@@ -896,6 +923,7 @@ def verify_clipboard():
         "exclusive": True,
         "contention_recovery": True,
         "restart": True,
+        "restore_exact_without_recapture": True,
         "idle": idle,
     }
 
@@ -1519,6 +1547,12 @@ try:
         print("PRIVATE_JOINED_OBSERVATION_READY", flush=True)
     if canary:
         verify_tray_canary(names)
+        sys.exit(0)
+    if clipboard_only:
+        result = verify_clipboard()
+        assert result.get("restore_exact_without_recapture") and result["sensitive"].get("requests") == 0
+        (out / "receipt.json").write_text(json.dumps(result, indent=2) + "\n")
+        print("CLIPBOARD_PASS", json.dumps(result), flush=True)
         sys.exit(0)
     # Compare the existing deployed standalone architecture in the same fixture.
     oldn = start([baseline, "notifications"], "old-notification", True)

@@ -10,12 +10,21 @@ pub fn build(b: *Build) void {
         .@"text-visual-layout" = true,
     });
 
+    // Qualify clipboard independently from the existing UI/render pin.
+    const clipboard = b.dependency("wattle_clipboard", .{
+        .target = target,
+        .optimize = optimize,
+        .packages = @as([]const []const u8, &.{"wayland_client"}),
+    }).module("wattle_wayland_client");
+
     const cli = b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli");
     const product = rootModule(b, target, optimize, "src/main.zig");
     const tests = rootModule(b, target, optimize, "src/tests.zig");
     const tray = rootModule(b, target, optimize, "tools/tray_canary.zig");
     product.addImport("cli", cli);
     tests.addImport("cli", cli);
+    product.addImport("wattle_wayland_client", clipboard);
+    tests.addImport("wattle_wayland_client", clipboard);
     tests.addAnonymousImport("shell-example.lua", .{ .root_source_file = b.path("assets/examples/shell.lua") });
     addDependencies(b, target, optimize, wattle, product, tests, tray);
 
@@ -268,6 +277,9 @@ fn addLiveTests(b: *Build, wayspot: Build.LazyPath, tests: Build.LazyPath, canar
     b.step("wallpaper-live", "Prove Wayland wallpaper against explicit isolated compositor").dependOn(&wallpaper.step);
     const shell = liveTest(b, "python3", b.path("tools/shell-live.py"), wayspot);
     b.step("shell-live", "Prove unified roles and fault containment on an explicit private compositor").dependOn(&shell.step);
+    const clipboard = liveTest(b, "python3", resident, wayspot);
+    clipboard.addArg("--clipboard-only");
+    b.step("clipboard-live", "Prove private clipboard capture, filtering and restore").dependOn(&clipboard.step);
     const combined = liveTest(b, "python3", resident, wayspot);
     b.step("resident-live", "Prove all capabilities in an explicit isolated session").dependOn(&combined.step);
     const tray = liveTest(b, "python3", resident, wayspot);

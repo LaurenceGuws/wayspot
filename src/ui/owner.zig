@@ -41,7 +41,7 @@ fn ensureDisplay(self: *Self, allocator: std.mem.Allocator, io: std.Io) !*shm.Di
     while (display.status() == .discovering) try readBefore(display, io, start);
     if (display.status() != .ready) return error.WaylandDisplayNotReady;
     self.connection = display;
-    std.log.info("connection UI connection opened", .{});
+    std.log.info("Wayland connection opened", .{});
     return display;
 }
 
@@ -64,7 +64,7 @@ fn retireIdle(self: *Self) void {
     const display = self.connection.?;
     self.connection = null;
     display.destroy();
-    std.log.info("connection UI connection retired", .{});
+    std.log.info("Wayland connection retired", .{});
 }
 
 /// Reads one ready compositor turn within the caller's original two-second wait budget.

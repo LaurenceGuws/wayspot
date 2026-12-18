@@ -6,7 +6,8 @@ const linux = std.os.linux;
 const sql = @import("sqlite");
 const History = @import("history.zig");
 const Self = @This();
-const ext = @import("wayland-protocols").ext;
+const wayland = @import("wattle_wayland_client");
+const clipboard = wayland.clipboard;
 const timeout = 30_000;
 
 /// Separate endpoint for exactly one directory and Wayland session.
@@ -65,7 +66,7 @@ hash: std.hash.XxHash64 = .init(0),
 written: i64 = 0,
 deadline: u64,
 chunks: ?*sql.sqlite3_stmt = null,
-source: ?ext.DataControlSourceV1 = null,
+source: ?wayland.objects.Handle = null,
 observed: bool = false,
 readers: [capacity]Reader = @splat(.{}),
 
@@ -176,10 +177,13 @@ pub fn offers(self: *const Self, name: []const u8) bool {
 }
 
 /// Hand the protocol all supported representations plus a one-publication echo tag.
-pub fn advertise(self: *Self, session: *@import("wayland-wire").Session) !void {
-    try self.source.?.offer(session, self.mime);
-    for (types) |name| if (!std.mem.eql(u8, name, self.mime) and self.offers(name)) try self.source.?.offer(session, name);
-    try self.source.?.offer(session, &self.marker);
+pub fn advertise(self: *Self, conn: *wayland.Connection) !void {
+    const source = self.source.?;
+    var bytes: [256]u8 = undefined;
+    try (try clipboard.advertise(&conn.objects, source, self.mime, &bytes)).enqueue(conn);
+    for (types) |name| if (!std.mem.eql(u8, name, self.mime) and self.offers(name))
+        try (try clipboard.advertise(&conn.objects, source, name, &bytes)).enqueue(conn);
+    try (try clipboard.advertise(&conn.objects, source, &self.marker, &bytes)).enqueue(conn);
 }
 
 /// Take ownership of a send fd, including unknown MIME, saturation and abandoned readers.

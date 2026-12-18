@@ -563,7 +563,9 @@ capture, ownership, limits, contention, idle cost and restart on the private
 seat. With `wl-copy --sensitive`, the gate checks the producer trace for
 zero requests across idle and restart, then checks that ordinary capture
 resumes. The receipt records skips for missing wl-clipboard or missing
-sensitive-copy support.
+sensitive-copy support. `zig build clipboard-live` uses the same private
+fixture but runs only the clipboard cases. It requires sensitive-copy
+support and checks exact restore without recapturing the restored item.
 
 The opt-in `zig build native-surface-live` gate exercises the candidate
 Wayland SHM surface owner on a disposable single-output Snowman session. Set
