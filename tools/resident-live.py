@@ -775,7 +775,10 @@ def roles(name, role):
         return sum(log(name).count(marker) for marker in (
             f"{role} surface first attach", f"native {role} first attach", f'"wayspot-{role}")'
         ))
-    return log(name).count(f'"wayspot-{role}")')
+    text = log(name)
+    if role == "wallpaper":
+        return text.count("wallpaper layer opened") or text.count('"wayspot-wallpaper")')
+    return text.count(f'"wayspot-{role}")')
 
 
 def new_attach(name, role, offset=0):

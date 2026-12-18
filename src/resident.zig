@@ -7,7 +7,7 @@ const UiOwner = @import("ui/owner.zig");
 const Picker = @import("picker/session.zig");
 const picker = @import("picker/root.zig");
 const Notification = @import("notifications/root.zig").Service;
-const Wallpaper = @import("wallpaper/wayland.zig").Service;
+const Wallpaper = @import("wallpaper/service.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
 const Shell = @import("shell_generation.zig");
 const PanelHost = @import("shell_panels.zig").Host;
@@ -46,7 +46,7 @@ pub const Config = struct {
 
 /// Derives the session identity from its exact runtime and display names.
 pub fn signature(init: std.process.Init) ![32]u8 {
-    return @import("wallpaper/wayland.zig").sessionIdentifier(init.environ_map.get("XDG_RUNTIME_DIR") orelse return error.RuntimeDirectoryMissing, init.environ_map.get("WAYLAND_DISPLAY") orelse return error.WaylandDisplayMissing);
+    return @import("wallpaper/service.zig").sessionIdentifier(init.environ_map.get("XDG_RUNTIME_DIR") orelse return error.RuntimeDirectoryMissing, init.environ_map.get("WAYLAND_DISPLAY") orelse return error.WaylandDisplayMissing);
 }
 
 /// Sends one control command and exposes its accepted receipt or refusal.

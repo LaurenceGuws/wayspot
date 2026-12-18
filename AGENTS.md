@@ -51,14 +51,14 @@ the upstream project itself. Do not encode one developer machine's filesystem
 layout into Wayspot's product or contributor contract.
 
 The pinned Wattle dependency owns CPU drawing, bounded raster decoding,
-text presentation and concrete UI widgets. Wallpaper uses render/image;
+text presentation and concrete UI widgets. Wallpaper uses render/image/Window;
 notification banners and the picker use render/UI. Select the exact UI
 and image packages, with visual layout for the picker, rather than the
 entire Wattle distribution. Preserve STB, Wattle Text, Unicode and font
 provenance and license notices. Do not duplicate those sources or
-reintroduce SDL into Wayspot. Wayland owns UI
-presentation and input; application editing, tray, notifications and window
-focus remain product-owned. Protocol XML used by the resident lives under
+reintroduce SDL into Wayspot. Wattle Window owns wallpaper presentation;
+image selection, crop and rotation stay here. Application editing, tray,
+notifications and window focus remain product-owned. Protocol XML used by the resident lives under
 `protocols/`. Changes to Wattle must qualify the actual consumer before
 updating its exact commit and content hash.
 

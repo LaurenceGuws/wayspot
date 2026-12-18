@@ -780,10 +780,9 @@ Zig scaling uses pixel-centre sampling and round-half-up channels;
 PNG matte and interpolation rounding can differ from SDL by a channel
 level. No additional wallpaper extensions are enabled.
 
-Wallpaper discovery is fresh at process start. One Wayland connection owns
-one persistent background layer per current output. Its physical buffer size
-comes from committed `wl_output` mode/transform facts and the logical destination
-comes from that layer's configure event. Output coordinates, workspace state,
+Wallpaper discovery is fresh at process start. Wattle owns one connection
+and presents one persistent background layer per current output. Wayspot
+reads Wattle’s committed output size and the layer’s configured destination. Output coordinates, workspace state,
 window focus and input events are irrelevant. Unchanged configure events are
 acknowledged without republishing. Rotation replaces immutable buffers, not
 surfaces or connections; adding/removing an output affects only its layer.
@@ -873,15 +872,16 @@ Wayspot is developed and tested with official Zig `0.17.0` on Arch Linux, also
 recorded in `.zigversion` and the Zig package manifest. The pinned
 [Wattle](https://github.com/LaurenceGuws/wattle) Zig dependency owns
 CPU drawing, bounded raster decoding and the exact Howl Text and font
-snapshots. Wallpaper uses its render and image modules.
+snapshots. Wallpaper also uses Wattle Window for output discovery,
+background layers and static buffer publication.
 Notifications and picker use its render and UI modules; the picker
 also uses the shared bounded image decoder and transparent resize. The
 Wattle dependency is explicitly CPU-only; its legacy comparison graph
 is not a Wayspot build or test dependency.
 The pinned cli-mod dependency owns command admission, discovery, help and
 shell registrations. Wayspot owns capability execution and application ranking.
-System FreeType and HarfBuzz provide text support. Wayspot keeps
-Wayland surface/input ownership, libxkbcommon and D-Bus dependencies.
+System FreeType and HarfBuzz provide text support. Wayspot still owns
+picker and shell surface/input handling and uses libxkbcommon and D-Bus.
 The clipboard trial also links system SQLite 3. Notifications link system libcanberra
 and use the freedesktop sound theme.
 `zig build test` runs product and Wattle tests. No sibling checkout is

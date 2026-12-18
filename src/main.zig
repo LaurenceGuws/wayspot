@@ -9,7 +9,7 @@ const desktop_files = @import("apps/desktop_files.zig");
 const launch = @import("apps/launch.zig");
 const notification = @import("notifications/history.zig");
 const Picker = @import("picker/session.zig");
-const wallpaper = @import("wallpaper/wayland.zig");
+const wallpaper = @import("wallpaper/service.zig");
 const resident = @import("resident.zig");
 
 /// Dispatches one foreground desktop capability or the default application picker.

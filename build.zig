@@ -10,17 +10,23 @@ pub fn build(b: *Build) void {
         .@"text-visual-layout" = true,
     });
 
-    // Qualify clipboard independently from the existing UI/render pin.
-    const clipboard = b.dependency("wattle_clipboard", .{
+    // Keep the Wayland migration independent from the existing UI/render pin.
+    const platform = b.dependency("wattle_wayland", .{
         .target = target,
         .optimize = optimize,
-        .packages = @as([]const []const u8, &.{"wayland_client"}),
-    }).module("wattle_wayland_client");
+        .packages = @as([]const []const u8, &.{ "wayland_client", "window" }),
+        .@"window-backends" = .native,
+        .@"window-input" = false,
+    });
+    const clipboard = platform.module("wattle_wayland_client");
+    const wallpaper_window = platform.module("wattle_window_native_cpu");
 
     const cli = b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli");
     const product = rootModule(b, target, optimize, "src/main.zig");
     const tests = rootModule(b, target, optimize, "src/tests.zig");
     const tray = rootModule(b, target, optimize, "tools/tray_canary.zig");
+    product.addImport("wattle_window", wallpaper_window);
+    tests.addImport("wattle_window", wallpaper_window);
     product.addImport("cli", cli);
     tests.addImport("cli", cli);
     product.addImport("wattle_wayland_client", clipboard);
@@ -184,57 +190,6 @@ fn addDependencies(
         root.addImport("xkb_c", xkb_c);
         root.linkSystemLibrary("xkbcommon", .{});
     }
-    addWallpaper(b, target, optimize, &roots, layer_xml, viewport_xml, xml.path(b, "stable/xdg-shell/xdg-shell.xml"));
-}
-
-// Wallpaper still uses libwayland. The C shim includes the generated
-// layer-shell implementation and links the viewporter and XDG definitions.
-fn addWallpaper(
-    b: *Build,
-    target: Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    roots: []const *Build.Module,
-    layer_xml: Build.LazyPath,
-    viewport_xml: Build.LazyPath,
-    xdg_shell_xml: Build.LazyPath,
-) void {
-    const layer_header = waylandHeader(b, layer_xml, "wlr-layer-shell-unstable-v1");
-    const layer_code = waylandCode(b, layer_xml, "wlr-layer-shell-unstable-v1");
-    const viewport_header = waylandHeader(b, viewport_xml, "viewporter");
-    const viewport_code = waylandCode(b, viewport_xml, "viewporter");
-    // Layer-shell's get_popup signature references xdg_popup_interface
-    // even though wallpaper never invokes that request. Use the exact
-    // same pinned xdg-shell XML as the bindings, not SDL symbols.
-    const xdg_shell_code = waylandCode(b, xdg_shell_xml, "xdg-shell");
-    const wayland_protocol_module = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    wayland_protocol_module.addIncludePath(layer_header.dirname());
-    wayland_protocol_module.addIncludePath(layer_code.dirname());
-    wayland_protocol_module.addIncludePath(viewport_header.dirname());
-    wayland_protocol_module.addIncludePath(b.path("src/wayland"));
-    wayland_protocol_module.addCSourceFile(.{ .file = b.path("src/wayland/protocol.c") });
-    wayland_protocol_module.addCSourceFile(.{ .file = viewport_code });
-    wayland_protocol_module.addCSourceFile(.{ .file = xdg_shell_code });
-    wayland_protocol_module.linkSystemLibrary("wayland-client", .{});
-    const wayland_protocol = b.addLibrary(.{
-        .name = "wayspot_wayland_protocol",
-        .linkage = .static,
-        .root_module = wayland_protocol_module,
-    });
-    const wayland_translate = b.addTranslateC(.{
-        .root_source_file = b.path("src/wayland/protocol.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    wayland_translate.linkSystemLibrary("wayland-client", .{});
-    const wayland_c = wayland_translate.createModule();
-    for (roots) |root| {
-        root.linkLibrary(wayland_protocol);
-        root.addImport("wayland_c", wayland_c);
-    }
 }
 
 fn addChecks(b: *Build, test_step: *Build.Step) void {
@@ -295,22 +250,6 @@ fn liveTest(b: *Build, interpreter: []const u8, script: Build.LazyPath, binary: 
     command.setCwd(b.path("."));
     command.has_side_effects = true;
     return command;
-}
-
-fn waylandHeader(
-    b: *Build,
-    xml: Build.LazyPath,
-    name: []const u8,
-) Build.LazyPath {
-    const command = b.addSystemCommand(&.{ "wayland-scanner", "client-header" });
-    command.addFileArg(xml);
-    return command.addOutputFileArg(b.fmt("{s}-client.h", .{name}));
-}
-
-fn waylandCode(b: *Build, xml: Build.LazyPath, name: []const u8) Build.LazyPath {
-    const command = b.addSystemCommand(&.{ "wayland-scanner", "private-code" });
-    command.addFileArg(xml);
-    return command.addOutputFileArg(b.fmt("{s}.c", .{name}));
 }
 
 fn optimizeOption(b: *Build) std.builtin.OptimizeMode {

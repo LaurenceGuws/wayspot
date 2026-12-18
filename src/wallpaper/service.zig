@@ -4,7 +4,10 @@ const std = @import("std");
 const wallpaper = @import("root.zig");
 const render = @import("wattle_render");
 const codec = @import("wattle_image");
-const wl = @import("wayland_c");
+const window = @import("wattle_window");
+const LayerSurface = window.LayerSurface;
+const StaticBuffer = window.StaticBuffer;
+const OutputId = window.Window.OutputId;
 const outputs = @import("outputs.zig");
 const Stop = @import("../stop.zig");
 
@@ -713,37 +716,25 @@ fn fuzzImage(format: wallpaper.ImageFormat, smith: *std.testing.Smith) !void {
 // replace pixels, never the surface. Only registry removal or layer.closed
 // retires that role. The array is never moved while callbacks borrow entries.
 const Output = struct {
-    id: ?u32 = null,
-    proxy: ?*wl.wl_output = null,
-    surface: ?*wl.wl_surface = null,
-    layer: ?*wl.zwlr_layer_surface_v1 = null,
-    viewport: ?*wl.wp_viewport = null,
-    buffer: ?*wl.wl_buffer = null,
+    id: ?OutputId = null,
+    layer: LayerSurface = undefined,
+    layer_live: bool = false,
     facts: outputs.Facts = .{},
+    observed_pixels: ?window.geometry.Extent = null,
     suspended: bool = false,
     reopen_at: ?u64 = null,
 
-    fn destroyRole(self: *Output) void {
-        if (self.buffer) |buffer| wl.wl_buffer_destroy(buffer);
-        if (self.viewport) |viewport| wl.wayspot_viewport_destroy(viewport);
-        if (self.layer) |layer| wl.wayspot_layer_surface_destroy(layer);
-        if (self.surface) |surface| wl.wl_surface_destroy(surface);
-        self.buffer = null;
-        self.viewport = null;
-        self.layer = null;
-        self.surface = null;
+    fn destroyRole(self: *Output, display: *window.Window.Display) !void {
+        if (!self.layer_live) return;
+        self.layer_live = false;
         self.facts.logical = null;
         self.facts.published = null;
-    }
-
-    fn destroy(self: *Output) void {
-        self.destroyRole();
-        if (self.proxy) |proxy| wl.wl_output_release(proxy);
-        self.* = .{};
+        if (display.conn.failure() == null) try self.layer.destroy(display.conn);
+        std.log.info("wallpaper layer retired", .{});
     }
 
     fn mayCreate(self: *Output, now: u64) bool {
-        if (self.id == null or self.facts.pixels == null or self.surface != null) return false;
+        if (self.id == null or self.facts.pixels == null or self.layer_live) return false;
         if (!self.suspended) return true;
         // A closed role on a still-advertised output is exceptional.
         // Recover at a bounded deadline, not immediately in the callback.
@@ -767,63 +758,26 @@ const Output = struct {
         }
     }
 
-    fn commitFacts(self: *Output) void {
-        if (self.facts.done() catch |err| {
-            std.log.warn("wallpaper output geometry refused: {s}", .{@errorName(err)});
+    fn updatePixels(self: *Output, extent: window.geometry.Extent) void {
+        if (std.meta.eql(self.observed_pixels, @as(?window.geometry.Extent, extent))) return;
+        self.observed_pixels = extent;
+        if (self.facts.updatePixels(.{ .width = extent.width, .height = extent.height }) catch |err| {
+            std.log.warn("wallpaper output geometry refused: {t}", .{err});
             return;
         }) {
             self.suspended = false;
             self.reopen_at = null;
         }
     }
-
-    fn createRole(self: *Output, display: *Display) !void {
-        std.debug.assert(self.surface == null and self.proxy != null);
-        self.surface = wl.wl_compositor_create_surface(display.compositor.?) orelse return error.SurfaceCreateFailed;
-        errdefer self.destroyRole();
-        const region = wl.wl_compositor_create_region(display.compositor.?) orelse return error.SurfaceRegionFailed;
-        wl.wl_surface_set_input_region(self.surface.?, region);
-        wl.wl_region_destroy(region);
-        self.layer = wl.wayspot_layer_shell_get_surface(display.shell.?, self.surface.?, self.proxy.?, wl.WAYSPOT_LAYER_BACKGROUND, "wayspot-wallpaper") orelse return error.SurfaceLayerFailed;
-        if (wl.wayspot_layer_surface_add_listener(self.layer.?, &layer_listener, self) != 0) return error.SurfaceLayerFailed;
-        const layer = self.layer.?;
-        wl.wayspot_layer_surface_set_size(layer, 0, 0);
-        wl.wayspot_layer_surface_set_anchor(layer, wl.WAYSPOT_ANCHOR_TOP | wl.WAYSPOT_ANCHOR_BOTTOM | wl.WAYSPOT_ANCHOR_LEFT | wl.WAYSPOT_ANCHOR_RIGHT);
-        wl.wayspot_layer_surface_set_exclusive_zone(layer, -1);
-        wl.wayspot_layer_surface_set_keyboard(layer, wl.WAYSPOT_KEYBOARD_NONE);
-        self.viewport = wl.wayspot_viewporter_get_viewport(display.viewporter.?, self.surface.?) orelse return error.SurfaceViewportFailed;
-        wl.wl_surface_commit(self.surface.?);
-    }
 };
 
 const Display = struct {
-    connection: ?*wl.wl_display = null,
-    registry: ?*wl.wl_registry = null,
-    initial_sync: ?*wl.wl_callback = null,
-    compositor: ?*wl.wl_compositor = null,
-    shm: ?*wl.wl_shm = null,
-    viewporter: ?*wl.wp_viewporter = null,
-    shell: ?*wl.zwlr_layer_shell_v1 = null,
-    required_names: RequiredNames = .{},
-    required_removed: bool = false,
+    domain: window.Domain = window.Domain.init(1),
+    connection: ?*window.Window.Display = null,
     records: [wallpaper.monitor_capacity]Output = @splat(.{}),
     ready: bool = false,
-    failed: bool = false,
 
-    const RequiredNames = struct {
-        compositor: ?u32 = null,
-        shm: ?u32 = null,
-        viewporter: ?u32 = null,
-        shell: ?u32 = null,
-
-        fn contains(self: RequiredNames, id: u32) bool {
-            return self.compositor == id or self.shm == id or
-                self.viewporter == id or self.shell == id;
-        }
-    };
-
-    fn reserveOutput(self: *Display, id: u32, version: u32) !*Output {
-        if (version < 3) return error.WaylandOutputVersionUnsupported;
+    fn reserveOutput(self: *Display, id: OutputId) !*Output {
         for (&self.records) |*output| {
             if (output.id == id) return error.WaylandOutputDuplicate;
         }
@@ -836,60 +790,86 @@ const Display = struct {
         return error.WaylandOutputCapacityExceeded;
     }
 
-    fn removeGlobal(self: *Display, id: u32) void {
-        // A removed global can still have a live proxy, but subsequent
-        // requests to it may be ignored. Do not advertise publication on it.
-        if (self.required_names.contains(id)) {
-            self.required_removed = true;
-            return;
-        }
+    fn removeOutput(self: *Display, id: OutputId) !void {
         for (&self.records) |*output| {
-            if (output.id == id) {
-                output.destroy();
-                return;
-            }
+            if (output.id != id) continue;
+            if (self.connection) |display| try output.destroyRole(display);
+            output.* = .{};
+            return;
         }
     }
 
-    fn connect(self: *Display) !void {
+    fn connect(self: *Display, allocator: std.mem.Allocator, env: *std.process.Environ.Map) !void {
         std.debug.assert(self.connection == null);
-        self.connection = wl.wl_display_connect(null) orelse return error.WaylandConnectFailed;
-        errdefer self.deinit();
-        self.registry = wl.wl_display_get_registry(self.connection.?) orelse return error.WaylandRegistryFailed;
-        if (wl.wl_registry_add_listener(self.registry.?, &registry_listener, self) != 0) return error.WaylandRegistryFailed;
-        self.initial_sync = wl.wl_display_sync(self.connection.?) orelse return error.WaylandSyncFailed;
-        if (wl.wl_callback_add_listener(self.initial_sync.?, &sync_listener, self) != 0) return error.WaylandSyncFailed;
+        // Wallpaper owns a separate connection; never adopt a descriptor
+        // that another resident component might already be driving.
+        if (env.get("WAYLAND_SOCKET") != null) return error.InheritedWaylandSocket;
+        const byte_limit = wallpaper.monitor_pixel_capacity * @sizeOf(u32);
+        self.connection = window.Window.Display.open(allocator, &self.domain, env, .{
+            .surfaces = 1,
+            .buffers_per_surface = 1,
+            .max_side = 16384,
+            .max_buffer_bytes = byte_limit,
+            .mapped_bytes = byte_limit,
+        }) catch |err| switch (err) {
+            error.FileNotFound, error.ConnectionRefused, error.ConnectWouldBlock, error.ConnectInterrupted => return error.WaylandConnectFailed,
+            else => return err,
+        };
+        std.log.info("wallpaper display opened", .{});
     }
 
     fn deinit(self: *Display) void {
-        if (self.connection) |connection| {
-            // Never retain or recycle backing memory; even a compositor that
-            // still references a retired wl_buffer owns its immutable SHM.
-            for (&self.records) |*output| output.destroy();
-            if (self.initial_sync) |sync| wl.wl_callback_destroy(sync);
-            if (self.shell) |shell| wl.wayspot_layer_shell_destroy(shell);
-            if (self.viewporter) |viewporter| wl.wayspot_viewporter_destroy(viewporter);
-            if (self.shm) |shm| wl.wl_shm_destroy(shm);
-            if (self.compositor) |compositor| wl.wl_compositor_destroy(compositor);
-            if (self.registry) |registry| wl.wl_registry_destroy(registry);
-            if (wl.wl_display_flush(connection) < 0)
-                std.log.debug("wallpaper teardown flush incomplete", .{});
-            wl.wl_display_disconnect(connection);
+        if (self.connection) |display| {
+            for (&self.records) |*output| output.destroyRole(display) catch |err| {
+                std.log.debug("wallpaper layer teardown: {t}", .{err});
+            };
+            if (display.conn.failure() == null) {
+                // zig-audit: acknowledge discard
+                // reason: Teardown tries one bounded flush, then the display closes the connection.
+                _ = display.flushSome() catch .idle;
+            }
+            display.destroy() catch |err| {
+                // This synchronous owner holds no Window surfaces or leases.
+                std.debug.panic("wallpaper display retirement: {t}", .{err});
+            };
         }
+        self.domain.deinit() catch |err| {
+            // The display above was the only domain claim.
+            std.debug.panic("wallpaper domain retirement: {t}", .{err});
+        };
         self.* = .{};
     }
 
-    fn dispatch(self: *Display) !void {
-        if (wl.wl_display_dispatch_pending(self.connection.?) < 0) return displayError(self.connection.?);
-        if (self.required_removed) return error.WaylandGlobalMissing;
-        if (self.failed) return error.WaylandOutputRegistrationFailed;
-        if (self.ready and (self.compositor == null or self.shm == null or self.viewporter == null or self.shell == null)) return error.WaylandGlobalMissing;
-    }
-
-    fn ensureRoles(self: *Display, now: u64) !void {
+    fn syncOutputs(self: *Display, now: u64) !void {
+        const display = self.connection.?;
+        self.ready = display.ready();
         if (!self.ready) return;
+        const snapshot = display.outputSnapshot();
         for (&self.records) |*output| {
-            if (output.mayCreate(now)) try output.createRole(self);
+            const id = output.id orelse continue;
+            for (snapshot) |entry| {
+                if (entry) |current| if (current.id == id) break;
+            } else try self.removeOutput(id);
+        }
+        for (snapshot) |entry| {
+            const current = entry orelse continue;
+            const output = for (&self.records) |*record| {
+                if (record.id == current.id) break record;
+            } else try self.reserveOutput(current.id);
+            if (current.pixels) |extent| output.updatePixels(extent);
+            if (output.layer_live) {
+                if (output.layer.closed) {
+                    try output.destroyRole(display);
+                    output.suspended = true;
+                } else if (output.layer.configured) |extent| {
+                    output.configure(extent.width, extent.height);
+                } else output.facts.logical = null;
+            }
+            if (output.mayCreate(now)) {
+                try display.createLayerSurface(&output.layer, current.id, .background, "wayspot-wallpaper");
+                output.layer_live = true;
+                std.log.info("wallpaper layer opened", .{});
+            }
         }
     }
 
@@ -941,26 +921,20 @@ const Display = struct {
     }
 
     fn publish(self: *Display, source: *Source, allocator: std.mem.Allocator, image: *const wallpaper.Image, pending: Plan, stop_fd: std.posix.fd_t) !void {
-        try publishBuffers(*wl.wl_buffer, self, source, allocator, try wallpaper.imageView(image), pending, stop_fd);
+        try publishBuffers(StaticBuffer, self, source, allocator, try wallpaper.imageView(image), pending, stop_fd);
         try flush(source, self.connection.?, stop_fd);
-        if (pending.count != 0) std.log.info("wallpaper published {d} output surfaces", .{self.publishedCount()});
+        if (pending.count != 0) std.log.info("wallpaper published {d} output surfaces ({d} attachments)", .{ self.publishedCount(), pending.count });
     }
 
-    fn discardBuffer(_: *Display, buffer: *wl.wl_buffer) void {
-        wl.wl_buffer_destroy(buffer);
+    fn discardBuffer(self: *Display, buffer: StaticBuffer) void {
+        const display = self.connection.?;
+        if (display.conn.failure() != null) return;
+        buffer.destroy(display.conn) catch |err| std.log.debug("wallpaper candidate retirement: {t}", .{err});
     }
 
-    fn commitBuffer(self: *Display, index: usize, geometry: outputs.Geometry, buffer: *wl.wl_buffer) void {
+    fn commitBuffer(self: *Display, index: usize, geometry: outputs.Geometry, buffer: *?StaticBuffer) !void {
         const output = &self.records[index];
-        wl.wayspot_viewport_set_destination(output.viewport.?, @intCast(geometry.logical.width), @intCast(geometry.logical.height));
-        wl.wl_surface_attach(output.surface.?, buffer, 0, 0);
-        wl.wl_surface_damage_buffer(output.surface.?, 0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
-        wl.wl_surface_commit(output.surface.?);
-        // wl_surface.attach permits destroying a committed wl_buffer before
-        // release when its backing storage is never reused. No NULL attach,
-        // release wait, frame callback, or second layer is necessary.
-        if (output.buffer) |old| wl.wl_buffer_destroy(old);
-        output.buffer = buffer;
+        try output.layer.publish(self.connection.?.conn, buffer, .{ .width = geometry.logical.width, .height = geometry.logical.height });
         output.facts.published = geometry;
     }
 
@@ -972,41 +946,10 @@ const Display = struct {
         return n;
     }
 
-    fn createBuffer(self: *Display, io: std.Io, pixels: *const wallpaper.Cover) !*wl.wl_buffer {
-        const length = pixels.pixels.len * @sizeOf(u32);
-        const fd = try createBacking(io, std.mem.sliceAsBytes(pixels.pixels));
-        defer closeFd(fd);
-        const pool = wl.wl_shm_create_pool(self.shm.?, fd, @intCast(length)) orelse return error.SurfacePoolFailed;
-        defer wl.wl_shm_pool_destroy(pool);
-        const buffer = wl.wl_shm_pool_create_buffer(pool, 0, @intCast(pixels.width), @intCast(pixels.height), @intCast(pixels.pitch), wl.WL_SHM_FORMAT_XRGB8888) orelse return error.SurfaceBufferFailed;
-        errdefer wl.wl_buffer_destroy(buffer);
-        if (wl.wl_buffer_add_listener(buffer, &buffer_listener, null) != 0) return error.SurfaceBufferFailed;
-        return buffer;
+    fn createBuffer(self: *Display, io: std.Io, pixels: *const wallpaper.Cover) !StaticBuffer {
+        return self.connection.?.prepareStaticBuffer(io, .{ .width = pixels.width, .height = pixels.height }, wallpaper.monitor_pixel_capacity * @sizeOf(u32), std.mem.sliceAsBytes(pixels.pixels));
     }
 };
-
-// Write through the descriptor rather than faulting a sparse shared mapping.
-// The kernel reports backing allocation failure as an ordinary write error;
-// no writable mapping or partially populated buffer escapes this owner.
-fn createBacking(io: std.Io, bytes: []const u8) !std.posix.fd_t {
-    std.debug.assert(bytes.len > 0);
-    const fd = try std.posix.memfd_create("wayspot-wallpaper", std.os.linux.MFD.CLOEXEC);
-    errdefer closeFd(fd);
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-    try writeBacking(file, io, bytes);
-    return fd;
-}
-
-fn writeBacking(file: std.Io.File, io: std.Io, bytes: []const u8) !void {
-    var written: usize = 0;
-    // Positive progress bounds the number of writes by the byte extent.
-    while (written < bytes.len) {
-        const count = try file.writePositional(io, &.{bytes[written..]}, written);
-        if (count == 0) return error.SurfaceBackingWriteIncomplete;
-        std.debug.assert(count <= bytes.len - written);
-        written += count;
-    }
-}
 
 // Prepare every required immutable buffer before touching any displayed
 // content. Failed allocation/scale/buffer creation retires only candidates.
@@ -1044,183 +987,9 @@ fn publishBuffers(
     try checkStop(source.io, stop_fd);
     for (plan.targets, 0..) |target, index| {
         const geometry = target orelse continue;
-        destination.commitBuffer(index, geometry, buffers[index].?);
-        buffers[index] = null;
+        try destination.commitBuffer(index, geometry, &buffers[index]);
     }
 }
-
-fn displayError(connection: *wl.wl_display) error{ WaylandDisplayLost, WaylandProtocolError } {
-    return if (wl.wl_display_get_error(connection) == @backingInt(std.posix.E.PROTO)) error.WaylandProtocolError else error.WaylandDisplayLost;
-}
-
-const registry_listener = wl.wl_registry_listener{
-    .global = registryGlobal,
-    .global_remove = registryRemove,
-};
-const sync_listener = wl.wl_callback_listener{ .done = registryReady };
-
-// The listener installation borrows stable, correctly aligned owner storage
-// for the entire lifetime of the corresponding libwayland proxy.
-// zig-audit: acknowledge anyopaque
-// reason: libwayland listener userdata carries the stable Display owner.
-fn displayContext(data: ?*anyopaque) *Display {
-    std.debug.assert(data != null);
-    // zig-audit: acknowledge ptr_cast
-    // reason: Restore the Display pointer originally supplied to the listener.
-    // zig-audit: acknowledge align_cast
-    // reason: Listener installation passes an aligned Display allocation.
-    return @ptrCast(@alignCast(data.?));
-}
-
-// zig-audit: acknowledge anyopaque
-// reason: libwayland listener userdata carries one stable output array entry.
-fn outputContext(data: ?*anyopaque) *Output {
-    std.debug.assert(data != null);
-    // zig-audit: acknowledge ptr_cast
-    // reason: Restore the Output pointer supplied when installing its listener.
-    // zig-audit: acknowledge align_cast
-    // reason: Output records remain aligned and unmoved while proxies exist.
-    return @ptrCast(@alignCast(data.?));
-}
-
-// A single compile-time pairing of interface metadata and resulting proxy
-// type prevents binding one interface and treating it as another.
-fn bindGlobal(
-    comptime Proxy: type,
-    registry: ?*wl.wl_registry,
-    id: u32,
-    version: u32,
-) ?*Proxy {
-    const owner = registry orelse return null;
-    const interface = if (Proxy == wl.wl_output)
-        &wl.wl_output_interface
-    else if (Proxy == wl.wl_compositor)
-        &wl.wl_compositor_interface
-    else if (Proxy == wl.wl_shm)
-        &wl.wl_shm_interface
-    else if (Proxy == wl.wp_viewporter)
-        wl.wayspot_viewporter_interface()
-    else if (Proxy == wl.zwlr_layer_shell_v1)
-        wl.wayspot_layer_shell_interface()
-    else
-        @compileError("unsupported wallpaper registry interface");
-    // zig-audit: acknowledge ptr_cast
-    // reason: wl_registry_bind returns the proxy for the exact interface selected above.
-    return @ptrCast(wl.wl_registry_bind(owner, id, interface, version));
-}
-
-// zig-audit: acknowledge anyopaque
-// reason: Matches wl_callback_listener.done userdata ABI.
-fn registryReady(data: ?*anyopaque, callback: ?*wl.wl_callback, _: u32) callconv(.c) void {
-    const self = displayContext(data);
-    std.debug.assert(callback != null and callback == self.initial_sync);
-    wl.wl_callback_destroy(callback);
-    self.initial_sync = null;
-    self.ready = true;
-}
-
-// zig-audit: acknowledge anyopaque
-// reason: Matches wl_registry_listener.global userdata ABI.
-fn registryGlobal(data: ?*anyopaque, registry: ?*wl.wl_registry, id: u32, interface: [*c]const u8, version: u32) callconv(.c) void {
-    const self = displayContext(data);
-    const name = std.mem.span(interface);
-    if (std.mem.eql(u8, name, "wl_output")) {
-        const output = self.reserveOutput(id, version) catch |err| {
-            std.log.warn("wallpaper output registration refused: {s}", .{@errorName(err)});
-            self.failed = true;
-            return;
-        };
-        output.proxy = bindGlobal(wl.wl_output, registry, id, @min(version, 4));
-        if (output.proxy == null or wl.wl_output_add_listener(
-            output.proxy.?,
-            &output_listener,
-            output,
-        ) != 0) self.failed = true;
-    } else if (std.mem.eql(u8, name, "wl_compositor") and self.compositor == null and version >= 4) {
-        self.compositor = bindGlobal(wl.wl_compositor, registry, id, 4);
-        if (self.compositor != null) self.required_names.compositor = id;
-    } else if (std.mem.eql(u8, name, "wl_shm") and self.shm == null and version >= 1) {
-        self.shm = bindGlobal(wl.wl_shm, registry, id, 1);
-        if (self.shm != null) self.required_names.shm = id;
-    } else if (std.mem.eql(u8, name, "wp_viewporter") and self.viewporter == null and version >= 1) {
-        self.viewporter = bindGlobal(wl.wp_viewporter, registry, id, 1);
-        if (self.viewporter != null) self.required_names.viewporter = id;
-    } else if (std.mem.eql(u8, name, "zwlr_layer_shell_v1") and self.shell == null and version >= 1) {
-        self.shell = bindGlobal(wl.zwlr_layer_shell_v1, registry, id, @min(version, 3));
-        if (self.shell != null) self.required_names.shell = id;
-    }
-}
-
-// zig-audit: acknowledge anyopaque
-// reason: Matches wl_registry_listener.global_remove userdata ABI.
-fn registryRemove(data: ?*anyopaque, _: ?*wl.wl_registry, id: u32) callconv(.c) void {
-    displayContext(data).removeGlobal(id);
-}
-
-const output_listener = wl.wl_output_listener{
-    .geometry = outputGeometry,
-    .mode = outputMode,
-    .done = outputDone,
-    .scale = outputScale,
-    .name = outputName,
-    .description = outputDescription,
-};
-// zig-audit: acknowledge anyopaque
-// reason: Matches wl_output_listener.geometry userdata ABI.
-fn outputGeometry(data: ?*anyopaque, _: ?*wl.wl_output, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*c]const u8, _: [*c]const u8, transform: i32) callconv(.c) void {
-    outputContext(data).facts.transform = std.math.cast(u3, transform);
-}
-// zig-audit: acknowledge anyopaque
-// reason: Matches wl_output_listener.mode userdata ABI.
-fn outputMode(data: ?*anyopaque, _: ?*wl.wl_output, flags: u32, width: i32, height: i32, _: i32) callconv(.c) void {
-    if (flags & wl.WL_OUTPUT_MODE_CURRENT == 0) return;
-    const output = outputContext(data);
-    output.facts.mode = if (width > 0 and height > 0)
-        .{ .width = @intCast(width), .height = @intCast(height) }
-    else
-        null;
-}
-// zig-audit: acknowledge anyopaque
-// reason: Matches wl_output_listener.done userdata ABI.
-fn outputDone(data: ?*anyopaque, _: ?*wl.wl_output) callconv(.c) void {
-    outputContext(data).commitFacts();
-}
-// zig-audit: acknowledge anyopaque
-// reason: Required listener ABI; integer scale does not own wallpaper geometry.
-fn outputScale(_: ?*anyopaque, _: ?*wl.wl_output, _: i32) callconv(.c) void {}
-// zig-audit: acknowledge anyopaque
-// reason: Required listener ABI; output names do not own wallpaper geometry.
-fn outputName(_: ?*anyopaque, _: ?*wl.wl_output, _: [*c]const u8) callconv(.c) void {}
-// zig-audit: acknowledge anyopaque
-// reason: Required listener ABI; output descriptions do not own wallpaper geometry.
-fn outputDescription(_: ?*anyopaque, _: ?*wl.wl_output, _: [*c]const u8) callconv(.c) void {}
-
-const layer_listener = wl.wayspot_layer_listener{
-    .configure = layerConfigure,
-    .closed = layerClosed,
-};
-// zig-audit: acknowledge anyopaque
-// reason: Matches layer-surface configure userdata ABI.
-fn layerConfigure(data: ?*anyopaque, layer: ?*wl.zwlr_layer_surface_v1, serial: u32, width: u32, height: u32) callconv(.c) void {
-    const output = outputContext(data);
-    std.debug.assert(layer != null and layer == output.layer);
-    if (layer) |proxy| wl.wayspot_layer_surface_ack_configure(proxy, serial);
-    output.configure(width, height);
-}
-// zig-audit: acknowledge anyopaque
-// reason: Matches layer-surface closed userdata ABI.
-fn layerClosed(data: ?*anyopaque, layer: ?*wl.zwlr_layer_surface_v1) callconv(.c) void {
-    const output = outputContext(data);
-    std.debug.assert(layer != null and layer == output.layer);
-    output.destroyRole();
-    output.suspended = true;
-    output.reopen_at = null;
-    std.log.warn("wallpaper role closed on output {d}", .{output.id orelse 0});
-}
-const buffer_listener = wl.wl_buffer_listener{ .release = bufferReleased };
-// zig-audit: acknowledge anyopaque
-// reason: Required release listener ABI; immutable backing is never recycled.
-fn bufferReleased(_: ?*anyopaque, _: ?*wl.wl_buffer) callconv(.c) void {}
 
 const Ready = struct { stop: bool = false, rotate: bool = false };
 const poll_failure = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
@@ -1269,24 +1038,29 @@ fn waitRotationTest(source: *Source, stop_fd: std.posix.fd_t, timeout: i32) !Rea
 }
 
 // Receipt means the commit requests were written, not a frame was displayed.
-fn flush(source: *Source, connection: *wl.wl_display, stop_fd: std.posix.fd_t) !void {
+fn flush(source: *Source, display: *window.Window.Display, stop_fd: std.posix.fd_t) !void {
     const deadline = source.now() +| 1000;
     while (true) {
-        const result = wl.wl_display_flush(connection);
-        if (result >= 0) return;
-        if (std.posix.errno(result) != .AGAIN) return displayError(connection);
+        switch (try display.flushSome()) {
+            .idle => return,
+            .transferred => continue,
+            .blocked, .interrupted => {},
+        }
         const remaining = deadline -| source.now();
         if (remaining == 0) return error.WaylandDisplayLost;
+        const interest = try display.interest();
+        try display.cancel(interest);
         var fds = [_]std.posix.pollfd{
             .{ .fd = stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = wl.wl_display_get_fd(connection), .events = std.posix.POLL.OUT, .revents = 0 },
+            interest.poll,
         };
+        fds[1].events = std.posix.POLL.OUT;
         if (try pollOnce(source.io, &fds, @intCast(remaining)) == 0) continue;
         if (fds[0].revents != 0) {
             try Stop.consume(source.io, stop_fd);
             return error.Stopped;
         }
-        if (fds[1].revents & poll_failure != 0) return displayError(connection);
+        if (fds[1].revents & poll_failure != 0) return error.WaylandDisplayLost;
     }
 }
 
@@ -1302,7 +1076,8 @@ pub const Service = struct {
     request_deadline: ?u64 = null,
     retry_at: ?u64 = null,
     reconnect_at: u64 = 0,
-    write_pending: bool = false,
+    env: *std.process.Environ.Map = undefined,
+    poll: std.posix.pollfd = .{ .fd = -1, .events = 0, .revents = 0 },
     rotation_result: ?bool = null,
 
     /// Owns the startup catalogue and one admitted encoded image, without a display connection.
@@ -1313,7 +1088,7 @@ pub const Service = struct {
         var first = try wallpaper.choose(&source, init_process.gpa, &catalog);
         first.image.deinit();
         catalog.published = first.index;
-        return .{ .allocator = init_process.gpa, .source = source, .catalog = catalog, .selected = first.encoded };
+        return .{ .allocator = init_process.gpa, .source = source, .catalog = catalog, .selected = first.encoded, .env = init_process.environ_map };
     }
 
     /// Retires display resources, retained image, catalogue and legacy endpoint.
@@ -1356,11 +1131,7 @@ pub const Service = struct {
 
     /// Borrows the current Wayland descriptor and required readiness mask.
     pub fn pollFd(self: *const Service) std.posix.pollfd {
-        return .{
-            .fd = if (self.display.connection) |connection| wl.wl_display_get_fd(connection) else -1,
-            .events = std.posix.POLL.IN | (if (self.write_pending) @as(i16, std.posix.POLL.OUT) else 0),
-            .revents = 0,
-        };
+        return self.poll;
     }
 
     /// Returns milliseconds to the earliest owned deadline, or null when idle.
@@ -1379,7 +1150,7 @@ pub const Service = struct {
         try checkStop(self.source.io, stop_fd);
         if (self.display.connection == null) {
             if (self.source.now() < self.reconnect_at) return;
-            self.display.connect() catch |err| return self.recover(err);
+            self.display.connect(self.allocator, self.env) catch |err| return self.recover(err);
         }
         self.turn(stop_fd) catch |err| return self.recover(err);
     }
@@ -1388,11 +1159,11 @@ pub const Service = struct {
     // reason: Preserve exact Live operations and allocation errors; only transport loss reconnects.
     fn recover(self: *Service, err: anyerror) !void {
         switch (err) {
-            error.WaylandDisplayLost, error.WaylandConnectFailed => {
+            error.ConnectionClosed, error.WaylandDisplayLost, error.WaylandConnectFailed => {
                 self.display.deinit();
                 self.finishRequest(false);
                 self.retry_at = null;
-                self.write_pending = false;
+                self.poll = .{ .fd = -1, .events = 0, .revents = 0 };
                 self.reconnect_at = self.source.now() +| 1000;
                 std.log.warn("wallpaper connection unavailable: {s}", .{@errorName(err)});
             },
@@ -1413,26 +1184,19 @@ pub const Service = struct {
         const catalog = &self.catalog;
         const selected = &self.selected;
         const schedule = &self.schedule;
-        try display.dispatch();
-        // Only the display fd is read here. The common loop owns the command
-        // socket and never competes with libwayland for event dispatch.
         const connection = display.connection.?;
-        if (wl.wl_display_prepare_read(connection) == 0) {
-            var descriptor = [_]std.posix.pollfd{.{ .fd = wl.wl_display_get_fd(connection), .events = std.posix.POLL.IN, .revents = 0 }};
-            var prepared = true;
-            defer if (prepared) wl.wl_display_cancel_read(connection);
-            if (try pollOnce(source.io, &descriptor, 0) != 0) {
-                if (descriptor[0].revents & std.posix.POLL.IN != 0) {
-                    prepared = false;
-                    if (wl.wl_display_read_events(connection) < 0) return displayError(connection);
-                } else if (descriptor[0].revents & poll_failure != 0) {
-                    return displayError(connection);
-                }
-            }
-        }
-        try display.dispatch();
+        var interest = try connection.interest();
+        var descriptor = [_]std.posix.pollfd{interest.poll};
+        // zig-audit: acknowledge discard
+        // reason: This poll has one descriptor; its revents carry the exact readiness.
+        _ = pollOnce(source.io, &descriptor, 0) catch |err| {
+            try connection.cancel(interest);
+            return err;
+        };
+        interest.poll = descriptor[0];
+        try connection.advance(interest);
         const now = source.now();
-        try display.ensureRoles(now);
+        try display.syncOutputs(now);
         if (self.request_deadline) |end| {
             if (now >= end or (self.direct and display.ready and display.count() == 0)) {
                 self.finishRequest(false);
@@ -1442,8 +1206,9 @@ pub const Service = struct {
         if (self.direct or schedule.due(now, display.allReady())) {
             if (display.allReady()) {
                 const success = rotate(display, source, allocator, catalog, selected, stop_fd) catch |err| switch (err) {
-                    error.Stopped, error.Canceled, error.WaylandDisplayLost, error.WaylandProtocolError => return err,
+                    error.Stopped, error.Canceled, error.ConnectionClosed, error.WaylandDisplayLost => return err,
                     else => blk: {
+                        if (connection.conn.failure() != null) return err;
                         std.log.warn("wallpaper rotation refused: {s}", .{@errorName(err)});
                         break :blk false;
                     },
@@ -1463,8 +1228,9 @@ pub const Service = struct {
                         break :result display.publish(source, allocator, &image, pending, stop_fd);
                     };
                     result catch |err| switch (err) {
-                        error.Stopped, error.Canceled, error.WaylandDisplayLost, error.WaylandProtocolError => return err,
+                        error.Stopped, error.Canceled, error.ConnectionClosed, error.WaylandDisplayLost => return err,
                         else => {
+                            if (connection.conn.failure() != null) return err;
                             std.log.warn("wallpaper publication refused: {s}", .{@errorName(err)});
                             self.retry_at = source.now() +| 1000;
                         },
@@ -1478,9 +1244,12 @@ pub const Service = struct {
             }
         }
 
-        const sent = wl.wl_display_flush(connection);
-        self.write_pending = sent < 0;
-        if (sent < 0 and std.posix.errno(sent) != .AGAIN) return displayError(connection);
+        switch (try connection.flushSome()) {
+            .idle, .transferred, .blocked, .interrupted => {},
+        }
+        const next = try connection.interest();
+        try connection.cancel(next);
+        self.poll = next.poll;
     }
 };
 
@@ -1564,17 +1333,16 @@ fn rotate(display: *Display, source: *Source, allocator: std.mem.Allocator, cata
     return true;
 }
 
-test "unrelated globals and repeated configure events do not invalidate a background" {
+test "repeated configure events do not invalidate a background" {
     var display: Display = .{ .ready = true };
     const output = &display.records[0];
-    output.* = .{ .id = 1, .facts = .{ .pixels = .{ .width = 1920, .height = 1080 }, .logical = .{ .width = 1280, .height = 720 } } };
+    output.* = .{ .id = @fromBackingInt(@intCast(1)), .facts = .{ .pixels = .{ .width = 1920, .height = 1080 }, .logical = .{ .width = 1280, .height = 720 } } };
     output.facts.published = output.facts.geometry();
-    for (1..1001) |id| {
-        registryGlobal(&display, null, @intCast(id), "wl_seat", 9);
+    for (0..1000) |_| {
         output.configure(1280, 720);
         try std.testing.expectEqual(@as(usize, 0), (try display.plan(false)).count);
     }
-    try std.testing.expect(!display.failed and display.allReady());
+    try std.testing.expect(display.allReady());
     output.configure(1920, 1080);
     try std.testing.expectEqual(@as(usize, 1), (try display.plan(false)).count);
 }
@@ -1582,16 +1350,16 @@ test "unrelated globals and repeated configure events do not invalidate a backgr
 test "plan retains survivors and rotates all current outputs without recreating roles" {
     var display: Display = .{ .ready = true };
     const facts: outputs.Facts = .{ .pixels = .{ .width = 1920, .height = 1080 }, .logical = .{ .width = 1280, .height = 720 } };
-    display.records[0] = .{ .id = 1, .facts = facts };
+    display.records[0] = .{ .id = @fromBackingInt(@intCast(1)), .facts = facts };
     display.records[0].facts.published = facts.geometry();
-    display.records[1] = .{ .id = 2, .facts = facts };
+    display.records[1] = .{ .id = @fromBackingInt(@intCast(2)), .facts = facts };
     const add = try display.plan(false);
     try std.testing.expectEqual(@as(usize, 1), add.count);
     try std.testing.expect(add.targets[0] == null and add.targets[1] != null);
     try std.testing.expectEqual(@as(usize, 2), (try display.plan(true)).count);
-    registryRemove(&display, null, 2);
+    try display.removeOutput(@fromBackingInt(@intCast(2)));
     try std.testing.expectEqual(@as(usize, 0), (try display.plan(false)).count);
-    registryRemove(&display, null, 1);
+    try display.removeOutput(@fromBackingInt(@intCast(1)));
     try std.testing.expect(!display.allReady());
     try std.testing.expectEqual(@as(usize, 0), (try display.plan(true)).count);
 }
@@ -1599,7 +1367,7 @@ test "plan retains survivors and rotates all current outputs without recreating 
 test "closed role recovery has a deadline and disappears with its output" {
     var display: Display = .{ .ready = true };
     const output = &display.records[0];
-    output.* = .{ .id = 1, .facts = .{ .pixels = .{ .width = 1280, .height = 720 } }, .suspended = true };
+    output.* = .{ .id = @fromBackingInt(@intCast(1)), .facts = .{ .pixels = .{ .width = 1280, .height = 720 } }, .suspended = true };
     try std.testing.expect(!output.mayCreate(10));
     try std.testing.expectEqual(@as(?u64, 5000), display.roleWake(10));
     try std.testing.expect(!output.mayCreate(5009));
@@ -1607,7 +1375,7 @@ test "closed role recovery has a deadline and disappears with its output" {
     try std.testing.expect(display.roleWake(5010) == null);
     output.suspended = true;
     try std.testing.expect(!output.mayCreate(6000));
-    registryRemove(&display, null, 1);
+    try display.removeOutput(@fromBackingInt(@intCast(1)));
     try std.testing.expect(display.roleWake(6000) == null);
     try std.testing.expect(!output.mayCreate(12000));
 }
@@ -1619,7 +1387,7 @@ test "total output bound refuses a rotation without changing existing geometry" 
         .logical = .{ .width = 3840, .height = 2160 },
     };
     for (display.records[0..3], 0..) |*output, index| {
-        output.* = .{ .id = @intCast(index + 1), .facts = facts };
+        output.* = .{ .id = @fromBackingInt(@intCast(index + 1)), .facts = facts };
         output.facts.published = facts.geometry();
     }
     try std.testing.expectError(error.RoundPixelsTooMany, display.plan(true));
@@ -1668,10 +1436,11 @@ test "all buffer preparation precedes every commit and failures discard only can
                 self.retired[buffer - 1] = true;
             self.discarded += 1;
         }
-        fn commitBuffer(self: *@This(), _: usize, _: outputs.Geometry, buffer: usize) void {
-            if (self.created != 3 or self.discarded != 0 or buffer != self.committed + 1)
+        fn commitBuffer(self: *@This(), _: usize, _: outputs.Geometry, buffer: *?usize) !void {
+            if (self.created != 3 or self.discarded != 0 or buffer.* != self.committed + 1)
                 self.invalid = true;
             self.committed += 1;
+            buffer.* = null;
         }
     };
     var source: Source = .{ .io = std.testing.io };
@@ -1832,53 +1601,24 @@ test "rotation send to retired peer reports failure without signal delivery" {
     try std.testing.expectError(error.RotationSocketWriteFailed, sendBytes(fds[0], "ok\n"));
 }
 
-test "output registry admits exact capacity, rejects duplicates and reuses retired slots" {
+test "wallpaper outputs reject duplicate occurrences and reuse retired slots within their bound" {
     var display: Display = .{};
-    try std.testing.expectError(error.WaylandOutputVersionUnsupported, display.reserveOutput(1, 2));
-    const first = try display.reserveOutput(1, 4);
-    try std.testing.expectError(error.WaylandOutputDuplicate, display.reserveOutput(1, 4));
-    try std.testing.expectEqual(@as(usize, 1), display.count());
+    const first = try display.reserveOutput(@fromBackingInt(@intCast(1)));
+    try std.testing.expectError(error.WaylandOutputDuplicate, display.reserveOutput(@fromBackingInt(@intCast(1))));
     for (2..wallpaper.monitor_capacity + 1) |id| {
-        const output = try display.reserveOutput(@intCast(id), 3);
-        try std.testing.expectEqual(@as(?u32, @intCast(id)), output.id);
+        const output = try display.reserveOutput(@fromBackingInt(@intCast(id)));
+        try std.testing.expectEqual(@as(?OutputId, @fromBackingInt(@intCast(id))), output.id);
     }
-    try std.testing.expectError(
-        error.WaylandOutputCapacityExceeded,
-        display.reserveOutput(wallpaper.monitor_capacity + 1, 4),
-    );
-    try std.testing.expectEqual(wallpaper.monitor_capacity, display.count());
-    display.removeGlobal(1);
-    const replacement = try display.reserveOutput(1, 4);
+    try std.testing.expectError(error.WaylandOutputCapacityExceeded, display.reserveOutput(@fromBackingInt(@intCast(wallpaper.monitor_capacity + 1))));
+    try display.removeOutput(@fromBackingInt(@intCast(1)));
+    const replacement = try display.reserveOutput(@fromBackingInt(@intCast(wallpaper.monitor_capacity + 1)));
     try std.testing.expectEqual(first, replacement);
     try std.testing.expectEqual(wallpaper.monitor_capacity, display.count());
     try std.testing.expect(replacement.facts.geometry() == null);
 }
 
-test "required global removal is terminal without treating unrelated removal as lost authority" {
-    for ([_]u32{ 21, 22, 23, 24 }) |id| {
-        var display: Display = .{ .required_names = .{
-            .compositor = 21,
-            .shm = 22,
-            .viewporter = 23,
-            .shell = 24,
-        } };
-        const output = try display.reserveOutput(25, 4);
-        output.facts.pixels = .{ .width = 1280, .height = 720 };
-        output.configure(1280, 720);
-        display.removeGlobal(26);
-        try std.testing.expect(!display.required_removed);
-        try std.testing.expectEqual(@as(usize, 1), display.count());
-        display.removeGlobal(id);
-        try std.testing.expect(display.required_removed);
-        try std.testing.expectEqual(@as(usize, 1), display.count());
-        display.removeGlobal(25);
-        try std.testing.expectEqual(@as(usize, 0), display.count());
-        try std.testing.expect(display.required_removed);
-    }
-}
-
 test "invalid layer extent retains published pixels until valid configure returns" {
-    var output: Output = .{ .id = 1, .facts = .{
+    var output: Output = .{ .id = @fromBackingInt(@intCast(1)), .facts = .{
         .pixels = .{ .width = 1920, .height = 1080 },
     } };
     output.configure(1280, 720);
@@ -1895,23 +1635,6 @@ test "invalid layer extent retains published pixels until valid configure return
     try std.testing.expect(!output.facts.needsBuffer());
     output.configure(1920, 1080);
     try std.testing.expect(output.facts.needsBuffer());
-}
-
-test "immutable backing is populated exactly and write failure is an ordinary error" {
-    const io = std.testing.io;
-    const bytes = "wallpaper backing";
-    const fd = try createBacking(io, bytes);
-    defer closeFd(fd);
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-    const stat = try file.stat(io);
-    try std.testing.expectEqual(@as(u64, bytes.len), stat.size);
-    var actual: [bytes.len]u8 = undefined;
-    try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, &actual, 0));
-    try std.testing.expectEqualStrings(bytes, &actual);
-
-    const full = try std.Io.Dir.openFileAbsolute(io, "/dev/full", .{ .mode = .write_only });
-    defer full.close(io);
-    try std.testing.expectError(error.NoSpaceLeft, writeBacking(full, io, bytes));
 }
 
 test "ready termination wins before a disconnected service can open a display" {

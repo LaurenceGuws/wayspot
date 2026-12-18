@@ -49,6 +49,6 @@ test {
         @import("wallpaper/outputs.zig"),
         @import("wallpaper/root.zig"),
         @import("wallpaper/simulator.zig"),
-        @import("wallpaper/wayland.zig"),
+        @import("wallpaper/service.zig"),
     };
 }
