@@ -576,7 +576,7 @@ remains a separate acceptance case.
 
 The opt-in `zig build tray-live` gate uses the same explicit private fixture
 paths and the matching source-built `SNOWMAN_SIM_CLIENT`. The Zig
-`wayspot-tray-canary` owns an XDG toplevel, a fixed SNI pixmap and a small
+`wayspot-tray-canary` uses a Wattle toplevel and owns a fixed SNI pixmap and a small
 DBusMenu with enabled, disabled and nested rows. The compositor's disposable
 input actor drives actual pointer and keyboard events; every accepted action
 has an exact JSON receipt and a color change witnessed in the real toplevel.
@@ -916,8 +916,8 @@ zig build check
 It checks Zig formatting and runs the full tests (including the standalone
 wallpaper-catalog tool and isolated CLI contract). `zig build audit` is a separate
 ruleset-3 gate enforced by `check`. The Git-backed scope in `.zig-audit.json`
-includes all tracked and unignored untracked Zig source, excluding the pinned
-third-party `vendor/` subtree. New owned Zig files are checked automatically.
+includes all tracked and unignored untracked Zig source. New owned Zig
+files are checked automatically.
 Intentional sharp constructs require exact source-local acknowledgements;
 vendored dependencies retain their own qualification boundaries.
 

@@ -6,21 +6,14 @@ pub fn build(b: *Build) void {
     const wattle = b.dependency("wattle", .{
         .target = target,
         .optimize = optimize,
-        .packages = @as([]const []const u8, &.{ "ui", "image" }),
+        .packages = @as([]const []const u8, &.{ "ui", "image", "window" }),
         .@"text-visual-layout" = true,
-    });
-
-    // Keep the Wayland migration independent from the existing UI/render pin.
-    const platform = b.dependency("wattle_wayland", .{
-        .target = target,
-        .optimize = optimize,
-        .packages = @as([]const []const u8, &.{ "wayland_client", "window" }),
-        .@"window-backends" = .native,
+        .@"window-backends" = .wattle,
         .@"window-input" = true,
     });
-    const clipboard = platform.module("wattle_wayland_client");
-    const wallpaper_window = platform.module("wattle_window_native_cpu");
-    const ui_window = platform.module("wattle_window_native");
+    const clipboard = wattle.module("wattle_data_control");
+    const wallpaper_window = wattle.module("wattle_window_cpu");
+    const ui_window = wattle.module("wattle_window");
 
     const cli = b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli");
     const product = rootModule(b, target, optimize, "src/main.zig");
@@ -30,10 +23,11 @@ pub fn build(b: *Build) void {
     tests.addImport("wattle_window", wallpaper_window);
     product.addImport("wattle_ui_window", ui_window);
     tests.addImport("wattle_ui_window", ui_window);
+    tray.addImport("wattle_window", wallpaper_window);
     product.addImport("cli", cli);
     tests.addImport("cli", cli);
-    product.addImport("wattle_wayland_client", clipboard);
-    tests.addImport("wattle_wayland_client", clipboard);
+    product.addImport("wattle_data_control", clipboard);
+    tests.addImport("wattle_data_control", clipboard);
     tests.addAnonymousImport("shell-example.lua", .{ .root_source_file = b.path("assets/examples/shell.lua") });
     addDependencies(b, target, optimize, wattle, product, tests, tray);
 
@@ -116,23 +110,10 @@ fn addDependencies(
     dbus_translate.linkSystemLibrary("dbus-1", .{});
     const dbus_c = dbus_translate.createModule();
 
-    const wayland_dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
-    const protocols = @import("wayland").addProtocols(b, wayland_dep, .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const present = @import("wayland").addPresent(b, wayland_dep, protocols);
-
     for ([_]*Build.Module{ product, tests, tray }) |root| {
         root.linkSystemLibrary("dbus-1", .{});
         root.addImport("dbus_c", dbus_c);
     }
-    // The independent test actor may still speak raw Wayland; the product
-    // and its tests use only the Wattle Window surface and input owners.
-    tray.addImport("wayland-client", wayland_dep.module("client"));
-    tray.addImport("wayland-protocols", protocols);
-    tray.addImport("wayland-present", present);
-
     const sql = b.addTranslateC(.{
         .root_source_file = headers.add("wayspot-sql.h", "#include <sqlite3.h>\n"),
         .target = target,

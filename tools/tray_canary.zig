@@ -3,11 +3,8 @@
 //! Explicit private fixture only; no input injection or installed service.
 const std = @import("std");
 const dbus = @import("dbus_c");
-const Connection = @import("wayland-client").Connection;
-const present = @import("wayland-present");
-const protocols = @import("wayland-protocols");
-const wl = protocols.wl;
-const xdg = protocols.xdg;
+const wattle = @import("wattle_window");
+const Window = wattle.Window;
 const Iter = dbus.DBusMessageIter;
 const Message = dbus.DBusMessage;
 const Bus = dbus.DBusConnection;
@@ -178,13 +175,6 @@ const State = struct {
     prepared: bool = false,
     compact: bool = false,
     revision: u32 = 1,
-    compositor: ?wl.Compositor = null,
-    shm: ?wl.Shm = null,
-    shell: ?xdg.WmBase = null,
-    width: u32 = 320,
-    height: u32 = 180,
-    configured: bool = false,
-    running: bool = true,
     dirty: bool = true,
     color: u32 = initial_color,
     sequence: u32 = 0,
@@ -209,65 +199,8 @@ const State = struct {
         try self.emit("{{\"event\":\"action\",\"method\":\"{s}\",\"x\":{d},\"y\":{d},\"id\":{d},\"sequence\":{d}}}", .{ @tagName(kind), x, y, id, self.sequence });
     }
 
-    fn registry(self: *State, conn: *Connection, object: wl.Registry, event: wl.Registry.Event) !void {
-        const global = switch (event) {
-            .global => |g| g,
-            .global_remove => return,
-        };
-        if (std.mem.eql(u8, global.interface, "wl_compositor")) {
-            self.compositor = try object.bind(&conn.session, global.name, wl.Compositor, @min(global.version, 4));
-        } else if (std.mem.eql(u8, global.interface, "wl_shm")) {
-            self.shm = try object.bind(&conn.session, global.name, wl.Shm, 1);
-        } else if (std.mem.eql(u8, global.interface, "xdg_wm_base")) {
-            self.shell = try object.bind(&conn.session, global.name, xdg.WmBase, 1);
-        }
-    }
-
-    fn ping(_: void, conn: *Connection, base: xdg.WmBase, event: xdg.WmBase.Event) !void {
-        switch (event) {
-            .ping => |value| try base.pong(&conn.session, value.serial),
-        }
-    }
-
-    fn top(self: *State, _: *Connection, _: xdg.Toplevel, event: xdg.Toplevel.Event) !void {
-        switch (event) {
-            .configure => |value| {
-                if (value.width > 2048 or value.height > 2048 or value.width < 0 or value.height < 0) return error.CanaryExtent;
-                if (value.width != 0) self.width = @intCast(value.width);
-                if (value.height != 0) self.height = @intCast(value.height);
-            },
-            .close => self.running = false,
-            else => {},
-        }
-    }
-
-    fn configure(self: *State, conn: *Connection, surface: xdg.Surface, event: xdg.Surface.Event) !void {
-        switch (event) {
-            .configure => |value| try surface.ackConfigure(&conn.session, value.serial),
-        }
-        self.configured = true;
-        self.dirty = true;
-    }
-
-    fn paint(self: *State, pool: *present.BufferPool, presenter: *present.Presenter) !void {
-        if (!self.configured or !self.dirty or !presenter.ready()) return;
-        // Bound held buffers across *all* extents, not just the current one.
-        var held: usize = 0;
-        for (pool.buffers.items) |buffer| {
-            if (buffer.state == .busy) held += 1;
-        }
-        if (held >= 3) return;
-        const buffer = (try pool.acquire(self.width, self.height, .xrgb8888)) orelse return;
-        const memory = buffer.pixels();
-        for (0..self.height) |y| {
-            // zig-audit: acknowledge ptr_cast
-            // reason: The presenter owns this packed 32-bit XRGB SHM row; alignment 1 is explicit.
-            const row: []align(1) u32 = @ptrCast(memory[y * buffer.stride ..][0 .. self.width * 4]);
-            @memset(row, self.color);
-        }
-        try presenter.present(buffer, .{});
-        self.dirty = false;
-        try self.emit("{{\"event\":\"committed\",\"sequence\":{d},\"rgb\":{d}}}", .{ self.sequence, self.color });
+    fn paint(color: u32, frame: Window.Frame) !void {
+        @memset(frame.pixels, color);
     }
 };
 
@@ -359,29 +292,38 @@ pub fn main(init: std.process.Init) !void {
     const address = try std.fmt.allocPrint(init.arena.allocator(), "unix:path={s}/bus", .{parent});
     if (!std.mem.eql(u8, env.get("DBUS_SESSION_BUS_ADDRESS") orelse "", address)) return error.PrivateBusRequired;
     var state: State = .{ .io = init.io, .has_menu = !std.mem.eql(u8, args[1], "context"), .long_menu = std.mem.eql(u8, args[1], "long"), .teams_menu = std.mem.eql(u8, args[1], "teams") };
-    var conn = try Connection.connect(init.gpa, init.io, env);
-    defer conn.deinit();
-    const s = &conn.session;
-    const registry = try (wl.Display{ .id = .display }).getRegistry(s);
-    try conn.setListener(registry, &state, State.registry);
-    try conn.roundtrip();
-    const shell = state.shell orelse return error.NoXdgShell;
-    try conn.setListener(shell, {}, State.ping);
-    const shm = try present.Shm.create(init.gpa, &conn, state.shm orelse return error.NoShm);
-    defer shm.destroy();
-    try conn.roundtrip();
-    const pool = try present.BufferPool.create(init.gpa, &conn, shm, .{});
-    defer pool.destroy();
-    const surface = try (state.compositor orelse return error.NoCompositor).createSurface(s);
-    const role = try shell.getXdgSurface(s, surface);
-    const top = try role.getToplevel(s);
-    try conn.setListener(role, &state, State.configure);
-    try conn.setListener(top, &state, State.top);
-    try top.setTitle(s, "Wayspot Tray Canary");
-    try top.setAppId(s, "wayspot.tray-canary");
-    try surface.commit(s);
-    const presenter = try present.Presenter.create(init.gpa, &conn, surface);
-    defer presenter.destroy();
+    var domain = wattle.Domain.init(1);
+    defer domain.deinit() catch |err| std.debug.panic("canary domain retirement: {t}", .{err});
+    const display = try Window.Display.open(init.gpa, &domain, env, .{
+        .surfaces = 1,
+        .buffers_per_surface = 3,
+        .max_side = 2048,
+        .max_buffer_bytes = 16 * 1024 * 1024,
+        .mapped_bytes = 48 * 1024 * 1024,
+    });
+    defer display.destroy() catch |err| std.log.err("canary display retirement: {t}", .{err});
+    const deadline = (try wattle.wait.nowNs()) + 5 * std.time.ns_per_s;
+    while (!display.ready()) {
+        try flush(display);
+        var interest = try display.interest();
+        var fds = [_]std.posix.pollfd{interest.poll};
+        switch (try wattle.wait.until(&fds, deadline)) {
+            .ready => {
+                interest.poll.revents = fds[0].revents;
+                try display.advance(interest);
+            },
+            .timeout => {
+                try display.cancel(interest);
+                return error.CanaryDisplayTimeout;
+            },
+            .interrupted => try display.cancel(interest),
+        }
+    }
+    const surface = try Window.Surface.create(display, .{ .width = 320, .height = 180 }, .{
+        .toplevel = .{ .title = "Wayspot Tray Canary", .app_id = "wayspot.tray-canary" },
+    });
+    var surface_live = true;
+    defer if (surface_live) surface.destroy() catch |err| std.log.err("canary surface retirement: {t}", .{err});
     const bus = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse return error.CanaryBusUnavailable;
     defer {
         dbus.dbus_connection_close(bus);
@@ -394,11 +336,7 @@ pub fn main(init: std.process.Init) !void {
     if (dbus.dbus_connection_get_unix_fd(bus, &bus_fd) == 0 or bus_fd < 0) return error.CanaryBusSocket;
     try register(bus);
     try state.emit("{{\"event\":\"registered\"}}", .{});
-    while (state.running) {
-        // zig-audit: acknowledge discard
-        // reason: Callbacks own the configure facts; dispatch count is not a state transition.
-        _ = try conn.dispatchPending();
-        if (!state.running) break;
+    while (true) {
         if (dbus.dbus_connection_read_write(bus, 0) == 0) return error.CanaryBusDisconnected;
         var more = true;
         for (0..32) |_| {
@@ -409,22 +347,40 @@ pub fn main(init: std.process.Init) !void {
             defer dbus.dbus_message_unref(message);
             try respond(&state, bus, message);
         }
-        try state.paint(pool, presenter);
-        try conn.flush();
+        if (state.dirty) surface.invalidate();
+        switch (try surface.draw(state.color, State.paint)) {
+            .closed => break,
+            .presented => {
+                state.dirty = false;
+                try state.emit("{{\"event\":\"committed\",\"sequence\":{d},\"rgb\":{d}}}", .{ state.sequence, state.color });
+            },
+            else => {},
+        }
+        try flush(display);
+        var interest = try display.interest();
+        var pending = true;
+        defer if (pending) display.cancel(interest) catch |err| std.log.err("canary interest retirement: {t}", .{err});
         var fds = [_]std.posix.pollfd{
-            .{ .fd = conn.fd, .events = std.posix.POLL.IN, .revents = 0 },
+            interest.poll,
             .{ .fd = bus_fd, .events = std.posix.POLL.IN | @as(i16, if (dbus.dbus_connection_has_messages_to_send(bus) != 0) std.posix.POLL.OUT else 0), .revents = 0 },
             .{ .fd = 0, .events = std.posix.POLL.IN | std.posix.POLL.HUP, .revents = 0 },
         };
         // zig-audit: acknowledge discard
-        // reason: Readiness is consumed from revents, not the count of ready descriptors.
+        // reason: Consume exact readiness, not its count.
         _ = try std.posix.poll(&fds, if (more) 0 else -1);
-        if (fds[0].revents != 0) try conn.read();
-        if (fds[2].revents != 0) break; // Closing the control pipe retires the exact canary.
+        if (fds[2].revents != 0) break;
+        interest.poll.revents = fds[0].revents;
+        pending = false;
+        try display.advance(interest);
     }
-    try top.destroy(s);
-    try role.destroy(s);
-    try surface.destroy(s);
-    try conn.flush();
+    surface_live = false;
+    try surface.destroy();
+    try flush(display);
     try state.emit("{{\"event\":\"stopped\"}}", .{});
+}
+
+fn flush(display: *Window.Display) !void {
+    switch (try display.flushSome()) {
+        .idle, .transferred, .blocked, .interrupted => {},
+    }
 }

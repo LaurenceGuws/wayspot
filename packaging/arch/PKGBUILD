@@ -12,7 +12,7 @@ makedepends=('git' 'python')
 provides=('wayspot')
 conflicts=('wayspot')
 
-_wattle_commit='5780272ce1e3866807b482d01882191a85afda2c'
+_wattle_commit='05a2d5c17353a6d605cbd32fcb8d1d38130f75e5'
 _cli_mod_commit='aa465aa8f46e57d63370ed067b3a753a7a3994e0'
 _lua_commit='7579fc9d7ed90240487251dfb69168f8e64e9294'
 _zig_version='0.17.0'
@@ -85,8 +85,8 @@ package() {
   install -Dm644 "$srcdir/wattle/LICENSE" "$pkgdir/usr/share/licenses/wayspot/Wattle-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-ui/assets/fonts/LICENSE" "$pkgdir/usr/share/licenses/wayspot/NotoSans-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-image/vendor/stb/LICENSE" "$pkgdir/usr/share/licenses/wayspot/STB-LICENSE"
-  install -Dm644 vendor/zig-wayland-native/LICENSES/MIT.txt "$pkgdir/usr/share/licenses/wayspot/zig-wayland-native-LICENSE"
-  install -Dm644 protocols/NOTICE.txt "$pkgdir/usr/share/licenses/wayspot/wayland-protocols-NOTICE"
+  install -Dm644 "$srcdir/wattle/wattle-window/vendor/zig-wayland-native/LICENSES/MIT.txt" "$pkgdir/usr/share/licenses/wayspot/zig-wayland-native-LICENSE"
+  install -Dm644 "$srcdir/wattle/wattle-window/protocols/NOTICE.txt" "$pkgdir/usr/share/licenses/wayspot/wayland-protocols-NOTICE"
   install -Dm644 "$srcdir/wattle/wattle-unicode/LICENSES/unicode.txt" "$pkgdir/usr/share/licenses/wayspot/Wattle-Unicode-LICENSE"
   for notice in "$srcdir/wattle/wattle-text/LICENSES/"*.txt; do
     install -Dm644 "$notice" "$pkgdir/usr/share/licenses/wayspot/wattle-text/$(basename "$notice")"

@@ -58,10 +58,10 @@ entire Wattle distribution. Preserve STB, Wattle Text, Unicode and font
 provenance and license notices. Do not duplicate those sources or
 reintroduce SDL into Wayspot. Wattle Window owns production surfaces and
 seat input. Product policy, including image selection, editing, tray,
-notifications and window focus, stays here. Only the independent tray test
-actor builds its own Wayland protocol bindings. Changes to Wattle must
-qualify the actual consumer before
-updating its exact commit and content hash.
+notifications and window focus, stays here. Wattle also owns clipboard
+protocol and the tray test actor’s surface; Wayspot retains capture and
+restore policy. Qualify the actual consumer before updating Wattle’s exact
+commit and content hash.
 
 ## Working loop
 
@@ -70,7 +70,7 @@ relevant deterministic tests, and stop when the requested problem is solved.
 Use `zig build check` for repository formatting and the full regression graph.
 The shared `zig build audit` enforces all owned Zig source, including new
 unignored files, through the Git-backed scope in `.zig-audit.json`.
-Only the pinned third-party vendor subtree is excluded. Review each finding
+Review each finding
 individually; do not silently baseline, shrink the owned scope or
 blanket-acknowledge findings. Keep the gate green.
 Keep reviewer checkpoints small. Do not commit without operator authority.
