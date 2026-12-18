@@ -54,7 +54,7 @@ const default_query = query;
 const default_results = results;
 const default_track = scrollbar_track;
 
-/// Compiled spatial values; native widgets retain their own semantic policy.
+/// Compiled spatial values; widgets retain their own semantic policy.
 pub const Layout = struct {
     background: render.Rgb = .{ .red = 18, .green = 18, .blue = 24 },
     toolbar_color: render.Rgb = .{ .red = 29, .green = 33, .blue = 43 },

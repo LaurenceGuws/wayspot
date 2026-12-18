@@ -48,7 +48,7 @@ pub const ImeText = struct {
 
     fn set(self: *ImeText, text: ?[:0]const u8) !void {
         const value = text orelse "";
-        if (value.len > self.bytes.len or !std.unicode.utf8ValidateSlice(value)) return error.NativeImeText;
+        if (value.len > self.bytes.len or !std.unicode.utf8ValidateSlice(value)) return error.ImeText;
         @memcpy(self.bytes[0..value.len], value);
         self.len = @intCast(value.len);
     }
@@ -214,7 +214,7 @@ fn push(self: *Self, event: Event) !void {
             return;
         }
     }
-    if (self.count == max_events) return error.NativeInputOverflow;
+    if (self.count == max_events) return error.InputOverflow;
     self.queue[self.count] = event;
     self.count += 1;
 }
@@ -236,7 +236,7 @@ pub fn selectSessionSeat(self: *Self, desktop: ?[]const u8) void {
 pub fn bindSeat(self: *Self, conn: *Connection, registry: wl.Registry, global: u32, version: u32) !void {
     for (self.seats) |slot| {
         if (slot) |seat| {
-            if (seat.global == global) return error.NativeSeatDuplicate;
+            if (seat.global == global) return error.WaylandSeatDuplicate;
         }
     }
     if (version < 5) return; // release and pointer frame are required.
@@ -247,12 +247,12 @@ pub fn bindSeat(self: *Self, conn: *Connection, registry: wl.Registry, global: u
         try conn.setListener(seat, self, onSeat);
         return;
     }
-    return error.NativeSeatLimit;
+    return error.WaylandSeatLimit;
 }
 
 /// Retires the exact seat and its selected devices, without merging other seats.
 pub fn removeSeat(self: *Self, conn: *Connection, global: u32) !void {
-    if (self.ime_global == global) return error.NativeImeManagerRemoved;
+    if (self.ime_global == global) return error.ImeManagerRemoved;
     for (&self.seats) |*slot| {
         const seat = slot.* orelse continue;
         if (seat.global != global) continue;
@@ -285,7 +285,7 @@ fn onSeat(self: *Self, conn: *Connection, seat: wl.Seat, event: wl.Seat.Event) !
             // its seat Hyprland. Never merge private/agent seats or fall
             // back to whichever global happened to arrive first.
             if (!std.mem.eql(u8, name.name, self.seat_name)) return;
-            if (self.selected != null and self.selected.?.id != seat.id) return error.NativeSeatAmbiguous;
+            if (self.selected != null and self.selected.?.id != seat.id) return error.WaylandSeatAmbiguous;
             self.selected = seat;
             try self.bindImeSeat(conn, seat);
         },
@@ -321,7 +321,7 @@ fn commitIme(self: *Self, conn: *Connection) !void {
 /// Cache desired context even when a stale done serial prevents sending it.
 pub fn setImeContext(self: *Self, conn: *Connection, text: []const u8, rect: [4]i32, from_ime: bool) !void {
     if (self.ime_manager == null) return;
-    if (text.len > 256 or !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.NativeImeText;
+    if (text.len > 256 or !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.ImeText;
     var context: ImeContext = .{ .len = @intCast(text.len), .rect = rect };
     @memcpy(context.text[0..text.len], text);
     self.ime_context = context;
@@ -373,13 +373,13 @@ fn onIme(self: *Self, conn: *Connection, object: zwp.TextInputV3, event: zwp.Tex
                 .preedit_string => |value| {
                     try self.ime_pending.preedit.set(value.text);
                     const text = &self.ime_pending.preedit;
-                    if (!(value.cursor_begin == -1 and value.cursor_end == -1) and (!text.boundary(value.cursor_begin) or !text.boundary(value.cursor_end))) return error.NativeImeCursor;
+                    if (!(value.cursor_begin == -1 and value.cursor_end == -1) and (!text.boundary(value.cursor_begin) or !text.boundary(value.cursor_end))) return error.ImeCursor;
                     self.ime_pending.cursor_begin = value.cursor_begin;
                     self.ime_pending.cursor_end = value.cursor_end;
                 },
                 .commit_string => |value| try self.ime_pending.commit.set(value.text),
                 .delete_surrounding_text => |value| {
-                    if (value.before_length > 256 or value.after_length > 256) return error.NativeImeText;
+                    if (value.before_length > 256 or value.after_length > 256) return error.ImeText;
                     self.ime_pending.delete_before = value.before_length;
                     self.ime_pending.delete_after = value.after_length;
                 },
@@ -448,9 +448,9 @@ fn loadKeymap(self: *Self, allocator: std.mem.Allocator, fd: i32, size: u32, for
     defer switch (linux.errno(linux.close(fd))) {
         // Linux retires the descriptor even on EINTR. Never retry.
         .SUCCESS, .INTR => {},
-        else => |err| std.log.err("native keymap descriptor close failed: {s}", .{@tagName(err)}),
+        else => |err| std.log.err("keymap descriptor close failed: {s}", .{@tagName(err)}),
     };
-    if (format != .xkb_v1 or size == 0 or size > max_keymap_bytes) return error.NativeKeymapFormat;
+    if (format != .xkb_v1 or size == 0 or size > max_keymap_bytes) return error.KeymapFormat;
     const bytes = try allocator.alloc(u8, size);
     defer allocator.free(bytes);
     var offset: usize = 0;
@@ -458,19 +458,19 @@ fn loadKeymap(self: *Self, allocator: std.mem.Allocator, fd: i32, size: u32, for
         const n = linux.pread(fd, bytes[offset..].ptr, bytes.len - offset, @intCast(offset));
         switch (linux.errno(n)) {
             .SUCCESS => {
-                if (n == 0) return error.NativeKeymapTruncated;
+                if (n == 0) return error.KeymapTruncated;
                 offset += n;
             },
             .INTR => continue,
-            else => return error.NativeKeymapRead,
+            else => return error.KeymapRead,
         }
     }
-    if (bytes[bytes.len - 1] != 0 or std.mem.indexOfScalar(u8, bytes[0 .. bytes.len - 1], 0) != null) return error.NativeKeymapFormat;
-    const context = xkb.xkb_context_new(xkb.XKB_CONTEXT_NO_DEFAULT_INCLUDES | xkb.XKB_CONTEXT_NO_ENVIRONMENT_NAMES) orelse return error.NativeXkbContext;
+    if (bytes[bytes.len - 1] != 0 or std.mem.indexOfScalar(u8, bytes[0 .. bytes.len - 1], 0) != null) return error.KeymapFormat;
+    const context = xkb.xkb_context_new(xkb.XKB_CONTEXT_NO_DEFAULT_INCLUDES | xkb.XKB_CONTEXT_NO_ENVIRONMENT_NAMES) orelse return error.XkbContext;
     defer xkb.xkb_context_unref(context);
-    const map = xkb.xkb_keymap_new_from_buffer(context, bytes.ptr, bytes.len - 1, xkb.XKB_KEYMAP_FORMAT_TEXT_V1, xkb.XKB_KEYMAP_COMPILE_NO_FLAGS) orelse return error.NativeKeymapParse;
+    const map = xkb.xkb_keymap_new_from_buffer(context, bytes.ptr, bytes.len - 1, xkb.XKB_KEYMAP_FORMAT_TEXT_V1, xkb.XKB_KEYMAP_COMPILE_NO_FLAGS) orelse return error.KeymapParse;
     errdefer xkb.xkb_keymap_unref(map);
-    const state = xkb.xkb_state_new(map) orelse return error.NativeXkbState;
+    const state = xkb.xkb_state_new(map) orelse return error.XkbState;
     self.clearKeymap();
     self.keymap = map;
     self.state = state;
@@ -519,7 +519,7 @@ fn onKeyboard(self: *Self, conn: *Connection, _: wl.Keyboard, event: wl.Keyboard
         .enter => |entered| {
             try self.leaveKeyboard();
             if (!self.target(entered.surface.id, true)) return;
-            if (entered.keys.len % 4 != 0 or entered.keys.len > max_keys * 4) return error.NativeKeyArray;
+            if (entered.keys.len % 4 != 0 or entered.keys.len > max_keys * 4) return error.KeyArray;
             try self.ensureCompose(conn.gpa);
             self.keyboard_focus = entered.surface.id;
             // Inherited held keys are facts, not presses to replay.
@@ -538,7 +538,7 @@ fn onKeyboard(self: *Self, conn: *Connection, _: wl.Keyboard, event: wl.Keyboard
             self.applyMasks();
         },
         .repeat_info => |repeat| {
-            if (repeat.rate < 0 or repeat.delay < 0) return error.NativeRepeatInfo;
+            if (repeat.rate < 0 or repeat.delay < 0) return error.RepeatInfo;
             self.repeat_rate = repeat.rate;
             self.repeat_delay = repeat.delay;
             self.repeat = null;
@@ -546,7 +546,7 @@ fn onKeyboard(self: *Self, conn: *Connection, _: wl.Keyboard, event: wl.Keyboard
         .key => |key| {
             const focus = self.keyboard_focus orelse return;
             if (key.key >= max_keys) return;
-            if (self.state == null) return error.NativeKeymapMissing;
+            if (self.state == null) return error.KeymapMissing;
             switch (key.state) {
                 .pressed => {
                     if (self.keys.isSet(key.key)) return;
@@ -632,14 +632,14 @@ fn ensureCompose(self: *Self, allocator: std.mem.Allocator) !void {
     self.compose_locale = null;
     defer allocator.free(locale);
     std.debug.assert(self.compose == null);
-    const context = xkb.xkb_context_new(xkb.XKB_CONTEXT_NO_FLAGS) orelse return error.NativeXkbContext;
+    const context = xkb.xkb_context_new(xkb.XKB_CONTEXT_NO_FLAGS) orelse return error.XkbContext;
     defer xkb.xkb_context_unref(context);
     const table = xkb.xkb_compose_table_new_from_locale(context, locale.ptr, xkb.XKB_COMPOSE_COMPILE_NO_FLAGS) orelse {
-        std.log.warn("native compose table unavailable; using direct XKB text", .{});
+        std.log.warn("XKB compose table unavailable; using direct XKB text", .{});
         return;
     };
     defer xkb.xkb_compose_table_unref(table);
-    self.compose = xkb.xkb_compose_state_new(table, xkb.XKB_COMPOSE_STATE_NO_FLAGS) orelse return error.NativeComposeState;
+    self.compose = xkb.xkb_compose_state_new(table, xkb.XKB_COMPOSE_STATE_NO_FLAGS) orelse return error.ComposeState;
 }
 
 fn resetCompose(self: *Self) void {

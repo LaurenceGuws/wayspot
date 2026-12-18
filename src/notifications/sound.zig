@@ -1,5 +1,5 @@
 //! Notification audio is a daemon policy, not an application subprocess.
-//! Borrow the desktop's native sound theme/driver via libcanberra. Only the
+//! Borrow the desktop's sound theme/driver via libcanberra. Only the
 //! newest admitted presentation owns a playback context, never a queue.
 const std = @import("std");
 const ca = @import("canberra_c");
@@ -60,7 +60,7 @@ pub const Player = struct {
         self.* = .{};
     }
 
-    /// Native playback is asynchronous; initial sound-driver connection
+    /// Zig playback is asynchronous; initial sound-driver connection
     /// and local decode admission are library calls, not an idle worker.
     /// Failure is advisory and never prevents a notification banner.
     pub fn play(self: *Player, io: std.Io, choice: Choice) !void {

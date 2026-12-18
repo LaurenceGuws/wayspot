@@ -161,7 +161,7 @@ try:
             name = f"{label}-{i}"
             before = time.monotonic_ns()
             picker = start([binary], name)
-            wait(lambda: "native picker first attach" in log(name), "first attach " + name, picker)
+            wait(lambda: any(marker in log(name) for marker in ("picker surface first attach", "native picker first attach")), "first attach " + name, picker)
             attach = (time.monotonic_ns() - before) / 1e6
             wait(pixels, "picker pixels " + name, picker)
             if i >= 0:

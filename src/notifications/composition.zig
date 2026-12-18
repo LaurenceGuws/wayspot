@@ -1,8 +1,8 @@
-//! Role admission: the native daemon retains all notification semantics.
+//! Role admission: the daemon retains all notification semantics.
 //! Lua supplies a bounded presentation tree, then its interpreter is retired.
 const std = @import("std");
 const render = @import("wattle_render");
-const native_ui = @import("wattle_ui");
+const wattle_ui = @import("wattle_ui");
 const shell = @import("../shell_composition.zig");
 const admission = @import("../shell_admission.zig");
 const history = @import("history.zig");
@@ -23,7 +23,7 @@ const Label = struct {
 const default_source = @embedFile("notification.lua");
 const background_default: render.Rgb = .{ .red = 18, .green = 18, .blue = 24 };
 
-/// Native default; no VM is needed to obtain the original presentation.
+/// Zig default; no VM is needed to obtain the original presentation.
 pub const default_plan: Plan = .{
     .background = background_default,
     .labels = .{
@@ -32,7 +32,7 @@ pub const default_plan: Plan = .{
     },
 };
 
-/// Immutable native notification presentation, independent of the notification owner.
+/// Immutable notification presentation, independent of the notification owner.
 pub const Plan = struct {
     background: render.Rgb,
     labels: [2]Label,
@@ -76,7 +76,7 @@ pub const Plan = struct {
     }
 
     /// Paint the admitted summary and body using the actual notification payload.
-    pub fn draw(self: *const Plan, root: render.Canvas, painter: *native_ui.Painter, item: *const history.Presentation) !void {
+    pub fn draw(self: *const Plan, root: render.Canvas, painter: *wattle_ui.Painter, item: *const history.Presentation) !void {
         for (self.labels) |label| {
             const child = try root.child(label.rect);
             try child.fill(label.background);

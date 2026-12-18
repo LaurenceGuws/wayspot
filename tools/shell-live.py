@@ -542,8 +542,8 @@ def state(n, pick, banner_visible, panels=2):
 
 def counts():
     return {
-        "opened": log("resident").count("native UI connection opened"),
-        "retired": log("resident").count("native UI connection retired"),
+        "opened": log("resident").count("Wayland connection opened"),
+        "retired": log("resident").count("Wayland connection retired"),
         "panels_created": log("resident").count("PANEL_CREATE "),
         "panels_retired": log("resident").count("PANEL_RETIRE "),
     }
@@ -625,8 +625,8 @@ try:
     stop(resident)
     assert resident.returncode == 0
     assert (
-        log("static").count("native UI connection opened")
-        == log("static").count("native UI connection retired")
+        log("static").count("Wayland connection opened")
+        == log("static").count("Wayland connection retired")
         == 1
     )
     facts["static_vm_bytes"] = 0

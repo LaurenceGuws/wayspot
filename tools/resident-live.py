@@ -646,8 +646,8 @@ def native_notification_acceptance(names):
     wait(lambda: not banner_pixels(names), "requested pixels retired")
     assert_no_gpu(n)
     assert log("native-standalone-notification").count(
-        "native UI connection opened"
-    ) == log("native-standalone-notification").count("native UI connection retired")
+        "Wayland connection opened"
+    ) == log("native-standalone-notification").count("Wayland connection retired")
     q.stdin.write(b"exit\n")
     q.stdin.flush()
     assert q.wait(timeout=5) == 0
@@ -1014,8 +1014,8 @@ def verify_window_finder(resident):
         assert human()["focused_window"] == ids[target]
         wire = log("resident")[offset:]
         assert (
-            wire.index("native picker retired")
-            < wire.index("native picker dismissal sync")
+            wire.index("picker surface retired")
+            < wire.index("picker surface dismissal sync")
             < wire.index("window focus applied")
         )
         assert "exclusive_layer" not in wire and "window selection failed" not in wire
@@ -1634,8 +1634,8 @@ try:
         )
     assert roles("resident", "wallpaper") == before_wall
     assert status()["native_ui_users"] == 1
-    assert log("resident").count("native UI connection opened") == 1
-    assert log("resident").count("native UI connection retired") == 0
+    assert log("resident").count("Wayland connection opened") == 1
+    assert log("resident").count("Wayland connection retired") == 0
     assert_no_gpu(resident)
     close(hold)
     wait(
@@ -1666,7 +1666,7 @@ try:
     )
     wait(lambda: picker_pixels(names), "picker pixels after banner retirement")
     assert status()["native_ui_users"] == 1
-    assert "native UI connection retired" not in log("resident")[offset:]
+    assert "Wayland connection retired" not in log("resident")[offset:]
     assert_no_gpu(resident)
     run(candidate, "picker", "dismiss")
     for i in range(4):
@@ -1681,9 +1681,9 @@ try:
     wait(lambda: status()["tray_items"] == 0, "tray unregister")
     warm = sample([resident])
     assert status()["native_ui_users"] == 0
-    assert log("resident").count("native UI connection opened") == log(
+    assert log("resident").count("Wayland connection opened") == log(
         "resident"
-    ).count("native UI connection retired")
+    ).count("Wayland connection retired")
     assert_no_gpu(resident)
     assert warm["voluntary_switch_delta"] <= 2 and warm["cpu_ticks_delta"] <= 1, warm
     assert (

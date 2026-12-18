@@ -20,10 +20,10 @@ const tray_watcher = @import("tray/watcher.zig");
 const tray_menu = @import("tray/menu.zig");
 const MenuViewport = @import("tray/viewport.zig").Viewport;
 const Feed = @import("tray/feed.zig").Feed;
-// Native geometry is the sole source used for both painting and hit testing.
+// Zig geometry is the sole source used for both painting and hit testing.
 // Each allocated child fits entirely inside its parent; no overlapping siblings.
 
-const Native = struct {
+const Bindings = struct {
     clock_bytes: [32]u8 = undefined,
     clock_len: usize = 0,
     timer: i32 = -1,
@@ -33,13 +33,13 @@ const Native = struct {
     clock_updates: u32 = 0,
     collection: ?*const desktop.Desktop = null,
     tray_feed: ?*Feed = null,
-    operations: navigator.Native,
+    operations: navigator.CommandRunner,
 
-    fn close(self: *Native) void {
+    fn close(self: *Bindings) void {
         if (self.timer >= 0 and linux.errno(linux.close(self.timer)) != .SUCCESS) std.log.warn("panel timer close failed", .{});
         self.timer = -1;
     }
-    fn configureClock(self: *Native, enabled: bool) !void {
+    fn configureClock(self: *Bindings, enabled: bool) !void {
         if (!enabled) {
             if (self.timer >= 0 and linux.errno(linux.close(self.timer)) != .SUCCESS) std.log.warn("panel timer close failed", .{});
             self.timer = -1;
@@ -54,7 +54,7 @@ const Native = struct {
         // reason: The initial clock is painted through the surface initial invalidation; no extra damage is required.
         _ = try self.refreshClock();
     }
-    fn refreshClock(self: *Native) !bool {
+    fn refreshClock(self: *Bindings) !bool {
         var bytes: [32]u8 = undefined;
         const epoch = time.time(null);
         if (epoch < 0) return error.ClockTimeUnavailable;
@@ -77,7 +77,7 @@ const Native = struct {
         std.log.debug("CLOCK_UPDATE n={d} text={s}", .{ self.clock_updates, text });
         return true;
     }
-    fn timerReady(self: *Native) !bool {
+    fn timerReady(self: *Bindings) !bool {
         var count: u64 = 0;
         const n = linux.read(self.timer, std.mem.asBytes(&count).ptr, @sizeOf(u64));
         switch (linux.errno(n)) {
@@ -88,7 +88,7 @@ const Native = struct {
         }
         return self.refreshClock();
     }
-    fn label(self: *const Native, n: *const Node) ![]const u8 {
+    fn label(self: *const Bindings, n: *const Node) ![]const u8 {
         if (n.record_slot != 0) {
             const list = self.collection orelse return error.DesktopProviderUnavailable;
             if (n.action == shell_abi.workspace_focus_action)
@@ -145,8 +145,8 @@ const Graphics = struct {
         std.log.debug("PAINTER_CREATED occurrence={d} scale={d}", .{ self.occurrence, scale });
     }
 
-    fn prepareTray(self: *Graphics, native: *const Native) !void {
-        const feed = native.tray_feed orelse return;
+    fn prepareTray(self: *Graphics, bindings: *const Bindings) !void {
+        const feed = bindings.tray_feed orelse return;
         if (self.tray_revision == feed.revision) return;
         const renderer = self.renderer.?;
         for (&self.tray_textures) |*texture| {
@@ -156,8 +156,8 @@ const Graphics = struct {
         const ctx: tray_icon.Context = .{
             .allocator = self.allocator,
             .renderer = renderer,
-            .io = native.operations.io,
-            .home = if (native.operations.environ_map) |env| env.get("HOME") orelse "" else "",
+            .io = bindings.operations.io,
+            .home = if (bindings.operations.environ_map) |env| env.get("HOME") orelse "" else "",
             .side = @min(256, @max(1, @as(u32, @intFromFloat(@round(24 * self.scale))))),
         };
         for (feed.snapshot.entries[0..feed.snapshot.count], 0..) |*entry, i| {
@@ -174,7 +174,7 @@ const Graphics = struct {
 const Paint = struct {
     graphics: *Graphics,
     generation: *const Composition,
-    native: *const Native,
+    bindings: *const Bindings,
     output: []const u8,
     rects: *[shell_abi.max_nodes]render.Rect,
 };
@@ -193,7 +193,7 @@ fn paint(ctx: Paint, frame: shm.Frame) !void {
     const painter = ctx.graphics.painter.?;
     for (g.config.nodes[1..g.config.count], g.visible[1..g.config.count]) |n, visible| {
         if (visible and n.action == shell_abi.tray_activate_action) {
-            try ctx.graphics.prepareTray(ctx.native);
+            try ctx.graphics.prepareTray(ctx.bindings);
             break;
         }
     }
@@ -201,7 +201,7 @@ fn paint(ctx: Paint, frame: shm.Frame) !void {
     var has_text_fit = false;
     for (g.config.nodes[1..g.config.count], 1..) |*n, i| {
         if (!g.visible[i] or !n.fitsText()) continue;
-        measured[i] = try n.fittedWidth(try painter.width(try ctx.native.label(n)));
+        measured[i] = try n.fittedWidth(try painter.width(try ctx.bindings.label(n)));
         has_text_fit = true;
     }
     if (has_text_fit) ctx.rects.* = try shell_abi.layoutMeasured(&g.config, &g.visible, &measured);
@@ -213,12 +213,12 @@ fn paint(ctx: Paint, frame: shm.Frame) !void {
         if (!g.visible[i]) continue;
         const child = try root.child(ctx.rects[i]);
         const color = if (n.action == shell_abi.workspace_focus_action)
-            (ctx.native.collection orelse return error.DesktopProviderUnavailable).workspaceColor(n, ctx.output)
+            (ctx.bindings.collection orelse return error.DesktopProviderUnavailable).workspaceColor(n, ctx.output)
         else
             n.color;
         try child.fill(rgb(color));
         if (n.action == shell_abi.tray_activate_action) {
-            const feed = ctx.native.tray_feed orelse return error.TrayUnavailable;
+            const feed = ctx.bindings.tray_feed orelse return error.TrayUnavailable;
             const index = n.record_slot - 1;
             if (ctx.graphics.tray_textures[index]) |texture| {
                 const side = @min(24, @min(child.bounds.width, child.bounds.height));
@@ -232,7 +232,7 @@ fn paint(ctx: Paint, frame: shm.Frame) !void {
                 const title = feed.snapshot.entries[index].titleText();
                 try painter.draw(child, title, rgb(n.foreground), @floatFromInt(n.inset_x), @floatFromInt(n.inset_y));
             }
-        } else if (n.kind <= 2) try painter.draw(child, try ctx.native.label(n), rgb(n.foreground), @floatFromInt(n.inset_x), @floatFromInt(n.inset_y));
+        } else if (n.kind <= 2) try painter.draw(child, try ctx.bindings.label(n), rgb(n.foreground), @floatFromInt(n.inset_x), @floatFromInt(n.inset_y));
     }
     try drawing.end();
 }
@@ -425,7 +425,7 @@ const Panels = struct {
     fn close(self: *Panels) void {
         for (0..self.slots.len) |i| self.retire(i) catch |err| std.log.err("panel retirement: {t}", .{err});
     }
-    fn reconcile(self: *Panels, display: *shm.Display, g: *const Generation, native: *const Native) !void {
+    fn reconcile(self: *Panels, display: *shm.Display, g: *const Generation, bindings: *const Bindings) !void {
         for (display.outputs, 0..) |out, i| {
             if (self.suppressed[i] != null and (out == null or out.?.global != self.suppressed[i].?)) self.suppressed[i] = null;
             if (self.slots[i]) |p| {
@@ -443,12 +443,12 @@ const Panels = struct {
             if (!output.ready or self.suppressed[i] == output.global) continue;
             const selected = g.select(output.name()) orelse continue;
             var composition = g.instantiate(selected);
-            composition.window_count = if (native.collection) |list| list.windows.count else 0;
-            composition.workspace_count = if (native.collection) |list| list.workspaces.count else 0;
-            composition.tray_count = if (native.tray_feed) |feed| feed.snapshot.count else 0;
+            composition.window_count = if (bindings.collection) |list| list.windows.count else 0;
+            composition.workspace_count = if (bindings.collection) |list| list.workspaces.count else 0;
+            composition.tray_count = if (bindings.tray_feed) |feed| feed.snapshot.count else 0;
             // zig-audit: acknowledge discard
             // reason: The initial surface already needs presentation; only its admitted visible geometry matters.
-            _ = try composition.refresh(&native.properties);
+            _ = try composition.refresh(&bindings.properties);
             const p = try self.allocator.create(Panel);
             errdefer self.allocator.destroy(p);
             const surface = try shm.Surface.create(display, .panel, composition.extent(), output.object);
@@ -534,7 +534,7 @@ const Panels = struct {
         };
     }
 
-    fn drain(self: *Panels, display: *shm.Display, g: *const Generation, native: *Native, generation: u32) !bool {
+    fn drain(self: *Panels, display: *shm.Display, g: *const Generation, bindings: *Bindings, generation: u32) !bool {
         var summon = false;
         for (self.slots) |slot| {
             const p = slot orelse continue;
@@ -555,7 +555,7 @@ const Panels = struct {
                             if (selected) |i| {
                                 const node = p.composition.config.nodes[i];
                                 if (node.action == shell_abi.tray_activate_action) {
-                                    if (native.tray_feed) |feed| if (feed.current) {
+                                    if (bindings.tray_feed) |feed| if (feed.current) {
                                         p.pressed = node.key;
                                     };
                                 } else if (button.code == 272) p.pressed = node.key;
@@ -570,7 +570,7 @@ const Panels = struct {
                         const n = &p.composition.config.nodes[i];
                         if (previous.? != n.key) continue;
                         if (n.action == shell_abi.tray_activate_action) {
-                            const feed = native.tray_feed orelse continue;
+                            const feed = bindings.tray_feed orelse continue;
                             if (!feed.current) continue;
                             const code: u8 = switch (button.code) {
                                 272 => 1,
@@ -579,7 +579,7 @@ const Panels = struct {
                                 else => continue,
                             };
                             const item = &feed.snapshot.entries[n.record_slot - 1];
-                            if ((code == 3 or item.item_is_menu) and item.menu_len != 0 and !native.picker_visible) {
+                            if ((code == 3 or item.item_is_menu) and item.menu_len != 0 and !bindings.picker_visible) {
                                 if (self.openPopup(p, item, p.composition.rects[i]) catch |err| blk: {
                                     std.log.warn("panel menu unavailable: {t}", .{err});
                                     break :blk false;
@@ -596,27 +596,27 @@ const Panels = struct {
                             continue;
                         }
                         if (n.action == shell_abi.window_focus_action) {
-                            const list = native.collection orelse continue;
+                            const list = bindings.collection orelse continue;
                             const record = list.windows.at(n.record_slot) orelse continue;
-                            navigator.focus(native.operations, self.allocator, .snowman, record.id.slice(), list.windows.incarnation) catch |err| {
+                            navigator.focus(bindings.operations, self.allocator, .snowman, record.id.slice(), list.windows.incarnation) catch |err| {
                                 std.log.warn("panel window focus failed: {t}", .{err});
                                 continue;
                             };
                             continue;
                         }
                         if (n.action == shell_abi.workspace_focus_action) {
-                            const list = native.collection orelse continue;
+                            const list = bindings.collection orelse continue;
                             const record = list.workspaces.at(n.record_slot) orelse continue;
-                            navigator.focusWorkspace(native.operations, self.allocator, record.label.slice(), list.windows.incarnation) catch |err| {
+                            navigator.focusWorkspace(bindings.operations, self.allocator, record.label.slice(), list.windows.incarnation) catch |err| {
                                 std.log.warn("panel workspace focus failed: {t}", .{err});
                                 continue;
                             };
                             continue;
                         }
                         if (n.action == shell_abi.adjust_action) {
-                            const altered = try native.properties.adjust(n.adjust_binding, n.delta);
-                            if (altered) try self.propertyChanged(n.adjust_binding, &native.properties);
-                            std.log.info("PROPERTY_UPDATE binding={d} changed={} value={s}", .{ n.adjust_binding, altered, try native.properties.text(n.adjust_binding) });
+                            const altered = try bindings.properties.adjust(n.adjust_binding, n.delta);
+                            if (altered) try self.propertyChanged(n.adjust_binding, &bindings.properties);
+                            std.log.info("PROPERTY_UPDATE binding={d} changed={} value={s}", .{ n.adjust_binding, altered, try bindings.properties.text(n.adjust_binding) });
                             continue;
                         }
                         const next = std.math.add(u32, p.composition.counts[i], 1) catch {
@@ -644,10 +644,10 @@ const Panels = struct {
         }
         return summon;
     }
-    fn draw(self: *Panels, g: *const Generation, native: *const Native, generation: u32) !void {
+    fn draw(self: *Panels, g: *const Generation, bindings: *const Bindings, generation: u32) !void {
         for (self.slots) |slot| if (slot) |p| {
             var rects = p.composition.rects;
-            const result = try p.surface.draw(Paint{ .graphics = &p.graphics, .generation = &p.composition, .native = native, .output = p.name(), .rects = &rects }, paint);
+            const result = try p.surface.draw(Paint{ .graphics = &p.graphics, .generation = &p.composition, .bindings = bindings, .output = p.name(), .rects = &rects }, paint);
             if (result == .presented) {
                 if (!std.meta.eql(p.composition.rects, rects)) {
                     p.pressed = null;
@@ -667,7 +667,7 @@ pub const Host = struct {
     owner: *UiOwner,
     display: *shm.Display,
     panels: Panels,
-    native: Native,
+    bindings: Bindings,
     watch: ?*desktop.Watch = null,
     desktop_state: []const u8 = "disabled",
     window_enabled: bool = false,
@@ -680,14 +680,14 @@ pub const Host = struct {
             .owner = owner,
             .display = try owner.acquirePanels(process.gpa, process.io),
             .panels = .{ .allocator = process.gpa },
-            .native = .{ .properties = properties, .operations = .{ .io = process.io, .environ_map = process.environ_map } },
+            .bindings = .{ .properties = properties, .operations = .{ .io = process.io, .environ_map = process.environ_map } },
         };
         errdefer owner.releasePanels();
         if (generation.tray_limit != 0) {
             const feed = try process.gpa.create(Feed);
             errdefer process.gpa.destroy(feed);
             feed.* = try Feed.init(generation.tray_limit);
-            self.native.tray_feed = feed;
+            self.bindings.tray_feed = feed;
         }
         self.window_enabled = generation.window_limit != 0;
         self.workspace_enabled = generation.workspace_limit != 0;
@@ -698,7 +698,7 @@ pub const Host = struct {
                 break :blk null;
             };
             if (self.watch) |watch| {
-                self.native.collection = &watch.current;
+                self.bindings.collection = &watch.current;
                 self.desktop_state = "waiting";
             }
         }
@@ -718,13 +718,13 @@ pub const Host = struct {
             self.panels.allocator.destroy(watch);
         }
         self.watch = null;
-        self.native.collection = null;
+        self.bindings.collection = null;
     }
 
     fn failDesktop(self: *Host) !void {
         if (self.watch) |watch| {
             const empty: desktop.Desktop = .{};
-            try self.panels.desktopChanged(&watch.current, &empty, &self.native.properties);
+            try self.panels.desktopChanged(&watch.current, &empty, &self.bindings.properties);
         }
         self.closeDesktop();
         self.desktop_state = "failed";
@@ -740,7 +740,7 @@ pub const Host = struct {
         return if (self.watch) |watch| watch.deadline else null;
     }
 
-    /// Read one ready native snapshot, contain provider errors independently.
+    /// Read one ready snapshot, contain provider errors independently.
     pub fn desktopReady(self: *Host, events: i16) !void {
         const watch = self.watch orelse return;
         if (events & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
@@ -752,7 +752,7 @@ pub const Host = struct {
             std.log.warn("shell desktop provider refused snapshot: {t}", .{err});
             return self.failDesktop();
         } orelse return;
-        try self.panels.desktopChanged(&watch.current, &next, &self.native.properties);
+        try self.panels.desktopChanged(&watch.current, &next, &self.bindings.properties);
         watch.current = next;
         watch.deadline = null;
         self.desktop_state = "active";
@@ -770,10 +770,10 @@ pub const Host = struct {
 
     /// Registered tray projection uses the resident's existing watcher.
     pub fn syncTray(self: *Host, service: *const tray_watcher.Watcher) !void {
-        const feed = self.native.tray_feed orelse return;
+        const feed = self.bindings.tray_feed orelse return;
         const disarm = feed.seen_revision != service.revision;
         const changed = feed.advance(service);
-        if (changed or disarm) try self.panels.trayChanged(feed, &self.native.properties, changed, disarm);
+        if (changed or disarm) try self.panels.trayChanged(feed, &self.bindings.properties, changed, disarm);
     }
 
     /// Borrow the open panel menu descriptor or -1 when closed.
@@ -783,28 +783,28 @@ pub const Host = struct {
 
     /// Borrow the completion descriptor only when the tray is declared.
     pub fn trayFd(self: *const Host) i32 {
-        return if (self.native.tray_feed) |feed| feed.fd else -1;
+        return if (self.bindings.tray_feed) |feed| feed.fd else -1;
     }
 
     /// Current admitted active tray item count.
     pub fn trayCount(self: *const Host) usize {
-        return if (self.native.tray_feed) |feed| feed.snapshot.count else 0;
+        return if (self.bindings.tray_feed) |feed| feed.snapshot.count else 0;
     }
 
-    /// Observed native provider state, distinct from watcher registration count.
+    /// Observed provider state, distinct from watcher registration count.
     pub fn trayState(self: *const Host) []const u8 {
-        return if (self.native.tray_feed) |feed| feed.state else "disabled";
+        return if (self.bindings.tray_feed) |feed| feed.state else "disabled";
     }
 
     /// Retire panel surfaces, timer and registry lease in ownership order.
     pub fn deinit(self: *Host) void {
         self.closeDesktop();
-        self.native.close();
+        self.bindings.close();
         self.panels.close();
-        if (self.native.tray_feed) |feed| {
+        if (self.bindings.tray_feed) |feed| {
             feed.deinit();
             self.panels.allocator.destroy(feed);
-            self.native.tray_feed = null;
+            self.bindings.tray_feed = null;
         }
         self.owner.releasePanels();
     }
@@ -815,13 +815,13 @@ pub const Host = struct {
             std.log.warn("shell desktop provider initial snapshot timed out", .{});
             try self.failDesktop();
         };
-        if (self.native.picker_visible != picker_visible) {
-            self.native.picker_visible = picker_visible;
+        if (self.bindings.picker_visible != picker_visible) {
+            self.bindings.picker_visible = picker_visible;
             try self.panels.invalidateBinding(shell_abi.picker_visible_binding);
         }
-        try self.panels.reconcile(self.display, generation, &self.native);
+        try self.panels.reconcile(self.display, generation, &self.bindings);
         if (picker_visible) self.panels.closePopup();
-        const summon = try self.panels.drain(self.display, generation, &self.native, 1);
+        const summon = try self.panels.drain(self.display, generation, &self.bindings, 1);
         if (summon) self.panels.closePopup();
         self.panels.tickPopup() catch |err| {
             std.log.warn("panel popup failed: {t}", .{err});
@@ -830,19 +830,19 @@ pub const Host = struct {
         };
         // Conditional membership can change subscriptions during input drain.
         const wants_clock = self.panels.binds(shell_abi.clock_binding);
-        if (wants_clock != (self.native.timer >= 0)) {
-            try self.native.configureClock(wants_clock);
+        if (wants_clock != (self.bindings.timer >= 0)) {
+            try self.bindings.configureClock(wants_clock);
             std.log.info("CLOCK_SUBSCRIPTION enabled={}", .{wants_clock});
         }
-        try self.panels.draw(generation, &self.native, 1);
+        try self.panels.draw(generation, &self.bindings, 1);
         return summon;
     }
 
-    /// Bind the actual native picker receipt into affected panels.
+    /// Bind the actual picker receipt into affected panels.
     pub fn completePicker(self: *Host, accepted: bool, enabled: bool) !void {
         const text = if (accepted) "Summon accepted" else if (!enabled) "Picker disabled" else "Picker unavailable";
-        if (!std.mem.eql(u8, self.native.receipt, text)) {
-            self.native.receipt = text;
+        if (!std.mem.eql(u8, self.bindings.receipt, text)) {
+            self.bindings.receipt = text;
             try self.panels.invalidateBinding(shell_abi.picker_receipt_binding);
         }
         std.log.info("PANEL_PICKER_RECEIPT accepted={} enabled={}", .{ accepted, enabled });
@@ -850,12 +850,12 @@ pub const Host = struct {
 
     /// Borrow the shared clock descriptor or -1 when no panel subscribes.
     pub fn clockFd(self: *const Host) i32 {
-        return self.native.timer;
+        return self.bindings.timer;
     }
 
     /// Refresh the shared clock and invalidate only its subscribers.
     pub fn clockReady(self: *Host) !void {
-        if (try self.native.timerReady()) try self.panels.invalidateBinding(shell_abi.clock_binding);
+        if (try self.bindings.timerReady()) try self.panels.invalidateBinding(shell_abi.clock_binding);
     }
 
     /// Cumulative actual panel presentations for the current host lifetime.
@@ -895,7 +895,7 @@ test "hidden controls are not hit and trailing button reflows into the visible s
     try std.testing.expectEqual(@as(?usize, null), hit(&c, .{ .x = 82, .y = 10 }));
 }
 
-test "text fit uses native Wattle shaped advance at the painting density" {
+test "text fit uses Wattle shaped advance at the painting density" {
     const source = "return Shell{panels={Panel{id=1,width=240,height=40,padding=0,gap=4,color=0,children={Label{id=2,width='fit',max_width=100,height=30,color=0,text='iiii'},Label{id=3,width='fit',max_width=100,height=30,color=0,text='WWWW'}}}}}";
     var generation = try Generation.fromSource(std.testing.allocator, source);
     defer generation.close();

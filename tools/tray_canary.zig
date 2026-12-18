@@ -1,4 +1,4 @@
-//! A disposable native Wayland SNI/DBusMenu client. The fixed colors and
+//! A disposable Wayland SNI/DBusMenu client. The fixed colors and
 //! receipts witness real method delivery, not an imitation of Wayspot's UI.
 //! Explicit private fixture only; no input injection or installed service.
 const std = @import("std");

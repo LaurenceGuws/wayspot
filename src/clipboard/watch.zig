@@ -387,7 +387,7 @@ fn serve(init: std.process.Init, config: Config, stop_fd: i32, resident: ?*Resid
     var conn = try Connection.connect(std.heap.c_allocator, init.io, init.environ_map);
     defer conn.deinit();
     const timeout: linux.timeval = .{ .sec = 2, .usec = 0 };
-    if (linux.errno(linux.setsockopt(conn.fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval))) != .SUCCESS) return error.NativeSendTimeoutSetup;
+    if (linux.errno(linux.setsockopt(conn.fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval))) != .SUCCESS) return error.WaylandSendTimeoutSetup;
     var history = try History.open(path, config.limits, std.Io.Clock.real.now(init.io).toSeconds());
     defer history.deinit();
     var self: Self = .{ .io = init.io, .history = &history, .resident = resident };

@@ -16,7 +16,7 @@ pub const image_file_capacity = 64 * 1024 * 1024;
 const catalog_file_capacity = 16 * 1024;
 const catalog_entry_capacity = 32 * 1024;
 const catalog_path_capacity = 1024;
-/// Maximum width or height admitted by the native image decoders.
+/// Maximum width or height admitted by the image decoders.
 pub const image_side_capacity = 16_384;
 /// Maximum decoded pixels before a cover buffer is constructed.
 pub const image_pixel_capacity = 67_108_864;
@@ -80,7 +80,7 @@ fn alternativeSelectionLimit(file_count: usize) usize {
 
 /// Collects a bounded, sorted, owned snapshot before the first shuffle.
 // zig-audit: acknowledge anytype
-// reason: Native discovery and deterministic directory transcripts share admission and cleanup.
+// reason: Zig discovery and deterministic directory transcripts share admission and cleanup.
 pub fn collectCatalog(source: anytype, allocator: std.mem.Allocator, root_path: []const u8) !Catalog {
     if (root_path.len == 0 or root_path.len > image_path_capacity or
         !std.fs.path.isAbsolute(root_path) or !std.unicode.utf8ValidateSlice(root_path) or
@@ -166,7 +166,7 @@ pub const Candidate = struct {
 
 /// Selects a usable alternative without changing the published image identity.
 // zig-audit: acknowledge anytype
-// reason: Native image I/O and failure transcripts use the same bounded selection.
+// reason: Image I/O and failure transcripts use the same bounded selection.
 pub fn choose(source: anytype, allocator: std.mem.Allocator, catalog: *Catalog) !Candidate {
     if (catalog.paths.items.len == 0) return error.WallpaperCatalogEmpty;
     var attempted: [catalog_file_capacity]bool = @splat(false);
@@ -224,7 +224,7 @@ fn loadImage(source: *ImageTranscript, allocator: std.mem.Allocator, path: []con
 
 // Read once so the resident can survive changes to the image directory.
 // zig-audit: acknowledge anytype
-// reason: Native file I/O and strict image transcripts share exact open/read/close ownership.
+// reason: Zig file I/O and strict image transcripts share exact open/read/close ownership.
 fn readEncodedImage(source: anytype, allocator: std.mem.Allocator, path: []const u8) !EncodedImage {
     try validateImagePath(path);
     const format = imageFormat(path) orelse return error.ImageFormatUnsupported;
@@ -242,7 +242,7 @@ fn readEncodedImage(source: anytype, allocator: std.mem.Allocator, path: []const
 /// Decode only while constructing surfaces; validate decoded dimensions against
 /// the PNG header and our bounded image contract before exposing any pixels.
 // zig-audit: acknowledge anytype
-// reason: Native decode and deterministic decoder failures share validation and ownership.
+// reason: Zig decode and deterministic decoder failures share validation and ownership.
 pub fn decodeImage(source: anytype, allocator: std.mem.Allocator, encoded: *const EncodedImage) !Image {
     if (encoded.bytes.len > image_file_capacity) return error.ImageFileTooLarge;
     const dimensions = if (encoded.format == .png) try inspectPng(encoded.bytes) else null;
@@ -266,7 +266,7 @@ fn imageFormat(path: []const u8) ?ImageFormat {
 /// Constructs one owned, centered cover buffer, leaving source pixels unchanged.
 pub fn coverImage(
     // zig-audit: acknowledge anytype
-    // reason: Native scaler and failure transcript share bounded allocation and crop policy.
+    // reason: Zig scaler and failure transcript share bounded allocation and crop policy.
     source: anytype,
     allocator: std.mem.Allocator,
     image: render.PixelView,
@@ -1066,7 +1066,7 @@ test "PNG preflight rejects invalid header and oversized dimensions before decod
     try transcript.done();
 }
 
-test "encoded byte cap is checked before either native decoder" {
+test "encoded byte cap is checked before either image decoder" {
     const allocator = std.testing.allocator;
     const bytes = try allocator.alloc(u8, image_file_capacity + 1);
     defer allocator.free(bytes);

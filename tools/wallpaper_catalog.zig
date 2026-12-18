@@ -30,9 +30,9 @@ pub fn main(init: std.process.Init) !u8 {
     if (!args.skip()) return error.ArgumentsMissing;
     const root_path = args.next() orelse return 2;
     if (args.next() != null) return 2;
-    var native = try Native.init(init.io, root_path);
-    defer native.deinit();
-    var catalog = try collect(&native, init.gpa);
+    var reader = try DirectoryReader.init(init.io, root_path);
+    defer reader.deinit();
+    var catalog = try collect(&reader, init.gpa);
     defer catalog.deinit();
     var buffer: [read_capacity]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 // zig-audit: acknowledge anytype
-// reason: The native directory reader and deterministic transcript share one compile-time checked walk/hash interface; no runtime type erasure is needed.
+// reason: The directory reader and deterministic transcript share one compile-time checked walk/hash interface; no runtime type erasure is needed.
 fn collect(source: anytype, allocator: std.mem.Allocator) !Catalog {
     var catalog = Catalog{ .allocator = allocator };
     errdefer catalog.deinit();
@@ -137,7 +137,7 @@ fn emit(catalog: *const Catalog, writer: *std.Io.Writer) !void {
     }
 }
 
-const Native = struct {
+const DirectoryReader = struct {
     io: std.Io,
     root: std.Io.Dir,
     root_iterator: std.Io.Dir.Iterator,
@@ -147,62 +147,62 @@ const Native = struct {
     directory_length: usize = 0,
     path: [path_capacity]u8 = undefined,
 
-    fn init(io: std.Io, root_path: []const u8) !Native {
+    fn init(io: std.Io, root_path: []const u8) !DirectoryReader {
         const root = try std.Io.Dir.openDirAbsolute(io, root_path, .{ .iterate = true, .follow_symlinks = false });
         return .{ .io = io, .root = root, .root_iterator = root.iterate() };
     }
 
-    fn deinit(native: *Native) void {
-        if (native.child) |dir| dir.close(native.io);
-        native.root.close(native.io);
+    fn deinit(reader: *DirectoryReader) void {
+        if (reader.child) |dir| dir.close(reader.io);
+        reader.root.close(reader.io);
     }
 
-    fn next(native: *Native) !?Entry {
+    fn next(reader: *DirectoryReader) !?Entry {
         while (true) {
-            if (native.child) |dir| {
-                if (try native.child_iterator.next(native.io)) |entry| {
+            if (reader.child) |dir| {
+                if (try reader.child_iterator.next(reader.io)) |entry| {
                     const kind = if (entry.kind == .unknown)
-                        (try dir.statFile(native.io, entry.name, .{ .follow_symlinks = false })).kind
+                        (try dir.statFile(reader.io, entry.name, .{ .follow_symlinks = false })).kind
                     else
                         entry.kind;
-                    const length = native.directory_length + 1 + entry.name.len;
+                    const length = reader.directory_length + 1 + entry.name.len;
                     if (length > path_capacity) return error.PathInvalid;
-                    @memcpy(native.path[0..native.directory_length], native.directory_name[0..native.directory_length]);
-                    native.path[native.directory_length] = '/';
-                    @memcpy(native.path[native.directory_length + 1 .. length], entry.name);
-                    return .{ .path = native.path[0..length], .kind = kind };
+                    @memcpy(reader.path[0..reader.directory_length], reader.directory_name[0..reader.directory_length]);
+                    reader.path[reader.directory_length] = '/';
+                    @memcpy(reader.path[reader.directory_length + 1 .. length], entry.name);
+                    return .{ .path = reader.path[0..length], .kind = kind };
                 }
-                dir.close(native.io);
-                native.child = null;
+                dir.close(reader.io);
+                reader.child = null;
                 continue;
             }
-            const entry = try native.root_iterator.next(native.io) orelse return null;
+            const entry = try reader.root_iterator.next(reader.io) orelse return null;
             if (entry.name.len > path_capacity) return error.PathInvalid;
             const kind = if (entry.kind == .unknown)
-                (try native.root.statFile(native.io, entry.name, .{ .follow_symlinks = false })).kind
+                (try reader.root.statFile(reader.io, entry.name, .{ .follow_symlinks = false })).kind
             else
                 entry.kind;
             if (kind == .directory) {
-                @memcpy(native.directory_name[0..entry.name.len], entry.name);
-                native.directory_length = entry.name.len;
-                native.child = try native.root.openDir(native.io, entry.name, .{ .iterate = true, .follow_symlinks = false });
-                native.child_iterator = native.child.?.iterate();
+                @memcpy(reader.directory_name[0..entry.name.len], entry.name);
+                reader.directory_length = entry.name.len;
+                reader.child = try reader.root.openDir(reader.io, entry.name, .{ .iterate = true, .follow_symlinks = false });
+                reader.child_iterator = reader.child.?.iterate();
             }
-            @memcpy(native.path[0..entry.name.len], entry.name);
-            return .{ .path = native.path[0..entry.name.len], .kind = kind };
+            @memcpy(reader.path[0..entry.name.len], entry.name);
+            return .{ .path = reader.path[0..entry.name.len], .kind = kind };
         }
     }
 
-    fn hash(native: *Native, path: []const u8) !struct { bytes: u64, digest: [32]u8 } {
-        const file = try native.root.openFile(native.io, path, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false });
-        defer file.close(native.io);
-        const before = try metadata(native.io, file);
+    fn hash(reader: *DirectoryReader, path: []const u8) !struct { bytes: u64, digest: [32]u8 } {
+        const file = try reader.root.openFile(reader.io, path, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false });
+        defer file.close(reader.io);
+        const before = try metadata(reader.io, file);
         try validateBefore(before);
         var sha = std.crypto.hash.sha2.Sha256.init(.{});
         var buffer: [read_capacity]u8 = undefined;
         var total: u64 = 0;
         while (total < before.size) {
-            const count = file.readStreaming(native.io, &.{buffer[0..@intCast(@min(buffer.len, before.size - total))]}) catch |err| switch (err) {
+            const count = file.readStreaming(reader.io, &.{buffer[0..@intCast(@min(buffer.len, before.size - total))]}) catch |err| switch (err) {
                 error.EndOfStream => return error.FileReadIncomplete,
                 else => return err,
             };
@@ -210,7 +210,7 @@ const Native = struct {
             sha.update(buffer[0..count]);
             total += count;
         }
-        const after = try metadata(native.io, file);
+        const after = try metadata(reader.io, file);
         try validateAfter(before, after);
         var digest: [32]u8 = undefined;
         sha.final(&digest);

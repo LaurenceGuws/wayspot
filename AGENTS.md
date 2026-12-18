@@ -56,7 +56,7 @@ notification banners and the picker use render/UI. Select the exact UI
 and image packages, with visual layout for the picker, rather than the
 entire Wattle distribution. Preserve STB, Wattle Text, Unicode and font
 provenance and license notices. Do not duplicate those sources or
-reintroduce SDL into Wayspot. Native Wayland owns UI
+reintroduce SDL into Wayspot. Wayland owns UI
 presentation and input; application editing, tray, notifications and window
 focus remain product-owned. Protocol XML used by the resident lives under
 `protocols/`. Changes to Wattle must qualify the actual consumer before

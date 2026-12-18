@@ -39,7 +39,7 @@ Examples of external facts:
 
 - installed applications and their desktop entries;
 - icon files and themes;
-- monitor, workspace, window, and focus facts exposed by the supported native compositor CLI;
+- monitor, workspace, window, and focus facts exposed by the supported compositor CLI;
 - wallpaper files in a configured directory.
 
 These should normally be read from their real authorities when needed. Wayspot
@@ -131,15 +131,15 @@ Wayspot has four established product modes:
 4. `tray` - a small windowless StatusNotifierWatcher capability. Icons, menus
    and user actions live in the on-demand picker, not a persistent panel.
 
-The local clock is part of the picker header; optional shell panels use one shared native minute timer, not a separate resident. Tray
+The local clock is part of the picker header; optional shell panels use one shared minute timer, not a separate resident. Tray
 discovery follows the first useful frame and never blocks its presentation.
 
 The application picker may switch on demand into a global window finder that
 strengthens its original job without becoming a taskbar. On Hyprland, the
 finder reads one bounded `hyprctl -j clients` snapshot only after explicit
 activation, keeps no resident watcher or persistent window shadow, and
-uses exact native window addresses with Hyprland's `hl.dsp.focus` Lua dispatcher and
-subsequent `hyprctl -j activewindow` verification. The native UI retires
+uses exact window addresses with Hyprland's `hl.dsp.focus` Lua dispatcher and
+subsequent `hyprctl -j activewindow` verification. The Wattle UI retires
 its exclusive role and fences destruction before dispatch, as on Snowman.
 Workspace/monitor remain
 location metadata rather than nested navigation. Focus recency is read only
@@ -153,9 +153,9 @@ Scene participation is not a claim of unobscured pixels. The picker retains
 exact session-local IDs and their compositor incarnation, including hidden
 and unpresented windows. Selecting a
 Snowman row ends the picker lifetime; a bounded server sync on its original
-native connection proves that the role and surface destruction were processed
+connection proves that the role and surface destruction were processed
 before issuing the compositor's greedy focus command. Validate the exact ID
-and both native focus flags. Failure produces a notification without waiting
+and both focus flags. Failure produces a notification without waiting
 for our own notification service, retrying, or guessing a different target.
 The focus command carries the retained incarnation and refuses replacement
 of the compositor even if the numeric ID was reused. Snowman still owns
@@ -167,7 +167,7 @@ That makes Wayspot useful as a small Hyprland desktop toolbox, but the toolbox
 shape came after the original launcher problem. Adding another desktop tool does
 not redefine the primary latency requirement or justify a generic framework.
 
-The picker and notifications use native Wayland layer-shell rather than
+The picker and notifications use Wayland layer-shell rather than
 XDG toplevel decorations or compositor-specific floating exceptions. The
 picker is a centered keyboard-exclusive overlay, summoned on the target
 output rather than dragged as a normal window. Notification banners use
@@ -178,11 +178,11 @@ supported during that transition. Prefer specialization at real compositor
 boundaries such as window discovery and focus. Shared protocol behavior has
 no reason to specialize.
 
-Both standalone and resident invocation use native SHM. Wallpaper uses
-Wattle's native renderer and shared bounded decoder; the notification
-banner and picker use the native renderer and text painter. The picker
-prepares its bounded PNG and SNI ARGB icons with the shared native image
-and RGBA resize contracts. The product and its native integration
+Both standalone and resident invocation use Wayland SHM. Wallpaper uses
+Wattle's renderer and shared bounded decoder; the notification
+banner and picker use the renderer and text painter. The picker
+prepares its bounded PNG and SNI ARGB icons with the shared image
+and RGBA resize contracts. The product and its integration
 fixtures link no SDL code. No backend
 fallback, EGL vendor override or compositor plugin is introduced. One
 on-demand visible-session connection
@@ -194,10 +194,10 @@ Invalidations coalesce while either fence is outstanding. Paint receives a
 scoped writable borrow; failed paint cancels it before attachment. Surface
 retirement abandons mappings without waiting for release and clears callback
 contexts; an asynchronous display sync fence can establish dismissal before
-native focus. The resident drains each role's own input without discarding
+focus. The resident drains each role's own input without discarding
 its sibling's events, and releases the connection only after both transient roles and the optional panel registry retire.
 
-The native surface keeps layer configure dimensions in logical coordinates.
+The Wayland surface keeps layer configure dimensions in logical coordinates.
 Fractional-scale v1 and viewporter are used together: round physical extents
 in protocol 120ths, keep the wl_surface buffer scale at one, and commit the
 logical viewport destination with the buffer. Until a fractional preference
@@ -211,11 +211,11 @@ more than three buffers of at most 16 MiB each are retained per surface,
 including stale sizes. Reject invalid or oversized physical extents before
 allocating. The supported scale numerators are positive and at most 960;
 wl_output versions before 3 are not bound. Paint receives both logical and
-physical extents and the exact scale, so text can be rasterized at native
-pixel density without changing the widget or input coordinate space.
+physical extents and the exact scale, so text can be rasterized at the
+output pixel density without changing the widget or input coordinate space.
 The mixed-density live gate changes a mapped picker through 1.5x, 1.75x, 2x,
 1x and 1.5x while keeping an independent 1x banner alive. No role is remapped.
-The native input owner selects the exact local seat for the session: `seat0`
+The Wayland input owner selects the exact local seat for the session: `seat0`
 on Snowman, `Hyprland` on Hyprland (verified on 0.57.2). Private/agent seats
 are not merged; no arbitrary seat fallback. Seat capabilities create
 and retire the corresponding keyboard and pointer objects. Keymap FDs are
@@ -237,8 +237,8 @@ logical pixels per detent); each detent moves three rows, at most eighteen
 per frame. The 128-event queue reports overflow rather than dropping a
 transition. Retiring a surface discards its queued input and cancels its
 focus without altering a sibling. The private real-input gate delivers
-native key and pointer events to a 1.75x picker through Snowman's existing
-virtual-input fixture, through the native Wayland input owner. The cursor uses the
+Wayland key and pointer events to a 1.75x picker through Snowman's existing
+virtual-input fixture, through the Wayland input owner. The cursor uses the
 latest pointer enter serial with cursor-shape v1 when available; otherwise
 one immutable 48x48 ARGB SHM buffer represents a 24x24 logical arrow at 2x.
 It is not repainted or animated, and retirement never waits for its release.
@@ -259,7 +259,7 @@ Snowman currently lacks the text-input manager, so this path has wire/editor
 proof, not end-to-end IME acceptance.
 
 The picker owns one tight XRGB staging canvas at the current physical
-extent. Its native renderer, density-specific text painter and retained
+extent. Its renderer, density-specific text painter and retained
 glyph/icon textures remain stable across redraws. After ending the frame,
 copy validated disjoint rows into the admitted SHM buffer. Density changes
 retire the old textures, painter, renderer and canvas before rebuilding.
@@ -271,29 +271,29 @@ encoded and decoded dimension limits, with 32 MiB decoder live allocation
 and 4096 chunk limits. Decode and resize scratch retire after upload.
 The first useful frame precedes deferred application icon loading and tray
 fetch. Missing or rejected images do not acquire a retained texture. The infrequently redrawn banner instead draws directly into the
-admitted buffer and retires its native renderer and text resources before
+admitted buffer and retires its renderer and text resources before
 submission. It owns one synchronous Wattle frame, a density-specific
 painter and at most 192 cached glyph entries during each paint, with a
 16 MiB aggregate texture payload cap. No font or texture owner persists
 between paints. Failed paints abort the frame and return the error; the
 presenter cancels that acquired buffer instead of submitting it.
-DPI changes use native font density without changing logical
+DPI changes use font density without changing logical
 geometry; wrapped banner line heights are logical too. No buffer is written
-while the compositor owns it. Both roles share the on-demand native display;
+while the compositor owns it. Both roles share the on-demand Wayland display;
 each role retires its CPU resources before its lease, with no process-global
 renderer cleanup. Newest notification content invalidates the existing role;
 expiry is independent of configure, frame and release fences. A click-down
 may dismiss the currently submitted generation, not an undisplayed newer
 one. Banner failure does not terminate D-Bus service or extend the deadline.
-The native connection and repeat wake join the resident's existing sequential
+The connection and repeat wake join the resident's existing sequential
 poll loop; frame/release backpressure, tray completion and deadlines drive
 drawing. No extra renderer worker or periodic polling timer. Wayland does
-not expose global layer coordinates; native SNI activation uses local
+not expose global layer coordinates; SNI activation uses local
 coordinates when no global position is available. Product fixture pixels,
 application launch, window focus and independent role lifetimes qualify on
 private Snowman; physical and Hyprland acceptance remain separate.
 
-The pinned native Wayland snapshot carries a six-site raw Linux errno fix
+The pinned Wayland snapshot carries a six-site raw Linux errno fix
 for libc-linked executables, with its retirement criterion in UPSTREAM.md.
 
 ### Snowman cooperation control surface (accepted, outstanding)
@@ -304,7 +304,7 @@ on 2026-12-11 in Snowman's D89. The old compositor bitmap card is not
 the architecture to copy. Snowman owns canonical agents, requests,
 accepted scopes, leases, authority, decisions and input/consent fences;
 Wayspot owns the concrete user-facing form through its existing Wattle
-UI and native Wayland surface/input owners. Wattle supplies reusable
+UI and Wayland surface/input owners. Wattle supplies reusable
 UI/rendering primitives, not policy. No new persistent state shadow,
 generic form framework, process manager or speculative Hyprland analogue.
 
@@ -332,7 +332,7 @@ is implied by recording the commitment.
 ## 5. Direct code is a means, not the product
 
 The current implementation favors direct data and control flow, explicit
-resource ownership, bounded storage, and narrow native boundaries. Those are
+resource ownership, bounded storage, and narrow boundaries. Those are
 good fits for a small desktop utility, but they are not ends in themselves.
 
 Use abstractions when they make the real product easier to understand or make a
@@ -362,19 +362,19 @@ this document only when they illustrate a durable product boundary.
 The picker retains a fixed `720x520` logical layout, with density-specific
 CPU rasterization at the admitted physical extent. The staging canvas adds
 one bounded copy so ordinary redraws retain glyph and icon textures. The
-banner instead paints directly into the borrowed buffer. Native Wayland
+banner instead paints directly into the borrowed buffer. Wayland
 input remains logical even at fractional scale.
 
 The banner now composes Wattle `Canvas` views by value. A child retains its
 requested parent-local origin and intersects its clip with every ancestor;
 it neither allocates nor owns another pixel buffer, renderer, surface or
-command list. A draw borrows the live native renderer frame and text
+command list. A draw borrows the live renderer frame and text
 painter, with the clip carried by the canvas value. The presenter still
 owns the admitted SHM frame; Wattle maps the fixed 420x120 logical layout
-into that physical extent. The native banner pixels are checked against
+into that physical extent. The banner pixels are checked against
 independent absolute-region drawing at fractional densities, including
 odd stride and letterbox padding. Legacy SDL glyph placement and blend
-rounding are not a byte-exact visual oracle for native drawing. This is spatial composition, not a retained widget
+rounding are not a byte-exact visual oracle for drawing. This is spatial composition, not a retained widget
 hierarchy or a commitment to any particular redraw/cache strategy. Introduce
 more primitives only when the picker or banner actually needs them.
 The picker toolbar now uses that same spatial contract for its clock and tray
@@ -407,20 +407,20 @@ text positions, preedit markers and scrollbar thumbs inside inherited
 integer child clips; malformed fractional coordinates are rejected before
 rasterization. Independent absolute-coordinate pixel tests cover these
 paths at six densities. Only the presenter clears the destination, owns
-native rendering resources and commits the admitted SHM frame. `tray-live` exercises
+rendering resources and commits the admitted SHM frame. `tray-live` exercises
 actual UI/Wayland/D-Bus behavior. No retained label copies, general event
 dispatcher or separate widget surfaces.
 
 The drawing primitives, text painter and concrete menu/search field now
 live in the independent Wattle source module. Wayspot pins its exact Git
-revision and package hash, uses native render, UI and image modules for
-all product painting, and runs the selected native dependency test graph.
+revision and package hash, uses render, UI and image modules for
+all product painting, and runs the selected dependency test graph.
 Wattle's preserved reference build remains independent. Wayspot's own C
 wallpaper protocol shim links generated layer-shell, viewporter and
 xdg-shell definitions from the existing pinned protocol inputs. No renderer
 provides protocol symbols. Wallpaper decode borrows the original Wattle-owned normalized
 XRGB allocation, never another full decoded copy; cover buffers keep
-their product-owned immutable publication lifetime. Presentation, native
+their product-owned immutable publication lifetime. Presentation, Wayland
 input, tray protocol, wallpaper selection/rotation, discovery and
 application actions stay here.
 
@@ -445,13 +445,13 @@ change. Keep the present immediate path as the correctness reference.
 The picker, notifications, wallpaper, tray watcher and optional clipboard watcher share one
 individually configurable Zig resident. This supersedes the fresh-process-only
 requirement; the standalone entrypoints remain for compatibility. Preserve fresh application discovery and
-independent capability lifecycles. Prefer one sequential state owner, native
+independent capability lifecycles. Prefer one sequential state owner, descriptor
 readiness and real deadlines; introduce bounded concurrency only for proven
 blocking external work. Picker surfaces and transient resources may be
 retired independently of the resident. Do not restore the discarded Rust UI
 or create a general capability framework.
 
-The shared main-thread UI owner acquires one native connection on its first
+The shared main-thread UI owner acquires one connection on its first
 surface lease and releases it on the last. CPU drawing resources retire
 before the corresponding lease is released. Every external application and CLI receives the
 original entrypoint environment. Picker input advances in bounded batches
@@ -460,7 +460,7 @@ history and expiry share one sequential service owner; hidden notifications
 need no UI lease or periodic bus polling.
 The same newest-only generation owns advisory audio. Retain only its
 bounded selected sound name/file, honor suppression first, and release
-the native libcanberra context and regular-file descriptor on retirement.
+the libcanberra context and regular-file descriptor on retirement.
 No sound survives into history or replays on rendering. Report only
 implemented notification capabilities. Driver connection/decode admission
 remain library operations on the existing service turn; do not claim
@@ -483,7 +483,7 @@ The resident uses an authenticated seqpacket command listener, explicit
 configuration and one primary thread. A legacy wallpaper identity reservation
 prevents a competing standalone publisher. The existing tray fetch worker
 returns completion through an eventfd; its lifetime is bounded by the picker.
-Native key repeat supplies a single monotonic deadline while a repeatable
+Wayland key repeat supplies a single monotonic deadline while a repeatable
 key is held; text-input-v3 and XKB compose do not require a polling fallback.
 There is no hidden-picker polling. Application selection retires the surface
 before an exact-argv short-lived helper launches the app and exits; the
@@ -493,7 +493,7 @@ The helper unblocks inherited termination signals before launch.
 Private combined acceptance is available through `zig build resident-live`.
 The promoted SHM backend passed physical standalone acceptance on Snowman
 and Hyprland; live IME and physical tray placement remain separate gates. Some external
-effects (image decode/scale, native compositor calls, menu calls and launch)
+effects (image decode/scale, compositor calls, menu calls and launch)
 remain synchronous. Measure responsiveness under those effects before adding
 concurrency. No source/runtime cutover implies physical endurance acceptance.
 
@@ -513,45 +513,45 @@ If those answers are crisp, the implementation process can stay lightweight.
 
 ## Opt-in programmable shell
 
-Only an explicitly selected resident configuration admits Lua. Default native
+Only an explicitly selected resident configuration admits Lua. The default
 picker invocation remains independent of shell configuration and discovers
 external facts fresh. A single generation owns bounded output templates and
-immutable role plans, while the resident owns native capability effects and
-surface lifetimes. Native component geometry is shared by hit testing and
+immutable role plans, while the resident owns capability effects and
+surface lifetimes. Zig component geometry is shared by hit testing and
 painting. The optional interpreter exists only for panel callbacks; Lua never
 owns Wayland, a filesystem/process handle, notification intake, app discovery,
-launch, or clipboard. The native event loop routes input only to the matching
+launch, or clipboard. The event loop routes input only to the matching
 surface. No duplicate loopback control call, watcher thread, per-panel clock
 or persistent app/icon index is introduced. Malformed configuration fails
 before capability admission; panel-local failures retire that owner, not the
 resident, until explicit restart. The shared display is retired on wire
 failure rather than replaying operations.
 
-Named shell properties admit a dense bounded signed integer plan with native
+Named shell properties admit a dense bounded signed integer plan with
 generation-wide current values. Bindings resolve to immutable numeric slots
-at admission; text is formatted only when the value changes. A native
+at admission; text is formatted only when the value changes. A built-in
 adjustment saturates in widened arithmetic and is exclusive with a Lua
 callback or desktop action. Output occurrences copy presentation geometry,
 not the property's state. A changed value invalidates only panels that
-subscribe, and equal values create no damage. Native picker visibility is
+subscribe, and equal values create no damage. Zig picker visibility is
 observed from the resident lifecycle, not a loopback command or new timer.
 
 Repeat expands reusable component factories once inside protected admission.
-Every potential node uses its stable key and bounded native slot; the full
+Every potential node uses its stable key and bounded slot; the full
 maximum tree validates layout before live admission. A dense integer predicate
 selects visible membership, propagating hidden ancestors. Reflow uses the same
-native geometry path as admission, omits hidden siblings and gaps, and cancels
+geometry path as admission, omits hidden siblings and gaps, and cancels
 pending presses on structural changes. Only visible label bindings subscribe
 (including clock ownership); structural dependencies remain watched while
 hidden. No runtime component allocation or factory invocation is introduced.
 
-### Native window records
+### Window records
 
 Shell Windows uses Snowman's authored command watch (one bounded nonblocking
 seqpacket under the existing display session; same UID and peer PID as the
 Wayland socket). Only enabled plans allocate the watch. The existing navigator
 decoder and verified focus action own window semantics; the shell does not
-invent a second parser or a compositor fallback. Native record identity is the
+invent a second parser or a compositor fallback. Zig record identity is the
 observed incarnation plus exact numeric ID; slot positions are bounded layout
 only. Validate each entire snapshot before any replacement; compare visible
 identity and caption before damage, cancel stale presses, retain no hidden
@@ -577,11 +577,11 @@ No generalized provider machinery or independent workspace polling.
 
 A non-root panel container can fit its visible children structurally, and
 any non-root panel component can fill either axis. Fixed integer extents
-remain exact, including the role root and native picker/banner plans. Measure
+remain exact, including the role root and picker/banner plans. Measure
 subtree minimums in reverse preorder with visible children only; reserve
 padding and gaps, use sum on main axis and max on cross axis. Fixed extents
 that cannot contain the maximum admitted tree refuse admission. Fill starts
-from the native minimum and adds equal shares of remaining main-axis pixels
+from the minimum and adds equal shares of remaining main-axis pixels
 with stable first-sibling remainder; on the cross axis it consumes inner
 extent. Fit takes its subtree's minimum, including fill descendants'
 minimums, avoiding sizing cycles. An empty fit retains the component minimum
@@ -606,7 +606,7 @@ to input only on Surface.draw's presented result, and cancel old presses
 if geometry differs. Height remains fixed/fill, with no wrapping,
 ellipsis or dynamic role dimensions introduced.
 
-### Native tray collection
+### Tray collection
 
 The resident's sole StatusNotifierWatcher authenticates registrations and
 matching item metadata signals. Its monotonic membership and metadata
@@ -618,8 +618,8 @@ loss immediately clears old targets; metadata changes disarm input while a
 fresh snapshot is pending. No periodic scan and no competing watcher. Empty
 and passive records do not allocate visible slots; unchanged metadata does
 not repaint. The existing picker icon preparation is shared, with bounded
-per-output texture ownership and scale/retirement handling. Actual native
-panel rects plus the presented revision fence left/middle/right activation.
+per-output texture ownership and scale/retirement handling. Presented
+panel rectangles plus the presented revision fence left/middle/right activation.
 Existing picker presentation and menu protocol remain unchanged. No X11 or
 generic provider framework.
 

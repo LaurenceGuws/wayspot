@@ -27,7 +27,7 @@ pub fn bindManager(self: *Self, conn: *Connection, registry: wl.Registry, global
 
 /// Rejects removal of the bound shape manager; unrelated globals are harmless.
 pub fn removeManager(self: *Self, global: u32) !void {
-    if (self.global == global) return error.NativeCursorManagerRemoved;
+    if (self.global == global) return error.CursorManagerRemoved;
 }
 
 /// Creates at most one shape device for the selected pointer.
@@ -47,7 +47,7 @@ pub fn releasePointer(self: *Self, conn: *Connection) !void {
 /// Retires cursor proxies and backing storage before the display connection closes.
 pub fn deinit(self: *Self, conn: *Connection) void {
     self.releasePointer(conn) catch |err| {
-        std.log.debug("native cursor device retirement: {s}", .{@errorName(err)});
+        std.log.debug("cursor device retirement: {s}", .{@errorName(err)});
     };
     if (self.surface) |surface| retireSurface(conn, surface);
     if (self.pool) |pool| retirePool(conn, pool);
@@ -69,14 +69,14 @@ pub fn show(self: *Self, conn: *Connection, pointer: wl.Pointer, serial: u32) !v
         return;
     }
     std.debug.assert(self.pool == null);
-    const compositor = self.compositor orelse return error.NativeCursorCompositor;
-    const shm = self.shm orelse return error.NativeCursorShm;
+    const compositor = self.compositor orelse return error.CursorCompositor;
+    const shm = self.shm orelse return error.CursorShm;
 
     // Prepare the complete fallback before assigning a cursor role to the
     // surface. A failed pool or buffer acquisition cannot publish a cursor.
     const pool = try present.BufferPool.create(conn.gpa, conn, shm, .{ .max_buffers = 1 });
     errdefer retirePool(conn, pool);
-    const buffer = (try pool.acquire(side, side, .argb8888)) orelse return error.NativeCursorBuffer;
+    const buffer = (try pool.acquire(side, side, .argb8888)) orelse return error.CursorBuffer;
     paint(buffer.pixels(), buffer.stride);
     const surface = try compositor.createSurface(session);
     errdefer retireSurface(conn, surface);
@@ -92,7 +92,7 @@ pub fn show(self: *Self, conn: *Connection, pointer: wl.Pointer, serial: u32) !v
 
 fn retireSurface(conn: *Connection, surface: wl.Surface) void {
     surface.destroy(&conn.session) catch |err| {
-        std.log.debug("native cursor surface retirement: {s}", .{@errorName(err)});
+        std.log.debug("cursor surface retirement: {s}", .{@errorName(err)});
     };
 }
 

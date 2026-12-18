@@ -135,7 +135,7 @@ for index in range(20):
                 # Native picker presentation does not use libwayland's
                 # WAYLAND_DEBUG trace. The surface owner emits this receipt
                 # only after its first real buffer attachment.
-                if 'native picker first attach' in text:
+                if 'picker surface first attach' in text:
                     break
                 assert p.poll() is None, 'picker exited before first buffer'
                 time.sleep(.005)
@@ -149,8 +149,8 @@ for index in range(20):
                     p.kill(); p.wait(timeout=4)
             assert p.returncode == 0, p.returncode
     text = log.read_text(errors='replace')
-    assert text.count('native picker first attach') == 1
-    assert 'native picker retired' in text
+    assert text.count('picker surface first attach') == 1
+    assert 'picker surface retired' in text
     assert not re.search(r'wl_display[@#]\d+\.error\(', text)
 PICKER
 kill -0 "$wpid"

@@ -394,8 +394,8 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8, now: i64) Error!Hi
     return history;
 }
 
-// Reads one complete owned byte snapshot through the sole native history writer.
-fn load(source: *Native, now: i64) Error!History {
+// Reads one complete owned byte snapshot through the sole history writer.
+fn load(source: *FileWriter, now: i64) Error!History {
     const bytes = try source.read();
     defer source.allocator.free(bytes);
     return parse(source.allocator, bytes, now);
@@ -474,7 +474,7 @@ fn copy(storage: []u8, offset: *usize, bytes: []const u8) []u8 {
 
 // Executes one exact temporary-write, sync, replace, and parent-sync history.
 // zig-audit: acknowledge anytype
-// reason: Native persistence and the strict failure transcript share this exact ordering.
+// reason: Filesystem persistence and the strict failure transcript share this exact ordering.
 fn persist(source: anytype, bytes: []const u8) !void {
     try source.begin();
     source.write(bytes) catch |err| {
@@ -493,7 +493,7 @@ fn persist(source: anytype, bytes: []const u8) !void {
 }
 
 // Owns the private directory and at most one exclusively created temporary sibling.
-const Native = struct {
+const FileWriter = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     directory_path: []u8,
@@ -507,7 +507,7 @@ const Native = struct {
         io: std.Io,
         state_home: ?[]const u8,
         home: ?[]const u8,
-    ) Error!Native {
+    ) Error!FileWriter {
         const owned_path = try directoryPath(allocator, state_home, home);
         errdefer allocator.free(owned_path);
         const directory = std.Io.Dir.cwd().createDirPathOpen(io, owned_path, .{
@@ -524,11 +524,11 @@ const Native = struct {
         };
     }
 
-    fn deinit(native: *Native) void {
-        std.debug.assert(native.temporary == null);
-        native.directory.close(native.io);
-        native.allocator.free(native.directory_path);
-        native.* = undefined;
+    fn deinit(storage: *FileWriter) void {
+        std.debug.assert(storage.temporary == null);
+        storage.directory.close(storage.io);
+        storage.allocator.free(storage.directory_path);
+        storage.* = undefined;
     }
 
     const RetainedFile = struct {
@@ -536,58 +536,58 @@ const Native = struct {
         stat: std.Io.File.Stat,
     };
 
-    fn openRetained(native: *Native) Error!?RetainedFile {
-        const file = (try openHistoryFile(native.directory, native.io)) orelse return null;
-        errdefer file.close(native.io);
-        const stat = file.stat(native.io) catch return error.HistoryReadFailed;
+    fn openRetained(storage: *FileWriter) Error!?RetainedFile {
+        const file = (try openHistoryFile(storage.directory, storage.io)) orelse return null;
+        errdefer file.close(storage.io);
+        const stat = file.stat(storage.io) catch return error.HistoryReadFailed;
         if (stat.kind != .file) return error.HistoryOpenFailed;
         if (stat.size > file_capacity) return error.HistoryTooLarge;
         return .{ .file = file, .stat = stat };
     }
 
-    fn read(native: *Native) Error![]u8 {
-        const retained = (try native.openRetained()) orelse
-            return native.allocator.alloc(u8, 0) catch error.OutOfMemory;
+    fn read(storage: *FileWriter) Error![]u8 {
+        const retained = (try storage.openRetained()) orelse
+            return storage.allocator.alloc(u8, 0) catch error.OutOfMemory;
         const file = retained.file;
         const stat = retained.stat;
-        defer file.close(native.io);
+        defer file.close(storage.io);
         if (stat.permissions.toMode() & 0o7777 != 0o600) {
-            file.setPermissions(native.io, .fromMode(0o600)) catch
+            file.setPermissions(storage.io, .fromMode(0o600)) catch
                 return error.HistoryOpenFailed;
         }
         const size = stat.size;
-        const bytes = native.allocator.alloc(u8, @intCast(size)) catch return error.OutOfMemory;
-        errdefer native.allocator.free(bytes);
-        const count = file.readPositionalAll(native.io, bytes, 0) catch return error.HistoryReadFailed;
+        const bytes = storage.allocator.alloc(u8, @intCast(size)) catch return error.OutOfMemory;
+        errdefer storage.allocator.free(bytes);
+        const count = file.readPositionalAll(storage.io, bytes, 0) catch return error.HistoryReadFailed;
         if (count != bytes.len) return error.HistoryReadFailed;
         return bytes;
     }
 
-    fn begin(native: *Native) Error!void {
-        std.debug.assert(native.temporary == null);
-        std.debug.assert(native.temporary_name_length == 0);
+    fn begin(storage: *FileWriter) Error!void {
+        std.debug.assert(storage.temporary == null);
+        std.debug.assert(storage.temporary_name_length == 0);
         // Only exclusively created names belong to this transaction.
         // A collision never authorizes unlinking someone else's entry.
         for (0..4) |_| {
             var random: [8]u8 = undefined;
-            native.io.random(&random);
+            storage.io.random(&random);
             const name = std.fmt.bufPrint(
-                &native.temporary_name,
+                &storage.temporary_name,
                 "notifications.{d}.{x}.tmp",
                 .{ std.os.linux.getpid(), std.mem.readInt(u64, &random, .little) },
             ) catch return error.HistoryOpenFailed;
-            const temporary = native.directory.createFile(native.io, name, .{
+            const temporary = storage.directory.createFile(storage.io, name, .{
                 .permissions = .fromMode(0o600),
                 .exclusive = true,
             }) catch |err| switch (err) {
                 error.PathAlreadyExists => continue,
                 else => return error.HistoryOpenFailed,
             };
-            native.temporary = temporary;
-            native.temporary_name_length = name.len;
+            storage.temporary = temporary;
+            storage.temporary_name_length = name.len;
             // The process umask may have removed owner permission bits.
-            temporary.setPermissions(native.io, .fromMode(0o600)) catch {
-                try native.abort();
+            temporary.setPermissions(storage.io, .fromMode(0o600)) catch {
+                try storage.abort();
                 return error.HistoryOpenFailed;
             };
             return;
@@ -595,52 +595,52 @@ const Native = struct {
         return error.HistoryOpenFailed;
     }
 
-    fn write(native: *Native, bytes: []const u8) Error!void {
-        const temporary = native.temporary orelse return error.HistoryWriteFailed;
-        temporary.writeStreamingAll(native.io, bytes) catch return error.HistoryWriteFailed;
+    fn write(storage: *FileWriter, bytes: []const u8) Error!void {
+        const temporary = storage.temporary orelse return error.HistoryWriteFailed;
+        temporary.writeStreamingAll(storage.io, bytes) catch return error.HistoryWriteFailed;
     }
 
-    fn syncFile(native: *Native) Error!void {
-        const temporary = native.temporary orelse return error.HistorySyncFailed;
-        temporary.sync(native.io) catch return error.HistorySyncFailed;
+    fn syncFile(storage: *FileWriter) Error!void {
+        const temporary = storage.temporary orelse return error.HistorySyncFailed;
+        temporary.sync(storage.io) catch return error.HistorySyncFailed;
     }
 
-    fn adopt(native: *Native) Error!void {
-        const temporary = native.temporary orelse return error.HistoryReplaceFailed;
-        temporary.close(native.io);
-        native.temporary = null;
-        native.directory.rename(
-            native.temporary_name[0..native.temporary_name_length],
-            native.directory,
+    fn adopt(storage: *FileWriter) Error!void {
+        const temporary = storage.temporary orelse return error.HistoryReplaceFailed;
+        temporary.close(storage.io);
+        storage.temporary = null;
+        storage.directory.rename(
+            storage.temporary_name[0..storage.temporary_name_length],
+            storage.directory,
             "notifications.jsonl",
-            native.io,
+            storage.io,
         ) catch return error.HistoryReplaceFailed;
-        native.temporary_name_length = 0;
+        storage.temporary_name_length = 0;
     }
 
     // Borrows the existing directory descriptor; never close this File view.
-    fn directoryFile(native: *const Native) std.Io.File {
-        return .{ .handle = native.directory.handle, .flags = .{ .nonblocking = false } };
+    fn directoryFile(storage: *const FileWriter) std.Io.File {
+        return .{ .handle = storage.directory.handle, .flags = .{ .nonblocking = false } };
     }
 
-    fn syncParent(native: *Native) Error!void {
-        native.directoryFile().sync(native.io) catch return error.HistorySyncFailed;
+    fn syncParent(storage: *FileWriter) Error!void {
+        storage.directoryFile().sync(storage.io) catch return error.HistorySyncFailed;
     }
 
-    fn abort(native: *Native) Error!void {
-        if (native.temporary_name_length == 0) return;
-        if (native.temporary) |temporary| {
-            temporary.close(native.io);
-            native.temporary = null;
+    fn abort(storage: *FileWriter) Error!void {
+        if (storage.temporary_name_length == 0) return;
+        if (storage.temporary) |temporary| {
+            temporary.close(storage.io);
+            storage.temporary = null;
         }
-        native.directory.deleteFile(
-            native.io,
-            native.temporary_name[0..native.temporary_name_length],
+        storage.directory.deleteFile(
+            storage.io,
+            storage.temporary_name[0..storage.temporary_name_length],
         ) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return error.HistoryCleanupFailed,
         };
-        native.temporary_name_length = 0;
+        storage.temporary_name_length = 0;
     }
 };
 
@@ -694,7 +694,7 @@ const ReadStat = struct {
 
 /// Reads one complete retained byte snapshot and closes each opened handle once.
 // zig-audit: acknowledge anytype
-// reason: Native read-only handles and the strict read transcript share this lifetime.
+// reason: Filesystem read-only handles and the strict read transcript share this lifetime.
 fn readRetained(source: anytype, allocator: std.mem.Allocator) Error!?[]u8 {
     if (!try source.openDirectory()) return null;
     defer source.closeDirectory();
@@ -714,15 +714,15 @@ fn readRetained(source: anytype, allocator: std.mem.Allocator) Error!?[]u8 {
 }
 
 /// Owns read-only handles for the one retained notification file.
-const ReadNative = struct {
+const FileReader = struct {
     io: std.Io,
     path: []const u8,
     directory: ?std.Io.Dir = null,
     file: ?std.Io.File = null,
 
-    fn openDirectory(native: *ReadNative) Error!bool {
-        std.debug.assert(native.directory == null);
-        native.directory = std.Io.Dir.cwd().openDir(native.io, native.path, .{
+    fn openDirectory(storage: *FileReader) Error!bool {
+        std.debug.assert(storage.directory == null);
+        storage.directory = std.Io.Dir.cwd().openDir(storage.io, storage.path, .{
             .follow_symlinks = true,
         }) catch |err| switch (err) {
             error.FileNotFound => return false,
@@ -731,47 +731,47 @@ const ReadNative = struct {
         return true;
     }
 
-    fn statDirectory(native: *ReadNative) Error!ReadStat {
-        const stat = (native.directory orelse return error.HistoryOpenFailed).stat(native.io) catch {
+    fn statDirectory(storage: *FileReader) Error!ReadStat {
+        const stat = (storage.directory orelse return error.HistoryOpenFailed).stat(storage.io) catch {
             return error.HistoryOpenFailed;
         };
         return statValue(stat);
     }
 
-    fn openFile(native: *ReadNative) Error!bool {
-        std.debug.assert(native.file == null);
-        const directory = native.directory orelse return error.HistoryOpenFailed;
-        native.file = try openHistoryFile(directory, native.io);
-        return native.file != null;
+    fn openFile(storage: *FileReader) Error!bool {
+        std.debug.assert(storage.file == null);
+        const directory = storage.directory orelse return error.HistoryOpenFailed;
+        storage.file = try openHistoryFile(directory, storage.io);
+        return storage.file != null;
     }
 
-    fn statFile(native: *ReadNative) Error!ReadStat {
-        const stat = (native.file orelse return error.HistoryOpenFailed).stat(native.io) catch {
+    fn statFile(storage: *FileReader) Error!ReadStat {
+        const stat = (storage.file orelse return error.HistoryOpenFailed).stat(storage.io) catch {
             return error.HistoryReadFailed;
         };
         return statValue(stat);
     }
 
-    fn read(native: *ReadNative, bytes: []u8) Error!usize {
-        const file = native.file orelse return error.HistoryReadFailed;
-        return file.readPositionalAll(native.io, bytes, 0) catch error.HistoryReadFailed;
+    fn read(storage: *FileReader, bytes: []u8) Error!usize {
+        const file = storage.file orelse return error.HistoryReadFailed;
+        return file.readPositionalAll(storage.io, bytes, 0) catch error.HistoryReadFailed;
     }
 
-    fn closeFile(native: *ReadNative) void {
+    fn closeFile(storage: *FileReader) void {
         // zig-audit: acknowledge orelse_unreachable
         // reason: readRetained defers this close only after a successful openFile.
-        const file = native.file orelse unreachable;
-        file.close(native.io);
-        native.file = null;
+        const file = storage.file orelse unreachable;
+        file.close(storage.io);
+        storage.file = null;
     }
 
-    fn closeDirectory(native: *ReadNative) void {
-        std.debug.assert(native.file == null);
+    fn closeDirectory(storage: *FileReader) void {
+        std.debug.assert(storage.file == null);
         // zig-audit: acknowledge orelse_unreachable
         // reason: readRetained defers this close only after a successful openDirectory.
-        const directory = native.directory orelse unreachable;
-        directory.close(native.io);
-        native.directory = null;
+        const directory = storage.directory orelse unreachable;
+        directory.close(storage.io);
+        storage.directory = null;
     }
 };
 
@@ -795,11 +795,11 @@ pub fn inspect(
 ) Error!History {
     const path = try directoryPath(allocator, state_home, home);
     defer allocator.free(path);
-    var native = ReadNative{ .io = io, .path = path };
-    const bytes = try readRetained(&native, allocator) orelse return .{};
+    var storage = FileReader{ .io = io, .path = path };
+    const bytes = try readRetained(&storage, allocator) orelse return .{};
     defer allocator.free(bytes);
-    std.debug.assert(native.directory == null);
-    std.debug.assert(native.file == null);
+    std.debug.assert(storage.directory == null);
+    std.debug.assert(storage.file == null);
     return parse(allocator, bytes, try unixSeconds(io));
 }
 
@@ -835,7 +835,7 @@ pub const Owner = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     history: History,
-    native: Native,
+    storage: FileWriter,
     durability: Durability = .{},
     last_id: u32 = 0,
     next_generation: Generation = 1,
@@ -847,16 +847,16 @@ pub const Owner = struct {
         state_home: ?[]const u8,
         home: ?[]const u8,
     ) Error!Owner {
-        var native = try Native.init(allocator, io, state_home, home);
-        errdefer native.deinit();
+        var storage = try FileWriter.init(allocator, io, state_home, home);
+        errdefer storage.deinit();
         // Preserve immediate wrong-kind/oversize rejection without adopting
         // a snapshot before the notification bus name is owned.
-        if (try native.openRetained()) |retained| retained.file.close(io);
+        if (try storage.openRetained()) |retained| retained.file.close(io);
         return .{
             .allocator = allocator,
             .io = io,
             .history = .{},
-            .native = native,
+            .storage = storage,
         };
     }
 
@@ -864,12 +864,12 @@ pub const Owner = struct {
     pub fn acquireHistory(owner: *Owner) Error!void {
         std.debug.assert(owner.history.active == null);
         std.debug.assert(owner.durability.failure == null);
-        const directory = owner.native.directoryFile();
+        const directory = owner.storage.directoryFile();
         const locked = directory.tryLock(owner.io, .exclusive) catch return error.HistoryLockFailed;
         if (!locked) return error.HistoryAlreadyOwned;
         errdefer directory.unlock(owner.io);
 
-        var history = try load(&owner.native, try unixSeconds(owner.io));
+        var history = try load(&owner.storage, try unixSeconds(owner.io));
         // Keep process-local allocated identities monotonic across reconnects.
         history.next_history_id = @max(history.next_history_id, owner.history.next_history_id);
         owner.history.deinit(owner.allocator);
@@ -879,13 +879,13 @@ pub const Owner = struct {
 
     /// Release the writer lease after the final flush.
     pub fn releaseHistory(owner: *Owner) void {
-        owner.native.directoryFile().unlock(owner.io);
+        owner.storage.directoryFile().unlock(owner.io);
     }
 
     /// Release the retained records and directory handles.
     pub fn deinit(owner: *Owner) void {
         owner.history.deinit(owner.allocator);
-        owner.native.deinit();
+        owner.storage.deinit();
         owner.* = undefined;
     }
 
@@ -897,7 +897,7 @@ pub const Owner = struct {
             return err;
         };
         defer owner.allocator.free(bytes);
-        persist(&owner.native, bytes) catch |err| {
+        persist(&owner.storage, bytes) catch |err| {
             owner.durability.failed(err);
             return err;
         };
@@ -997,7 +997,7 @@ pub fn testOwner(allocator: std.mem.Allocator) Owner {
         .allocator = allocator,
         .io = std.testing.io,
         .history = .{},
-        .native = undefined,
+        .storage = undefined,
     };
 }
 
@@ -1893,62 +1893,62 @@ test "canonical history accepts the exact record limit and rejects excess before
     try std.testing.expectError(error.HistoryTooLarge, parse(allocator, repeated, 100));
 }
 
-test "native persistence never deletes an unowned legacy temporary name" {
+test "Filesystem persistence never deletes an unowned legacy temporary name" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var fixture = std.testing.tmpDir(.{});
     defer fixture.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = path[0..try fixture.dir.realPath(io, &path)];
-    var native = try Native.init(allocator, io, root, null);
-    defer native.deinit();
+    var storage = try FileWriter.init(allocator, io, root, null);
+    defer storage.deinit();
     var legacy_name: [64]u8 = undefined;
     const legacy = try std.fmt.bufPrint(
         &legacy_name,
         "notifications.{d}.tmp",
         .{std.os.linux.getpid()},
     );
-    try native.directory.writeFile(io, .{ .sub_path = legacy, .data = "unowned" });
+    try storage.directory.writeFile(io, .{ .sub_path = legacy, .data = "unowned" });
 
-    try native.abort();
-    try persist(&native, "complete\n");
-    try std.testing.expect(native.temporary == null);
-    try std.testing.expectEqual(@as(usize, 0), native.temporary_name_length);
-    const old = try native.directory.readFileAlloc(io, legacy, allocator, .limited(64));
+    try storage.abort();
+    try persist(&storage, "complete\n");
+    try std.testing.expect(storage.temporary == null);
+    try std.testing.expectEqual(@as(usize, 0), storage.temporary_name_length);
+    const old = try storage.directory.readFileAlloc(io, legacy, allocator, .limited(64));
     defer allocator.free(old);
     try std.testing.expectEqualStrings("unowned", old);
-    const current = try native.read();
+    const current = try storage.read();
     defer allocator.free(current);
     try std.testing.expectEqualStrings("complete\n", current);
-    const stat = try native.directory.statFile(io, "notifications.jsonl", .{});
+    const stat = try storage.directory.statFile(io, "notifications.jsonl", .{});
     try std.testing.expectEqual(@as(u32, 0o600), @as(u32, stat.permissions.toMode() & 0o7777));
 }
 
-test "native failed adoption retires only the exclusively created sibling" {
+test "failed adoption retires only the exclusively created sibling" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var fixture = std.testing.tmpDir(.{});
     defer fixture.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = path[0..try fixture.dir.realPath(io, &path)];
-    var native = try Native.init(allocator, io, root, null);
-    defer native.deinit();
-    try native.directory.createDir(io, "notifications.jsonl", .fromMode(0o700));
-    try native.directory.writeFile(io, .{ .sub_path = "unowned", .data = "keep" });
-    try native.begin();
+    var storage = try FileWriter.init(allocator, io, root, null);
+    defer storage.deinit();
+    try storage.directory.createDir(io, "notifications.jsonl", .fromMode(0o700));
+    try storage.directory.writeFile(io, .{ .sub_path = "unowned", .data = "keep" });
+    try storage.begin();
     var temporary_name: [64]u8 = undefined;
-    const name = temporary_name[0..native.temporary_name_length];
-    @memcpy(name, native.temporary_name[0..native.temporary_name_length]);
-    try native.write("complete\n");
-    try native.syncFile();
-    try std.testing.expectError(error.HistoryReplaceFailed, native.adopt());
-    try std.testing.expect(native.temporary == null);
-    try native.abort();
-    try std.testing.expectEqual(@as(usize, 0), native.temporary_name_length);
-    try std.testing.expectError(error.FileNotFound, native.directory.statFile(io, name, .{}));
-    const target = try native.directory.statFile(io, "notifications.jsonl", .{});
+    const name = temporary_name[0..storage.temporary_name_length];
+    @memcpy(name, storage.temporary_name[0..storage.temporary_name_length]);
+    try storage.write("complete\n");
+    try storage.syncFile();
+    try std.testing.expectError(error.HistoryReplaceFailed, storage.adopt());
+    try std.testing.expect(storage.temporary == null);
+    try storage.abort();
+    try std.testing.expectEqual(@as(usize, 0), storage.temporary_name_length);
+    try std.testing.expectError(error.FileNotFound, storage.directory.statFile(io, name, .{}));
+    const target = try storage.directory.statFile(io, "notifications.jsonl", .{});
     try std.testing.expectEqual(std.Io.File.Kind.directory, target.kind);
-    const old = try native.directory.readFileAlloc(io, "unowned", allocator, .limited(64));
+    const old = try storage.directory.readFileAlloc(io, "unowned", allocator, .limited(64));
     defer allocator.free(old);
     try std.testing.expectEqualStrings("keep", old);
 }
@@ -2015,13 +2015,13 @@ test "failed history acquisition does not retain the directory lease" {
     var second = try Owner.init(allocator, io, root, null);
     defer second.deinit();
 
-    try first.native.directory.writeFile(io, .{
+    try first.storage.directory.writeFile(io, .{
         .sub_path = "notifications.jsonl",
         .data = "not valid JSONL\n",
         .flags = .{ .permissions = .fromMode(0o600) },
     });
     try std.testing.expectError(error.HistoryCorrupt, first.acquireHistory());
-    const directory = second.native.directoryFile();
+    const directory = second.storage.directoryFile();
     try std.testing.expect(try directory.tryLock(io, .exclusive));
     defer directory.unlock(io);
     try std.testing.expect(!first.durability.dirty);

@@ -64,14 +64,14 @@ pub const Dbus = struct {
     }
 
     /// Open a private session connection with bounded messages.
-    pub fn open(native: *Dbus) !void {
-        std.debug.assert(native.connection == null);
-        std.debug.assert(native.message == null);
+    pub fn open(self: *Dbus) !void {
+        std.debug.assert(self.connection == null);
+        std.debug.assert(self.message == null);
 
         const connection = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse {
             return error.SessionBusUnavailable;
         };
-        native.connection = connection;
+        self.connection = connection;
         dbus.dbus_connection_set_exit_on_disconnect(connection, 0);
         dbus.dbus_connection_set_max_message_size(connection, message_capacity);
         dbus.dbus_connection_set_max_message_unix_fds(connection, 0);
@@ -80,8 +80,8 @@ pub const Dbus = struct {
     }
 
     /// Claim the notification name without queueing behind another daemon.
-    pub fn own(native: *Dbus) !void {
-        const connection = native.connection orelse return error.ConnectionMissing;
+    pub fn own(self: *Dbus) !void {
+        const connection = self.connection orelse return error.ConnectionMissing;
         const result = dbus.dbus_bus_request_name(
             connection,
             dbus_name,
@@ -96,14 +96,14 @@ pub const Dbus = struct {
     }
 
     /// Receive one event. Release its message before advancing again.
-    pub fn next(native: *Dbus) !Event {
-        std.debug.assert(native.connection != null);
-        std.debug.assert(native.message == null);
+    pub fn next(self: *Dbus) !Event {
+        std.debug.assert(self.connection != null);
+        std.debug.assert(self.message == null);
 
-        const connection = native.connection.?;
+        const connection = self.connection.?;
         if (dbus.dbus_connection_read_write(connection, 0) == 0) return .bus_lost;
         const message = dbus.dbus_connection_pop_message(connection) orelse return .idle;
-        native.message = message;
+        self.message = message;
 
         return classifyMessage(message);
     }
@@ -141,8 +141,8 @@ pub const Dbus = struct {
     }
 
     /// Report the supported capabilities for the current call.
-    pub fn replyCapabilities(native: *Dbus) !void {
-        const request = native.message orelse return error.MessageMissing;
+    pub fn replyCapabilities(self: *Dbus) !void {
+        const request = self.message orelse return error.MessageMissing;
         if (dbus.dbus_message_get_no_reply(request) != 0) return;
         const reply = dbus.dbus_message_new_method_return(request) orelse {
             return error.OutOfMemory;
@@ -151,12 +151,12 @@ pub const Dbus = struct {
         var root: dbus.DBusMessageIter = undefined;
         dbus.dbus_message_iter_init_append(reply, &root);
         try appendCapabilities(&root);
-        try native.send(reply);
+        try self.send(reply);
     }
 
     /// Return the accepted notification id.
-    pub fn replyNotify(native: *Dbus, id: u32) !void {
-        const request = native.message orelse return error.MessageMissing;
+    pub fn replyNotify(self: *Dbus, id: u32) !void {
+        const request = self.message orelse return error.MessageMissing;
         if (dbus.dbus_message_get_no_reply(request) != 0) return;
         std.debug.assert(id != 0);
         const reply = dbus.dbus_message_new_method_return(request) orelse {
@@ -169,11 +169,11 @@ pub const Dbus = struct {
         if (dbus.dbus_message_iter_append_basic(&iter, dbus.DBUS_TYPE_UINT32, &value) == 0) {
             return error.OutOfMemory;
         }
-        try native.send(reply);
+        try self.send(reply);
     }
 
     /// Broadcast the reason a live notification ended.
-    pub fn signalClosed(native: *Dbus, id: u32, reason: CloseReason) !void {
+    pub fn signalClosed(self: *Dbus, id: u32, reason: CloseReason) !void {
         std.debug.assert(id != 0);
         const signal = dbus.dbus_message_new_signal(dbus_path, dbus_interface, "NotificationClosed") orelse {
             return error.OutOfMemory;
@@ -188,23 +188,23 @@ pub const Dbus = struct {
         {
             return error.OutOfMemory;
         }
-        try native.send(signal);
+        try self.send(signal);
     }
 
     /// Complete a close request even when the id was already retired.
-    pub fn replyClose(native: *Dbus) !void {
-        const request = native.message orelse return error.MessageMissing;
+    pub fn replyClose(self: *Dbus) !void {
+        const request = self.message orelse return error.MessageMissing;
         if (dbus.dbus_message_get_no_reply(request) != 0) return;
         const reply = dbus.dbus_message_new_method_return(request) orelse {
             return error.OutOfMemory;
         };
         defer dbus.dbus_message_unref(reply);
-        try native.send(reply);
+        try self.send(reply);
     }
 
     /// Return the daemon identity and supported protocol version.
-    pub fn replyServerInformation(native: *Dbus) !void {
-        const request = native.message orelse return error.MessageMissing;
+    pub fn replyServerInformation(self: *Dbus) !void {
+        const request = self.message orelse return error.MessageMissing;
         if (dbus.dbus_message_get_no_reply(request) != 0) return;
         const reply = dbus.dbus_message_new_method_return(request) orelse {
             return error.OutOfMemory;
@@ -214,12 +214,12 @@ pub const Dbus = struct {
         dbus.dbus_message_iter_init_append(reply, &iter);
         const values = [_][*:0]const u8{ "wayspot", "wayspot", "0.1.0", "1.3" };
         for (values) |value| try appendString(&iter, value);
-        try native.send(reply);
+        try self.send(reply);
     }
 
     /// Reject the current call with a protocol error.
-    pub fn replyError(native: *Dbus, err: ReplyError) !void {
-        const request = native.message orelse return error.MessageMissing;
+    pub fn replyError(self: *Dbus, err: ReplyError) !void {
+        const request = self.message orelse return error.MessageMissing;
         if (dbus.dbus_message_get_no_reply(request) != 0) return;
         const error_name: [*:0]const u8, const message: [*:0]const u8 = switch (err) {
             .unknown_method => .{ "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method" },
@@ -233,21 +233,21 @@ pub const Dbus = struct {
             message,
         ) orelse return error.OutOfMemory;
         defer dbus.dbus_message_unref(reply);
-        try native.send(reply);
+        try self.send(reply);
     }
 
     /// Release the current request and retire the connection.
-    pub fn close(native: *Dbus) void {
-        native.releaseMessage();
-        if (native.connection) |connection| {
+    pub fn close(self: *Dbus) void {
+        self.releaseMessage();
+        if (self.connection) |connection| {
             dbus.dbus_connection_close(connection);
             dbus.dbus_connection_unref(connection);
-            native.connection = null;
+            self.connection = null;
         }
     }
 
-    fn send(native: *Dbus, message: *dbus.DBusMessage) !void {
-        const connection = native.connection orelse return error.ConnectionMissing;
+    fn send(self: *Dbus, message: *dbus.DBusMessage) !void {
+        const connection = self.connection orelse return error.ConnectionMissing;
         if (dbus.dbus_connection_send(connection, message, null) == 0) return error.OutOfMemory;
         for (0..send_turn_capacity) |_| {
             if (dbus.dbus_connection_has_messages_to_send(connection) == 0) return;
@@ -258,10 +258,10 @@ pub const Dbus = struct {
     }
 
     /// Invalidate all borrowed fields of the current call.
-    pub fn releaseMessage(native: *Dbus) void {
-        if (native.message) |message| {
+    pub fn releaseMessage(self: *Dbus) void {
+        if (self.message) |message| {
             dbus.dbus_message_unref(message);
-            native.message = null;
+            self.message = null;
         }
     }
 };
@@ -461,7 +461,7 @@ test "hint dictionaries bound count and key bytes" {
     try std.testing.expectEqual(ReplyError.too_many_hints, try hintError(&.{&long}));
 }
 
-test "generated action and hint bounds match native iterators" {
+test "generated action and hint bounds match iterators" {
     if (builtin.fuzz) {
         try std.testing.fuzz({}, fuzzCollections, .{});
         return;

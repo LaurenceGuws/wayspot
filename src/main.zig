@@ -1,4 +1,4 @@
-//! Starts one native Wayspot process.
+//! Starts one Wayspot process.
 
 const std = @import("std");
 const apps = @import("apps/catalog.zig");
@@ -101,7 +101,7 @@ noinline fn runApplications(init: std.process.Init, values: []const []const u8, 
         .open => |index| {
             const applications = found.list.slice();
             if (index >= applications.len) return error.ApplicationIndexInvalid;
-            var process = launch.Native{ .io = init.io, .environ_map = init.environ_map };
+            var process = launch.Process{ .io = init.io, .environ_map = init.environ_map };
             try launch.spawn(&process, &applications[index], found.terminal, found.home);
         },
     }

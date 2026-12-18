@@ -251,7 +251,7 @@ image-directory path. Clipboard capture defaults to `null`. See the
 clipboard trial above for its opt-in settings. Configuration is read at
 startup and unknown fields are rejected. Disabling tray also disables picker tray discovery. A hidden picker
 retains no application catalogue, surface, renderer or tray textures. The
-native UI connection opens on the first graphical lease and retires on the last.
+Wayland connection opens on the first graphical lease and retires on the last.
 An explicitly configured shell panel registry retains its own lease. Wallpaper
 and D-Bus owners advance on their own readiness or deadlines.
 Tray fetches and clipboard history jobs run on demand off the UI thread.
@@ -268,24 +268,24 @@ competing ownership. Standalone commands remain available for migration.
 
 Add `"shell": "/absolute/path/to/shell.lua"` to the resident JSON to admit one
 local Lua configuration at startup. Omit the field or use `null` to keep the
-native defaults and no persistent panels. An example is
+built-in defaults and no persistent panels. An example is
 [`assets/examples/shell.lua`](assets/examples/shell.lua). A configuration returns
 `Shell { panels = { ... }, picker = ..., notification = ... }`. Each role is
-optional; omitted picker and notification definitions use their native defaults.
+optional; omitted picker and notification definitions use their built-in defaults.
 An explicitly declared picker or notification requires its capability to be
-enabled in the JSON. A panel's `action = "picker"` is a native request and is
+enabled in the JSON. A panel's `action = "picker"` is a built-in request and is
 refused when the picker is disabled.
 
 Panels are top-centered per-output layers, selected by exact Wayland output
-name or a single wildcard. Each panel reserves its configured height along the top edge. Fixed roots and bounded flexible Row/Column trees, Labels, Clock, Buttons and native picker/notification
+name or a single wildcard. Each panel reserves its configured height along the top edge. Fixed roots and bounded flexible Row/Column trees, Labels, Clock, Buttons and picker/notification
 slots are supported; this is not unrestricted widget sizing or a plugin API.
-The picker remains on-demand; the direct standalone command keeps native
-defaults and never parses Lua. Static roles compile into native presentation
+The picker remains on-demand; the direct standalone command keeps its built-in
+defaults and never parses Lua. Static roles compile into Zig presentation
 plans, and the interpreter is retained only for explicit panel callbacks.
-Callbacks return a bounded text/color update; desktop actions remain native.
+Callbacks return a bounded text/color update; Zig still executes desktop actions.
 
 A shell can also declare up to 16 named, bounded signed integer properties.
-Panel labels subscribe by name and buttons make native adjustments:
+Panel labels subscribe by name and buttons make adjustments:
 
 ```lua
 return Shell {
@@ -308,14 +308,14 @@ return Shell {
 ```
 
 Property names are unique ASCII identifiers, 1–31 bytes, and cannot shadow
-native bindings. Adjustments saturate at the declared bounds; unchanged values
+bindings. Adjustments saturate at the declared bounds; unchanged values
 cause no presentation. State is shared by all output occurrences and survives
 output removal/reappearance, but resets on resident restart. An adjustment is
-exclusive with native capability actions and Lua callbacks. The read-only
-`picker_visible` label observes actual native visibility (`Visible` or `Hidden`)
+exclusive with capability actions and Lua callbacks. The read-only
+`picker_visible` label observes actual visibility (`Visible` or `Hidden`)
 even when a picker is summoned outside the panel. As with clock and receipt
-bindings, native changes invalidate only subscribed panels; the whole affected
-panel is repainted, not individual widgets. Native adjustments and bindings
+bindings, changes invalidate only subscribed panels; the whole affected
+panel is repainted, not individual widgets. Zig adjustments and bindings
 require no retained interpreter, polling, or per-frame Lua.
 
 For non-root panel components, an integer extent is still exact.
@@ -351,7 +351,7 @@ children, earlier siblings receiving one extra pixel when needed. Cross-axis
 fill uses the available inner extent. A fill child inside a fitting axis
 contributes its minimum, not an unbounded demand. A fitting empty container
 retains its minimum and padding, not its absent children. The maximum tree must
-fit before admission; visibility reflow is native and fences in-flight presses.
+fit before admission; visibility reflow runs in Zig and fences in-flight presses.
 Root panel geometry, picker and banner geometry are unchanged; wrapping,
 weights and dynamic root dimensions are not part of this layout contract.
 
@@ -365,13 +365,13 @@ pixels. For example:
 The full maximum width is reserved at admission, including currently hidden
 items; the actual displayed width is the shaped Wattle advance rounded up
 plus both horizontal insets, between the existing 24-pixel minimum and the
-admitted cap. Longer captions are clipped by their native child canvas,
+admitted cap. Longer captions are clipped by their child canvas,
 not allowed to enlarge the admitted tree. Geometry is measured using the
 existing painter at the output's actual density, only on a damaged frame.
 No separate font owner or persistent text-measurement cache. The new
 rectangles are used for that paint and adopted for hit testing only after
 presentation; a geometry-changing frame cancels pending presses. Text height
-remains fixed or fill. The same rule applies to static, native bound and
+remains fixed or fill. The same rule applies to static, declared bound and
 record text, and explicit callback captions.
 
 For a bounded collection, a row or column may use
@@ -403,7 +403,7 @@ cancels pending presses against the old geometry. Neither membership
 changes nor condition evaluation require Lua at runtime. This is a
 bounded count-backed collection, not an arbitrary dynamic data provider or general expression engine.
 
-### Native window collection
+### Window collection
 
 A panel row or column can also use a Snowman-backed collection:
 
@@ -421,7 +421,7 @@ Row {
 
 The factory supplies uniquely keyed fixed-size item styles once, at admission.
 Each visible slot displays the title (application ID fallback) of a live
-mapped window from the native focus-ordered snapshot. A click focuses the
+mapped window from the focus-ordered snapshot. A click focuses the
 exact observed window ID and compositor incarnation through the existing
 verified focus operation. Position and even identical titles are never identity.
 Membership, reorder and title edits invalidate only affected visible panels;
@@ -435,7 +435,7 @@ The first snapshot has a two-second deadline. A collection owns its entire
 container children declaration and currently supports only WindowItem buttons,
 not arbitrary record expressions or actions.
 
-### Native workspace collection
+### Workspace collection
 
 A row or column may use Workspaces instead of Windows. For example:
 
@@ -468,7 +468,7 @@ No additional periodic timer, helper or interpreter is retained. The same
 bounded initial deadline and fail-closed provider policy apply to both
 collections.
 
-A native tray collection is opt-in and requires the resident's existing
+A tray collection is opt-in and requires the resident's existing
 tray capability. It may be a row or column's direct children:
 
 ```lua
@@ -487,7 +487,7 @@ Row {
 
 TrayItems admits at most 12 fixed styles. Active registrations appear in
 watcher order; passive items are excluded, and empty slots do not occupy
-space. Native SNI pixmaps or the same bounded named PNG lookup used by the
+space. SNI-provided pixmaps or the same bounded named PNG lookup used by the
 picker supply icons; missing icons show the item title. The icon is centered
 within its fixed/fill cell; text-fit widths are not supported for tray items.
 Left and middle clicks send Activate and SecondaryActivate to the registered
@@ -520,7 +520,7 @@ recover failed panels or select a new configuration; no automatic reload or
 watcher is provided. An inherited `WAYLAND_SOCKET` cannot be used with shell
 configuration. No X11 backend is added.
 
-Build with `-Dlua-link=auto` (default) to use a compatible native stable
+Build with `-Dlua-link=auto` (default) to use a compatible system
 Lua 5.5.1 through 5.5.x development package when present, otherwise build the
 pinned Lua 5.5.1 source statically. `-Dlua-link=system` requires the compatible
 package; `-Dlua-link=bundled` selects the exact pinned source, suitable for
@@ -566,26 +566,26 @@ resumes. The receipt records skips for missing wl-clipboard or missing
 sensitive-copy support.
 
 The opt-in `zig build native-surface-live` gate exercises the candidate
-native SHM surface owner on a disposable single-output Snowman session. Set
+Wayland SHM surface owner on a disposable single-output Snowman session. Set
 `SNOWMAN_COMPOSITOR`, `WAYSPOT_TEST_SCRATCH`, and `WAYSPOT_PROOF_DIR` as above.
 It witnesses actual CPU-rendered glyphs and independent picker/banner
 retirement; ordinary tests exercise delayed buffer release and failed wire
 operations on real socketpairs. `zig build native-scale-live` uses the same
 explicit private fixture paths (and the matching `snowman` CLI next to the
 compositor) to check a 1x banner and a picker whose output changes between
-1x, 1.5x, 1.75x and 2x. It checks actual buffer sizes, native-density text and
+1x, 1.5x, 1.75x and 2x. It checks actual buffer sizes, scale-matched text and
 composed pixels without recreating the surfaces. `zig build native-input-live`
 uses the matching `snowman-sim-client` next to the private compositor to
 exercise real Wayland keymap, key and matched pointer events on a 1.75x layer,
 including the rendered fallback cursor. The source-test graph links
-libxkbcommon for native keyboard decoding and compose. Socketpair tests also
+libxkbcommon for keyboard decoding and compose. Socketpair tests also
 exercise repeat deadlines, compose, cursor-shape and text-input-v3 done
 transactions. The actual picker edit adapter is covered by source tests;
 real IME remains outstanding. Both picker and notification roles now use
-the native UI by default, without an accelerated backend.
+the Wattle UI by default, without an accelerated backend.
 
 The opt-in `zig build tray-live` gate uses the same explicit private fixture
-paths and the matching source-built `SNOWMAN_SIM_CLIENT`. The native Zig
+paths and the matching source-built `SNOWMAN_SIM_CLIENT`. The Zig
 `wayspot-tray-canary` owns an XDG toplevel, a fixed SNI pixmap and a small
 DBusMenu with enabled, disabled and nested rows. The compositor's disposable
 input actor drives actual pointer and keyboard events; every accepted action
@@ -601,12 +601,12 @@ commands are installed by the product build.
 
 ### Application picker
 
-Build the native SHM graphical UI with `zig build`. Both standalone and
-resident picker/notification roles use this backend. The picker uses native
+Build the Wayland SHM graphical UI with `zig build`. Both standalone and
+resident picker/notification roles use this backend. The picker uses
 Wattle drawing, text, and small retained PNG/ARGB icon textures on a staging
-canvas. Wallpaper uses native Wattle drawing and image decoding; notifications
-use native Wattle drawing and text directly in the admitted SHM buffer.
-The product selects the native-only Wattle graph, with no SDL link,
+canvas. Wallpaper uses Wattle drawing and image decoding; notifications
+use Wattle drawing and text directly in the admitted SHM buffer.
+The product selects the CPU-only Wattle graph, with no SDL link,
 EGL specialization or runtime fallback. The resident-live fixture checks actual role pixels,
 independent retirement, original application launch environment and window
 focus. An explicit baseline executable permits matched picker-only and
@@ -626,7 +626,7 @@ It uses the existing picker renderer and does not start a separate desktop bar.
 On layer-shell-capable Wayland compositors (including Snowman), the picker is a
 centered **overlay surface** with exclusive keyboard focus while visible: no
 XDG toplevel, window decoration, or tile slot. It is summoned and dismissed,
-not dragged as a normal window. Native Wayland owns input and output scaling;
+not dragged as a normal window. Wayland owns input and output scaling;
 Wattle rasterizes the admitted CPU pixels. The first useful frame remains the
 latency target.
 
@@ -745,7 +745,7 @@ Sound belongs to the notification generation, not to a redraw or history
 record. The next notification, close, expiry or service retirement releases
 the old context and any borrowed sound-file descriptor. There is no new
 resident, external sound command or sound queue. Playback is asynchronous;
-initial audio-driver connection and decode admission are native library
+initial audio-driver connection and decode admission are library
 calls, not a proven bound against a stalled audio server. Audio failure is
 logged without refusing the accepted visual notification. No claim of
 action buttons, body markup or other unimplemented optional capabilities.
@@ -774,7 +774,7 @@ pixel extent, plus 512 MiB simultaneous decoder allocations (including
 metadata and output) and 32768 structural chunks/markers. Unsupported
 or malformed images, including files outside these stricter codec
 subsets, are refused without replacing the published wallpaper.
-Native scaling uses pixel-centre sampling and round-half-up channels;
+Zig scaling uses pixel-centre sampling and round-half-up channels;
 PNG matte and interpolation rounding can differ from SDL by a channel
 level. No additional wallpaper extensions are enabled.
 
@@ -819,7 +819,7 @@ source <(wayspot completion bash)
 
 The completion generator also accepts `fish`, `zsh`, `nu` and `pwsh`.
 See the pinned cli-mod documentation for registration in each shell. Wayspot
-does not edit shell profiles. Zsh uses its native completion system;
+does not edit shell profiles. Zsh uses its completion system;
 Nushell uses Bash for bounded provider capture.
 
 The zero-argument picker remains direct, and unreserved root arguments still
@@ -843,7 +843,7 @@ Clipboard directory suggestions require an absolute prefix. Runtime privacy
 and ownership checks still apply. Oversized directory results fail without
 partial output. No completion request starts a desktop capability.
 
-The shared native adapters have documented literal-token and cursor
+The shared adapters have documented literal-token and cursor
 boundaries. In particular Nushell cannot see a hidden mid-token suffix; use
 end-of-token completion there. The private launch helper is not advertised.
 
@@ -869,16 +869,16 @@ release tag are stable.
 
 Wayspot is developed and tested with official Zig `0.17.0` on Arch Linux, also
 recorded in `.zigversion` and the Zig package manifest. The pinned
-[Wattle](https://github.com/LaurenceGuws/wattle) Zig dependency owns native
+[Wattle](https://github.com/LaurenceGuws/wattle) Zig dependency owns
 CPU drawing, bounded raster decoding and the exact Howl Text and font
-snapshots. Wallpaper uses its native render and image modules.
-Notifications and picker use its native render and UI modules; the picker
+snapshots. Wallpaper uses its render and image modules.
+Notifications and picker use its render and UI modules; the picker
 also uses the shared bounded image decoder and transparent resize. The
-Wattle dependency is explicitly native-only; its legacy comparison graph
+Wattle dependency is explicitly CPU-only; its legacy comparison graph
 is not a Wayspot build or test dependency.
-The pinned cli-mod dependency owns command admission, discovery, help and native
+The pinned cli-mod dependency owns command admission, discovery, help and
 shell registrations. Wayspot owns capability execution and application ranking.
-System FreeType and HarfBuzz provide text support. Wayspot keeps native
+System FreeType and HarfBuzz provide text support. Wayspot keeps
 Wayland surface/input ownership, libxkbcommon and D-Bus dependencies.
 The clipboard trial also links system SQLite 3. Notifications link system libcanberra
 and use the freedesktop sound theme.
@@ -897,7 +897,7 @@ Normal desktop build (`ReleaseSafe`):
 zig build
 ```
 
-All product painting uses the native CPU renderer. Wayland owns surfaces,
+All product painting uses the CPU renderer. Wayland owns surfaces,
 scaling, input and presentation. All
 external commands and application launches inherit the original session
 environment unchanged.
@@ -940,7 +940,7 @@ explicit private Snowman reference, with the same environment contract as
 
 ## Scope
 
-Wayspot's native window finder supports Snowman and Hyprland. The picker,
+Wayspot's window finder supports Snowman and Hyprland. The picker,
 notifications and wallpaper use
 Wayland layer-shell and do not require Hyprland. Wayspot is not a compositor
 abstraction, plugin platform, general search framework, or full desktop
@@ -959,7 +959,7 @@ product surface.
 Wayspot began as a Spotlight-style launcher while I was learning Zig. The first
 attempt tried to defeat launcher startup latency with the familiar toolkit:
 resident GTK state, asynchronous refresh, caches, and an IPC summon path. SDL
-made most of that unnecessary because a fresh native window could simply start
+made most of that unnecessary because a fresh window could simply start
 fast enough.
 
 The project then grew arms and legs. Once a resident process existed, owning the

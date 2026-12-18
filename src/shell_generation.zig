@@ -1,4 +1,4 @@
-//! One admitted generation; native plans are values, Lua survives only for actual callbacks.
+//! One admitted generation; compiled plans are values, Lua survives only for actual callbacks.
 const std = @import("std");
 const abi = @import("shell_composition.zig");
 const admission = @import("shell_admission.zig");
@@ -8,7 +8,7 @@ const picker = @import("picker/composition.zig");
 const PickerLayout = @import("picker/geometry.zig").Layout;
 const NotificationPlan = @import("notifications/composition.zig").Plan;
 
-/// Per-output native instance of the admitted presentation and callback counters.
+/// Per-output instance of the admitted presentation and callback counters.
 pub const Composition = struct {
     config: abi.Config,
     rects: [abi.max_nodes]render.Rect,
@@ -17,7 +17,7 @@ pub const Composition = struct {
     window_count: usize = 0,
     workspace_count: usize = 0,
     tray_count: usize = 0,
-    /// Return whether a currently visible node consumes a native label binding.
+    /// Return whether a currently visible node consumes a label binding.
     pub fn binds(self: *const Composition, binding: u32) bool {
         for (self.config.nodes[0..self.config.count], self.visible[0..self.config.count]) |n, visible| if (visible and n.binding == binding) return true;
         return false;
@@ -68,13 +68,13 @@ const Value = struct {
     }
 };
 
-/// Native shared state is generation-scoped, not owned by an output or VM.
+/// Zig shared state is generation-scoped, not owned by an output or VM.
 /// Format only on a changed value; labels read the cached text without allocation.
 pub const Properties = struct {
     slots: [abi.max_properties]Value = undefined,
     count: usize = 0,
 
-    /// Copy the validated property bounds and initial values into native state.
+    /// Copy the validated property bounds and initial values into state.
     pub fn init(definitions: []const abi.Property) !Properties {
         if (definitions.len > abi.max_properties) return error.PropertyBounds;
         var self: Properties = .{ .count = definitions.len };
@@ -91,7 +91,7 @@ pub const Properties = struct {
         return binding - abi.property_base;
     }
 
-    /// Native bounded adjustment. Saturate at limits; identical values create no damage.
+    /// Zig bounded adjustment. Saturate at limits; identical values create no damage.
     pub fn adjust(self: *Properties, binding: u32, delta: i32) !bool {
         const slot = &self.slots[try self.index(binding)];
         const next: i32 = @intCast(std.math.clamp(@as(i64, slot.value) + delta, slot.min, slot.max));
@@ -101,12 +101,12 @@ pub const Properties = struct {
         return true;
     }
 
-    /// Read a native signed property for an admitted structural predicate.
+    /// Read a signed property for an admitted structural predicate.
     pub fn value(self: *const Properties, binding: u32) !i32 {
         return self.slots[try self.index(binding)].value;
     }
 
-    /// Borrow already formatted text for a native label.
+    /// Borrow already formatted text for a label.
     pub fn text(self: *const Properties, binding: u32) ![]const u8 {
         const slot = &self.slots[try self.index(binding)];
         return slot.bytes[0..slot.len];
@@ -191,14 +191,14 @@ pub const Generation = struct {
         self.* = undefined;
     }
 
-    /// Release the VM permanently when panel ownership fails. Native role
+    /// Release the VM permanently when panel ownership fails. Surface role
     /// plans remain valid; no callback may be admitted after retirement.
     pub fn retireCallbacks(self: *Generation) void {
         if (self.lua) |vm| admission.close(self.allocator, vm);
         self.lua = null;
     }
 
-    /// Report interpreter allocation bytes, zero for a native-only generation.
+    /// Report interpreter allocation bytes, zero for a callback-free generation.
     pub fn liveBytes(self: *const Generation) usize {
         return if (self.lua) |vm| vm.liveBytes() else 0;
     }
@@ -214,7 +214,7 @@ pub const Generation = struct {
         return wildcard;
     }
 
-    /// Copy a template into independent native per-output state.
+    /// Copy a template into independent per-output state.
     pub fn instantiate(self: *const Generation, i: usize) Composition {
         return .{ .config = self.panels[i].template.config, .rects = self.panels[i].rects };
     }
@@ -230,7 +230,7 @@ test "unified static plans share one admission and retire interpreter" {
     try std.testing.expectError(error.PickerRoleExtent, Generation.fromSource(std.testing.allocator, "return Shell{picker=Panel{id=1,width=420,height=120,padding=0,gap=0,color=0,children={Label{id=2,width=24,height=20,color=0,text='x'}}}}"));
 }
 
-test "unified native-capability-only panel keeps no interpreter" {
+test "unified built-in-action-only panel keeps no interpreter" {
     const source = "return Shell{panels={Panel{id=1,width=200,height=40,padding=0,gap=0,color=0,children={Button{id=2,width=100,height=30,color=0,text='Picker',action='picker'}}}}}";
     var g = try Generation.fromSource(std.testing.allocator, source);
     defer g.close();
@@ -258,7 +258,7 @@ test "shipped example admits all three roles with no retained interpreter" {
     try std.testing.expectEqual(@as(usize, 0), generation.liveBytes());
 }
 
-test "retiring failed panels releases callbacks without invalidating native plans" {
+test "retiring failed panels releases callbacks without invalidating compiled plans" {
     const source = "local picker=(function() " ++ @embedFile("picker/picker.lua") ++ " end)()\nreturn Shell{picker=picker,panels={Panel{id=1,width=200,height=40,padding=0,gap=0,color=0,children={Button{id=2,width=100,height=30,color=0,text='Count',on_click=function(n)return {text=tostring(n),color=0} end}}}}}";
     var generation = try Generation.fromSource(std.testing.allocator, source);
     defer generation.close();
@@ -428,11 +428,11 @@ test "repeat and conditional admission refuses invalid range shape and role" {
     }
     const overflow = head ++ "Repeat{property='n',limit=2,item=function(i)return Label{id=i+1,width=200,height=30,color=0,text='x'}end}}}}";
     try std.testing.expectError(error.LayoutOverflow, Generation.fromSource(std.testing.allocator, overflow));
-    const native_role = "return Shell{properties={{name='n',initial=0,min=0,max=1}},notification=Banner{id=1,width=420,height=120,padding=0,gap=0,color=0,children={Label{id=2,width=40,height=30,color=0,bind='notification_summary',when={property='n',equals=1}},Label{id=3,width=40,height=30,color=0,bind='notification_body'}}}}";
-    try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, native_role));
+    const conditional_banner = "return Shell{properties={{name='n',initial=0,min=0,max=1}},notification=Banner{id=1,width=420,height=120,padding=0,gap=0,color=0,children={Label{id=2,width=40,height=30,color=0,bind='notification_summary',when={property='n',equals=1}},Label{id=3,width=40,height=30,color=0,bind='notification_body'}}}}";
+    try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, conditional_banner));
 }
 
-test "window item slots admit one bounded native factory and reflow without Lua" {
+test "window item slots admit one bounded factory and reflow without Lua" {
     const source =
         \\local calls=0
         \\local items=Windows{limit=2,item=function(i) calls=calls+1;return WindowItem{id=10+i,width=80,height=30,color=0} end}
@@ -464,7 +464,7 @@ test "window item slots admit one bounded native factory and reflow without Lua"
     }) |bad| try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, bad));
 }
 
-test "mixed native collections have independent slot counts and workspace styles" {
+test "mixed collections have independent slot counts and workspace styles" {
     const source =
         \\return Shell{panels={Panel{id=1,width=300,height=40,color=0,padding=0,gap=4,children={
         \\Row{id=2,width=124,height=30,color=0,padding=0,gap=4,children=Workspaces{limit=2,item=function(i)
@@ -494,7 +494,7 @@ test "mixed native collections have independent slot counts and workspace styles
     try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, wrong));
 }
 
-test "native fit and fill allocate visible minima and deterministic remainder" {
+test "fit and fill allocate visible minima and deterministic remainder" {
     const source =
         \\return Shell{properties={{name='n',initial=0,min=0,max=3}},panels={
         \\Panel{id=1,width=321,height=80,padding=8,padding_y=4,gap=4,color=0,children={
@@ -635,11 +635,11 @@ test "text fit refuses missing and impossible caps or unsupported modes" {
     }
     const too_wide = "return Shell{properties={{name='n',initial=0,min=0,max=2}},panels={Panel{id=1,width=200,height=40,padding=0,gap=1,color=0,children=Repeat{property='n',limit=2,item=function(i)return Label{id=i+1,width='fit',max_width=110,height=24,color=0,text='x'}end}}}}";
     try std.testing.expectError(error.LayoutOverflow, Generation.fromSource(std.testing.allocator, too_wide));
-    const native = "return Shell{notification=Banner{id=1,width=420,height=120,padding=0,gap=0,color=0,children={Label{id=2,width='fit',max_width=200,height=20,color=0,bind='notification_summary'},Label{id=3,width=100,height=20,color=0,bind='notification_body'}}}}";
-    try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, native));
+    const banner = "return Shell{notification=Banner{id=1,width=420,height=120,padding=0,gap=0,color=0,children={Label{id=2,width='fit',max_width=200,height=20,color=0,bind='notification_summary'},Label{id=3,width=100,height=20,color=0,bind='notification_body'}}}}";
+    try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, banner));
 }
 
-test "tray collection is native bounded and independent of the desktop watch" {
+test "tray collection is bounded and independent of the desktop watch" {
     const prefix = "return Shell{panels={Panel{id=1,width=640,height=40,padding=0,gap=0,color=0,children=";
     const suffix = "}}}";
     const item = "TrayItem{id=i+1,width=32,height=32,color=0}";

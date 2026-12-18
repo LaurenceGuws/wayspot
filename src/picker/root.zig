@@ -82,7 +82,7 @@ const Rows = union(Table) {
 
     // Keep the history result buffer off the stack of ordinary query edits.
     // zig-audit: acknowledge anytype
-    // reason: Native and simulated reads both transfer an owned history on success.
+    // reason: Live operations and simulated reads both transfer an owned history on success.
     noinline fn initNotifications(allocator: std.mem.Allocator, reader: anytype) !Rows {
         const history = try allocator.create(notification.History);
         errdefer allocator.destroy(history);
@@ -227,7 +227,7 @@ pub const Text = struct {
     }
 };
 
-/// Event is the native input and readiness vocabulary understood by the picker.
+/// Event is the Wayland input and readiness vocabulary understood by the picker.
 pub const Event = union(enum) {
     quit,
     escape,
@@ -344,13 +344,13 @@ fn textContinuation(byte: u8) bool {
 pub fn run(
     state: *State,
     // zig-audit: acknowledge anytype
-    // reason: Native views and deterministic transcripts implement the same lifetime operations.
+    // reason: Zig views and deterministic transcripts implement the same lifetime operations.
     operations: anytype,
     // zig-audit: acknowledge anytype
-    // reason: Native history loading and deterministic history owners use the same scoped read contract.
+    // reason: Zig history loading and deterministic history owners use the same scoped read contract.
     history_reader: anytype,
     // zig-audit: acknowledge anytype
-    // reason: Native compositor calls and the strict transcript share the exact command boundary.
+    // reason: Zig compositor calls and the strict transcript share the exact command boundary.
     navigator_operations: anytype,
 ) !?usize {
     try open(state, operations);
@@ -375,7 +375,7 @@ pub fn run(
 pub fn open(
     state: *State,
     // zig-audit: acknowledge anytype
-    // reason: Native views and deterministic transcripts implement the same lifetime operations.
+    // reason: Zig views and deterministic transcripts implement the same lifetime operations.
     operations: anytype,
 ) !void {
     try operations.init();
@@ -390,13 +390,13 @@ pub fn open(
 pub fn turn(
     state: *State,
     // zig-audit: acknowledge anytype
-    // reason: Native views and deterministic transcripts implement the same lifetime operations.
+    // reason: Zig views and deterministic transcripts implement the same lifetime operations.
     operations: anytype,
     // zig-audit: acknowledge anytype
-    // reason: Native history loading and deterministic history owners use the same scoped read contract.
+    // reason: Zig history loading and deterministic history owners use the same scoped read contract.
     history_reader: anytype,
     // zig-audit: acknowledge anytype
-    // reason: Native compositor calls and the strict transcript share the exact command boundary.
+    // reason: Zig compositor calls and the strict transcript share the exact command boundary.
     navigator_operations: anytype,
     events: *const Events,
 ) !Action {
@@ -409,10 +409,10 @@ pub fn turn(
 pub fn finish(
     state: *const State,
     // zig-audit: acknowledge anytype
-    // reason: Native views and deterministic transcripts implement the same lifetime operations.
+    // reason: Zig views and deterministic transcripts implement the same lifetime operations.
     operations: anytype,
     // zig-audit: acknowledge anytype
-    // reason: Native compositor calls and the strict transcript share the exact command boundary.
+    // reason: Zig compositor calls and the strict transcript share the exact command boundary.
     navigator_operations: anytype,
     selected: Action,
 ) !?usize {
@@ -506,7 +506,7 @@ pub const State = struct {
         // reason: A concrete history owner is called only on a requested route transition.
         history_reader: anytype,
         // zig-audit: acknowledge anytype
-        // reason: Native and deterministic command owners share on-demand window discovery.
+        // reason: Live operations and deterministic command owners share on-demand window discovery.
         navigator_operations: anytype,
         events: *const Events,
     ) !Action {
@@ -659,7 +659,7 @@ pub const State = struct {
     // reason: Selection may open history through the caller's concrete history owner.
     fn acceptSelection(state: *State, history_reader: anytype) !?Action {
         if (state.finder == .windows) {
-            // Native layers exclusively own keyboard focus on both
+            // Zig layers exclusively own keyboard focus on both
             // compositors. Retire that role and fence its destruction
             // before requesting a physical toplevel focus transfer.
             const row = state.rows.row(state.selected) orelse return null;
@@ -746,14 +746,14 @@ pub const State = struct {
         state.publishRows(rows, .{});
         state.finder = .applications;
         // Retain the last discovery status for the existing frame contract;
-        // only entering window mode performs a new native observation.
+        // only entering window mode performs a new observation.
         state.window_error = null;
         state.window_diagnostic = null;
     }
 
     // Only a switch into the window finder needs the full discovery snapshot on the stack.
     // zig-audit: acknowledge anytype
-    // reason: The concrete discovery owner is native or the deterministic transcript.
+    // reason: The concrete discovery owner is the live backend or the deterministic transcript.
     noinline fn enterWindows(state: *State, operations: anytype) !void {
         var failure_name: ?[]const u8 = null;
         var diagnostic: ?navigator.FailureDiagnostic = null;
@@ -1210,7 +1210,7 @@ test "IME edits update the append-only query atomically and keep preedit out of 
     var state: State = .{ .allocator = std.testing.allocator, .applications = &.{} };
     defer state.deinit();
     try state.begin();
-    const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
+    const nav = navigator.CommandRunner{ .io = std.testing.io, .environ_map = null };
     var events: Events = .{};
     events.count = 1;
     events.items[0] = .{ .text = try Text.init("aé") };
@@ -1240,7 +1240,7 @@ test "picker query overflow refuses only the excess edit" {
     defer state.deinit();
     try state.begin();
     var history: TestHistoryReader = .{};
-    const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
+    const nav = navigator.CommandRunner{ .io = std.testing.io, .environ_map = null };
     const full: [query_capacity]u8 = @splat('a');
     var events: Events = .{ .count = 1 };
     events.items[0] = .{ .text = try Text.init(&full) };
@@ -1331,7 +1331,7 @@ test "failed history click preserves the previous route and selection" {
     defer state.deinit();
     try state.begin();
     var history: TestHistoryReader = .{};
-    const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
+    const nav = navigator.CommandRunner{ .io = std.testing.io, .environ_map = null };
     var events: Events = .{ .count = 1 };
     events.items[0] = .{ .text = try Text.init("/") };
     try std.testing.expectEqual(Action.draw, try state.advance(&history, nav, &events));
@@ -1354,7 +1354,7 @@ test "picker query and IME refuse embedded NUL without changing the prior text" 
     defer state.deinit();
     try state.begin();
     var history: TestHistoryReader = .{};
-    const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
+    const nav = navigator.CommandRunner{ .io = std.testing.io, .environ_map = null };
     var events: Events = .{ .count = 1 };
     events.items[0] = .{ .text = try Text.init("a") };
     try std.testing.expectEqual(Action.draw, try state.advance(&history, nav, &events));
@@ -1386,7 +1386,7 @@ test "picker frame refuses invalid row or selection before publication" {
     const frame = try state.frame();
     try std.testing.expectEqual(Row{ .app = 0 }, frame.rows[0]);
     var history: TestHistoryReader = .{};
-    const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
+    const nav = navigator.CommandRunner{ .io = std.testing.io, .environ_map = null };
     const events: Events = .{ .count = event_capacity + 1 };
     try std.testing.expectError(error.PickerEventLimit, state.advance(&history, nav, &events));
 }
@@ -1396,7 +1396,7 @@ test "actual query keeps grapheme backspace and IME scalar transaction distinct"
     defer state.deinit();
     try state.begin();
     var history: TestHistoryReader = .{};
-    const nav = navigator.Native{ .io = std.testing.io, .environ_map = null };
+    const nav = navigator.CommandRunner{ .io = std.testing.io, .environ_map = null };
     var events: Events = .{ .count = 1 };
     events.items[0] = .{ .text = try Text.init("ae\xcc\x81👩‍💻") };
     try std.testing.expectEqual(Action.draw, try state.advance(&history, nav, &events));

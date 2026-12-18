@@ -77,7 +77,7 @@ pub const root: G.Command = .{
             } },
         } },
         .{ .name = "completion", .description = "Generate a sourceable shell completion script", .action = .completion, .delimiter = .forbidden, .help_standalone = true, .arguments = &.{
-            .{ .name = "SHELL", .description = "Native shell adapter", .choices = cli.enumChoices(Shell) },
+            .{ .name = "SHELL", .description = "Shell adapter", .choices = cli.enumChoices(Shell) },
         } },
     },
     .examples = &.{ "wayspot", "wayspot apps terminal", "wayspot help wallpaper" },

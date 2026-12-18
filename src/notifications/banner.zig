@@ -1,9 +1,9 @@
-//! Native layer surface and painting for the current notification.
+//! Wayland layer surface and painting for the current notification.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const render = @import("wattle_render");
-const native_ui = @import("wattle_ui");
+const wattle_ui = @import("wattle_ui");
 const UiOwner = @import("../ui/owner.zig");
 const shm = @import("../ui/surface.zig");
 
@@ -18,8 +18,8 @@ const banner_font_size = 16;
 
 /// Retains the surface and the identity of its last presented frame.
 pub const Banner = struct {
-    native_display: ?*shm.Display = null,
-    native_surface: ?*shm.Surface = null,
+    wayland_display: ?*shm.Display = null,
+    wayland_surface: ?*shm.Surface = null,
     presented: ?Key = null,
 
     const PaintContext = struct {
@@ -28,13 +28,13 @@ pub const Banner = struct {
         plan: ?*const composition.Plan = null,
     };
 
-    /// Acquire a native display and create the layer surface.
+    /// Acquire a Wayland display and create the layer surface.
     pub fn init(banner: *Banner, ui_owner: *UiOwner, allocator: std.mem.Allocator, io: std.Io) !void {
-        std.debug.assert(banner.native_display == null and banner.native_surface == null);
+        std.debug.assert(banner.wayland_display == null and banner.wayland_surface == null);
         errdefer banner.deinit(ui_owner);
-        banner.native_display = try ui_owner.acquireNative(allocator, io);
-        banner.native_surface = try shm.Surface.create(
-            banner.native_display.?,
+        banner.wayland_display = try ui_owner.acquireTransient(allocator, io);
+        banner.wayland_surface = try shm.Surface.create(
+            banner.wayland_display.?,
             .notification,
             .{ .width = banner_width, .height = banner_height },
             null,
@@ -43,39 +43,39 @@ pub const Banner = struct {
 
     /// Retire the surface before releasing its display lease.
     pub fn deinit(banner: *Banner, ui_owner: *UiOwner) void {
-        if (banner.native_surface) |surface| {
-            surface.destroy() catch |err| std.log.warn("native notification retirement failed: {s}", .{@errorName(err)});
-            std.log.info("native notification retired", .{});
+        if (banner.wayland_surface) |surface| {
+            surface.destroy() catch |err| std.log.warn("notification surface retirement failed: {s}", .{@errorName(err)});
+            std.log.info("notification surface retired", .{});
         }
-        if (banner.native_display != null) ui_owner.releaseNative();
+        if (banner.wayland_display != null) ui_owner.releaseTransient();
         banner.* = .{};
     }
 
     /// Whether a surface has been allocated.
     pub fn exists(banner: *const Banner) bool {
-        return banner.native_surface != null;
+        return banner.wayland_surface != null;
     }
 
     /// Whether a frame has been presented on a live surface.
     pub fn visibleNow(banner: *const Banner) bool {
-        return banner.presented != null and banner.native_surface != null and !banner.closed();
+        return banner.presented != null and banner.wayland_surface != null and !banner.closed();
     }
 
     /// Whether the compositor has retired the layer.
     pub fn closed(banner: *const Banner) bool {
-        return if (banner.native_surface) |surface| surface.closed or surface.display.failed else false;
+        return if (banner.wayland_surface) |surface| surface.closed or surface.display.failed else false;
     }
 
     /// Invalidate layout and try to draw the newest presentation.
     pub fn draw(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
-        banner.native_surface.?.invalidate();
-        try banner.drawNative(allocator, item, plan);
+        banner.wayland_surface.?.invalidate();
+        try banner.drawSurface(allocator, item, plan);
     }
 
     /// Consume input for this layer. A click can dismiss only the submitted generation.
     pub fn turn(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !bool {
-        const surface = banner.native_surface orelse return false;
-        if (banner.closed()) return error.NativeBannerClosed;
+        const surface = banner.wayland_surface orelse return false;
+        if (banner.closed()) return error.BannerClosed;
         const input = &surface.display.input;
         while (input.popFor(surface.surface.?.id)) |event| {
             switch (event.value) {
@@ -87,24 +87,24 @@ pub const Banner = struct {
                 else => {},
             }
         }
-        try banner.drawNative(allocator, item, plan);
+        try banner.drawSurface(allocator, item, plan);
         return false;
     }
 
-    fn drawNative(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
-        const surface = banner.native_surface orelse return;
+    fn drawSurface(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
+        const surface = banner.wayland_surface orelse return;
         const result = try surface.draw(
             PaintContext{ .allocator = allocator, .item = item, .plan = plan },
-            paintNative,
+            paintBanner,
         );
-        if (result == .closed) return error.NativeBannerClosed;
+        if (result == .closed) return error.BannerClosed;
         if (result == .presented) {
-            if (banner.presented == null) std.log.info("native notification first attach", .{});
+            if (banner.presented == null) std.log.info("notification surface first attach", .{});
             banner.presented = .{ .id = item.id, .generation = item.generation };
         }
     }
 
-    fn paintNative(context: PaintContext, frame: shm.Frame) !void {
+    fn paintBanner(context: PaintContext, frame: shm.Frame) !void {
         // The frame is a synchronous writable SHM borrow. A fresh painter
         // retains glyphs only during this infrequent paint; no font or
         // texture state remains resident while the banner waits.
@@ -117,12 +117,12 @@ pub const Banner = struct {
         const viewport = try render.Viewport.fit(target, .{ .width = banner_width, .height = banner_height });
         const scale = @min(@as(f32, @floatFromInt(frame.extent.width)) / banner_width, @as(f32, @floatFromInt(frame.extent.height)) / banner_height);
         const renderer = try render.Renderer.init(context.allocator, .{ .limits = .{
-            .max_textures = native_ui.glyph_cache_capacity,
+            .max_textures = wattle_ui.glyph_cache_capacity,
             .max_texture_bytes = 16 * 1024 * 1024,
             .max_total_texture_bytes = 16 * 1024 * 1024,
         } });
         defer renderer.deinit();
-        const painter = try native_ui.Painter.init(context.allocator, renderer, .{ .font_size = banner_font_size, .scale = scale });
+        const painter = try wattle_ui.Painter.init(context.allocator, renderer, .{ .font_size = banner_font_size, .scale = scale });
         defer painter.deinit();
         const drawing = try renderer.begin(target, viewport);
         errdefer drawing.abort() catch |err| std.log.err("notification frame retirement failed: {t}", .{err});
@@ -133,7 +133,7 @@ pub const Banner = struct {
     }
 };
 
-test "borrowed banner canvas preserves absolute native drawing at mixed densities" {
+test "borrowed banner canvas preserves absolute drawing at mixed densities" {
     // Independent absolute region expression. The shared font engine and
     // blend semantics have their own Wattle proofs; this tests product
     // geometry, parent-local coordinates and lease/stride behavior.
@@ -154,12 +154,12 @@ test "borrowed banner canvas preserves absolute native drawing at mixed densitie
                 .physical = .{ .x = @intCast((frame.extent.width - width) / 2), .y = @intCast((frame.extent.height - height) / 2), .width = width, .height = height },
             };
             const renderer = try render.Renderer.init(std.testing.allocator, .{ .limits = .{
-                .max_textures = native_ui.glyph_cache_capacity,
+                .max_textures = wattle_ui.glyph_cache_capacity,
                 .max_texture_bytes = 16 * 1024 * 1024,
                 .max_total_texture_bytes = 16 * 1024 * 1024,
             } });
             defer renderer.deinit();
-            const painter = try native_ui.Painter.init(std.testing.allocator, renderer, .{ .font_size = banner_font_size, .scale = scale });
+            const painter = try wattle_ui.Painter.init(std.testing.allocator, renderer, .{ .font_size = banner_font_size, .scale = scale });
             defer painter.deinit();
             const drawing = try renderer.begin(target, viewport);
             errdefer drawing.abort() catch |err| std.log.err("reference frame retirement failed: {t}", .{err});
@@ -191,10 +191,10 @@ test "borrowed banner canvas preserves absolute native drawing at mixed densitie
         var frame: shm.Frame = .{ .logical_extent = logical, .scale_120 = scale, .extent = extent, .stride = stride, .pixels = expected };
         try Reference.paint(frame, &item);
         frame.pixels = actual;
-        try Banner.paintNative(.{ .allocator = std.testing.allocator, .item = &item }, frame);
+        try Banner.paintBanner(.{ .allocator = std.testing.allocator, .item = &item }, frame);
         try std.testing.expectEqualSlices(u8, expected, actual);
         @memset(actual, 0x5a);
-        try Banner.paintNative(.{ .allocator = std.testing.allocator, .item = &item, .plan = &plan }, frame);
+        try Banner.paintBanner(.{ .allocator = std.testing.allocator, .item = &item, .plan = &plan }, frame);
         try std.testing.expectEqualSlices(u8, expected, actual);
         var changed: usize = 0;
         for (0..extent.height) |y| {
@@ -216,7 +216,7 @@ test "banner paint allocation failures retire the incomplete frame and glyph own
             var body = "A wrapped body".*;
             const item: Presentation = .{ .id = 1, .generation = 1, .storage = &.{}, .summary = &summary, .body = &body, .timeout_ms = 1000 };
             var pixels: [banner_width * banner_height * 4]u8 = undefined;
-            try Banner.paintNative(.{ .allocator = allocator, .item = &item }, .{
+            try Banner.paintBanner(.{ .allocator = allocator, .item = &item }, .{
                 .logical_extent = .{ .width = banner_width, .height = banner_height },
                 .scale_120 = 120,
                 .extent = .{ .width = banner_width, .height = banner_height },

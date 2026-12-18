@@ -18,7 +18,7 @@ pub fn compile(source: []const u8) !geometry.Layout {
     return fromTemplate(&config.picker);
 }
 
-/// Validate the four picker regions and produce the unchanged native widget contract.
+/// Validate the four picker regions and produce the unchanged widget contract.
 pub fn fromTemplate(template: *const shell.Template) !geometry.Layout {
     if (template.selector_len != 1 or template.selector[0] != '*') return error.PickerOutputSelector;
     const tree = &template.config;
@@ -74,7 +74,7 @@ fn rgb(color: u32) render.Rgb {
     return .{ .red = @truncate(color >> 16), .green = @truncate(color >> 8), .blue = @truncate(color) };
 }
 
-test "picker Lua default exactly matches native widget geometry and style" {
+test "picker Lua default exactly matches widget geometry and style" {
     const plan = try compile(default_source);
     try std.testing.expectEqualDeep(@as(geometry.Layout, .{}), plan);
 }

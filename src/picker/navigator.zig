@@ -39,7 +39,7 @@ fn Text(comptime capacity: usize) type {
     };
 }
 
-/// Exact compositor-native window identity, never a display label.
+/// Exact compositor window identity, never a display label.
 pub const StableId = Text(128);
 /// Exact workspace identity reported by the selected compositor.
 pub const WorkspaceId = Text(128);
@@ -58,7 +58,7 @@ pub const Presentation = enum { presented, workspace_inactive, occluded, hidden,
 /// Observed directions beyond the viewport.
 pub const Edges = struct { left: bool = false, right: bool = false, top: bool = false, bottom: bool = false };
 
-/// One owned window observation with exact native selection identity.
+/// One owned window observation with exact compositor selection identity.
 pub const Window = struct {
     stable_id: StableId,
     app_id: AppId,
@@ -211,14 +211,14 @@ pub const ProcessResult = struct {
     }
 };
 
-/// Native subprocesses borrow the unmodified session environment captured
+/// Compositor subprocesses borrow the unmodified session environment captured
 /// at process entry, never the GUI's process-local EGL specialization.
-pub const Native = struct {
+pub const CommandRunner = struct {
     io: std.Io,
     environ_map: ?*const std.process.Environ.Map,
 
-    /// Runs one bounded native CLI request with the captured session environment.
-    pub fn run(self: Native, allocator: Allocator, argv: []const []const u8, max_stdout: usize) !ProcessResult {
+    /// Runs one bounded compositor CLI request with the captured session environment.
+    pub fn run(self: CommandRunner, allocator: Allocator, argv: []const []const u8, max_stdout: usize) !ProcessResult {
         const child = std.process.run(allocator, self.io, .{
             .argv = argv,
             .environ_map = self.environ_map,
@@ -246,7 +246,7 @@ pub const Native = struct {
 
 /// Read current mapped windows only when the picker enters window mode.
 // zig-audit: acknowledge anytype
-// reason: Native subprocesses and strict command transcripts share the discovery contract.
+// reason: compositor subprocesses and strict command transcripts share the discovery contract.
 pub fn load(operations: anytype, allocator: Allocator, backend: ?Backend, self_pid: i64, diagnostic: *?FailureDiagnostic) !Snapshot {
     diagnostic.* = null;
     switch (backend orelse return error.UnsupportedCompositor) {
@@ -269,10 +269,10 @@ pub fn load(operations: anytype, allocator: Allocator, backend: ?Backend, self_p
     }
 }
 
-/// Focus one exact native ID. Snowman must be called only after the picker
-/// has retired its exclusive layer; its receipt includes both native foci.
+/// Focus one exact compositor ID. Snowman must be called only after the picker
+/// has retired its exclusive layer; its receipt includes keyboard and pointer focus.
 // zig-audit: acknowledge anytype
-// reason: Native subprocesses and strict command transcripts share the exact focus receipt contract.
+// reason: compositor subprocesses and strict command transcripts share the exact focus receipt contract.
 pub fn focus(operations: anytype, allocator: Allocator, backend: ?Backend, id: []const u8, snowman_incarnation: ?[32]u8) !void {
     if ((backend orelse return error.UnsupportedCompositor) == .snowman) {
         const selected = try numericId(id);
@@ -324,7 +324,7 @@ pub const FailureDiagnostic = struct {
     code: Text(96),
     message: Text(512),
 
-    /// Report a validated bounded native refusal at its operation boundary.
+    /// Report a validated bounded compositor refusal at its operation boundary.
     pub fn log(self: *const FailureDiagnostic, allocator: Allocator, operation: []const u8) void {
         if (@import("builtin").is_test) return;
         // Quote structured data rather than emitting arbitrary stderr or terminal controls.
@@ -615,7 +615,7 @@ fn verifySnowmanFocus(allocator: Allocator, result: *const ProcessResult, id: u6
 }
 
 /// Select one exact workspace without nominating or requiring a focused window.
-pub fn focusWorkspace(operations: Native, allocator: Allocator, id: []const u8, incarnation: ?[32]u8) !void {
+pub fn focusWorkspace(operations: CommandRunner, allocator: Allocator, id: []const u8, incarnation: ?[32]u8) !void {
     const selected = try numericId(id);
     const expected = incarnation orelse return error.SnowmanIncarnationUnavailable;
     var result = try operations.run(allocator, &.{ "snowman", "workspace", "focus", id, "--expect-incarnation", &expected }, max_action_reply);
@@ -654,7 +654,7 @@ fn verifyWorkspaceFocus(allocator: Allocator, bytes: []const u8, id: u64) !void 
 /// the same resident may own the notification service. The existing detached
 /// launcher waits only for the short launch helper, not the notification.
 // zig-audit: acknowledge anyerror
-// reason: The outer picker action boundary reports exact native errors without narrowing them.
+// reason: The outer picker action boundary reports exact compositor errors without narrowing them.
 pub fn reportFailure(init: std.process.Init, failure: anyerror) void {
     const message: []const u8 = switch (failure) {
         error.SnowmanIncarnationChanged, error.SnowmanIncarnationUnavailable => "The selected desktop lifetime is no longer available. Open the window finder again.",
@@ -789,7 +789,7 @@ fn validAddress(value: []const u8) !void {
     if (std.mem.trimStart(u8, value[2..], "0").len == 0) return error.InvalidWindowAddress;
 }
 
-// Both inputs have already passed validAddress. Preserve native spelling
+// Both inputs have already passed validAddress. Preserve compositor spelling
 // for dispatch while comparing the hexadecimal identity, not its formatting.
 fn sameAddress(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(
@@ -890,7 +890,7 @@ const FocusProbe = struct {
     }
 };
 
-test "Snowman native commands preserve canonical numeric identity" {
+test "Snowman commands preserve canonical numeric identity" {
     const list = discoveryArgv(.snowman);
     try std.testing.expectEqualStrings("desktop", list[1]);
     try std.testing.expectEqualStrings("get", list[2]);
@@ -911,7 +911,7 @@ test "Snowman native commands preserve canonical numeric identity" {
     try std.testing.expectError(error.InvalidWindowId, numericId("18446744073709551616"));
 }
 
-test "bad native data and duplicate exact targets are rejected" {
+test "bad compositor data and duplicate exact targets are rejected" {
     try std.testing.expectError(error.CompositorReplyMalformed, parseDesktop(std.testing.allocator, "{}", 1));
     const duplicated =
         \\[
@@ -955,7 +955,7 @@ test "Snowman joined discovery keeps human MRU, hidden windows and exact lifetim
     try std.testing.expectError(error.SnowmanIncarnationUnavailable, parseSnowman(std.testing.allocator, "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":1,\"data\":{\"incarnation_id\":null,\"windows_mapped_filter\":true,\"windows\":[],\"human\":null}}"));
 }
 
-test "Snowman focus receipt must name the exact window and both native foci" {
+test "Snowman focus receipt must name the exact window and keyboard and pointer focus" {
     const cases = [_]struct { bytes: []const u8, failure: ?error{CompositorFocusMismatch} }{
         .{ .bytes = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_focus\",\"serial\":2,\"data\":{\"status\":\"applied\",\"window_id\":42,\"policy\":\"greedy\",\"keyboard_focused\":true,\"pointer_focused\":true}}", .failure = null },
         .{ .bytes = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"window_focus\",\"serial\":2,\"data\":{\"status\":\"applied\",\"window_id\":43,\"policy\":\"greedy\",\"keyboard_focused\":true,\"pointer_focused\":true}}", .failure = error.CompositorFocusMismatch },
@@ -1016,7 +1016,7 @@ test "Hyprland focus observation compares the hexadecimal identity without redis
     try std.testing.expectEqual(@as(usize, 0), no_dispatch.cursor);
 }
 
-test "Snowman joined discovery refuses invalid native identities and inconsistent observations" {
+test "Snowman joined discovery refuses invalid compositor identities and inconsistent observations" {
     const a = std.testing.allocator;
     const mutations = [_]struct { from: []const u8, to: []const u8 }{
         .{ .from = "\"id\":41", .to = "\"id\":\"41\"" },
@@ -1081,7 +1081,7 @@ test "Snowman empty joined desktop is a valid zero-window snapshot" {
     try std.testing.expectEqual(@as(usize, 0), (try Matches.init(&snapshot, "")).count);
 }
 
-test "joined native workspace projection filters ownership and sorts numerically" {
+test "joined compositor workspace projection filters ownership and sorts numerically" {
     const t = std.testing;
     const json = "{\"schema\":\"snowman-command/v1\",\"ok\":true,\"operation\":\"desktop_get\",\"serial\":1,\"data\":{\"incarnation_id\":\"0123456789abcdef0123456789abcdef\",\"windows_mapped_filter\":true,\"windows\":[],\"human\":{\"focused_window\":null,\"recent_window_count\":0,\"recent_window_ids\":[]},\"workspaces\":[{\"id\":10,\"kind\":\"ordinary\",\"owner\":null,\"window_count\":1,\"mapped_window_count\":1,\"presented_output_id\":2},{\"id\":2,\"kind\":\"managed\",\"owner\":null,\"window_count\":0,\"mapped_window_count\":0,\"presented_output_id\":1},{\"id\":3,\"kind\":\"managed\",\"owner\":{\"registration_id\":1},\"window_count\":0,\"mapped_window_count\":0,\"presented_output_id\":null}],\"monitors\":[{\"name\":\"A\",\"enabled\":true,\"logical_output_id\":1},{\"name\":\"B\",\"enabled\":true,\"logical_output_id\":2}]}}";
     var spaces: WorkspaceSnapshot = .{};

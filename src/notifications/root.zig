@@ -126,7 +126,7 @@ const Ui = struct {
         }
     }
 
-    fn nativeTurn(self: *Ui, allocator: std.mem.Allocator) !?Closed {
+    fn bannerTurn(self: *Ui, allocator: std.mem.Allocator) !?Closed {
         const item = if (self.visible) |*value| value else return null;
         if (try self.banner.turn(allocator, item, if (self.composition) |*plan| plan else null)) return self.state.close(.dismissed);
         return null;
@@ -348,7 +348,7 @@ pub const Service = struct {
         return if (self.ui.visible != null) self.ui.state.deadline else null;
     }
 
-    /// Reports a presented banner on a live native surface.
+    /// Reports a presented banner on a live Wayland surface.
     pub fn visible(self: *const Service) bool {
         return self.ui.banner.visibleNow();
     }
@@ -372,9 +372,9 @@ pub const Service = struct {
 
     /// Expiry takes precedence over input. Sending NotificationClosed can
     /// also read D-Bus messages, so ask the caller to check intake before sleeping.
-    pub fn nativeTurn(self: *Service, now: u64) !bool {
+    pub fn bannerTurn(self: *Service, now: u64) !bool {
         if (self.ui.banner.closed()) self.bannerFailed("LayerClosed");
-        const closed = self.ui.expired(now) orelse self.ui.nativeTurn(self.owner.allocator) catch |err| {
+        const closed = self.ui.expired(now) orelse self.ui.bannerTurn(self.owner.allocator) catch |err| {
             self.bannerFailed(@errorName(err));
             return false;
         };
@@ -387,7 +387,7 @@ pub const Service = struct {
     }
 
     // zig-audit: acknowledge anyerror
-    // reason: Preserve errors from the bus, native display and history without reclassification.
+    // reason: Preserve errors from the bus, Wayland display and history without reclassification.
     fn recoverTurn(self: *Service, err: anyerror) !void {
         const delay = reconnectWait(err) orelse return err;
         try self.disconnect();
@@ -396,7 +396,7 @@ pub const Service = struct {
 
     /// Retires only graphical resources; the logical expiry remains in force.
     pub fn displayLost(self: *Service) void {
-        self.bannerFailed("NativeDisplayLost");
+        self.bannerFailed("WaylandDisplayLost");
     }
 
     fn bannerFailed(self: *Service, reason: []const u8) void {
@@ -508,9 +508,9 @@ test "Notify replies before publication and signals displacement only after tran
 // Return to the common event loop after a bounded portion of bus traffic,
 // even if the socket still has more queued messages.
 // zig-audit: acknowledge anytype
-// reason: Native bus and bounded test transcript share exact message ownership.
+// reason: Zig bus and bounded test transcript share exact message ownership.
 // zig-audit: acknowledge anytype
-// reason: Native service and test dispatch transcript share the same intake loop.
+// reason: Zig service and test dispatch transcript share the same intake loop.
 fn intake(bus: anytype, service: anytype) !bool {
     for (0..intake_batch_max) |_| {
         defer bus.releaseMessage();
@@ -609,7 +609,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, ho
 fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
     var bus_ready = true;
     while (true) {
-        // Even a full intake batch yields to termination and native input.
+        // Even a full intake batch yields to termination and Wayland input.
         const timeout: i32 = if (bus_ready) 0 else if (service.wake()) |end|
             @intCast(@min(end -| nowMilliseconds(service.owner.io), std.math.maxInt(i32)))
         else
@@ -617,18 +617,18 @@ fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
         var fds = [_]std.posix.pollfd{
             .{ .fd = stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = try service.fd(), .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = service.ui_owner.nativeFd(), .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = service.ui_owner.displayFd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
         const ready = try std.posix.poll(&fds, timeout);
         if (fds[0].revents != 0) {
             try Stop.consume(service.owner.io, stop_fd);
             return;
         }
-        service.ui_owner.readNative(fds[2].revents) catch |err| {
-            std.log.warn("native notification display failed: {s}", .{@errorName(err)});
+        service.ui_owner.readDisplay(fds[2].revents) catch |err| {
+            std.log.warn("notification display failed: {s}", .{@errorName(err)});
             service.displayLost();
         };
-        const signaled = try service.nativeTurn(nowMilliseconds(service.owner.io));
+        const signaled = try service.bannerTurn(nowMilliseconds(service.owner.io));
         if (bus_ready or signaled or ready == 0 or fds[1].revents != 0) {
             bus_ready = try service.tick(nowMilliseconds(service.owner.io));
         }
@@ -671,11 +671,11 @@ test "a new generation retains its expiry when banner initialization fails" {
     defer ui.clear(&owner, allocator);
     const value = try Presentation.init(allocator, .{ .id = 7, .generation = 2 }, source);
     try std.testing.expectError(
-        error.NativeDisplayEnvironment,
+        error.WaylandDisplayEnvironment,
         ui.apply(&owner, allocator, std.testing.io, .{ .shown = value }),
     );
     try std.testing.expect(!ui.banner.exists());
-    try std.testing.expectEqual(@as(u8, 0), owner.native_users);
+    try std.testing.expectEqual(@as(u8, 0), owner.transient_leases);
     try std.testing.expect(ui.expired(ui.state.deadline - 1) == null);
     const closed = ui.expired(ui.state.deadline) orelse return error.MissingExpiry;
     try std.testing.expectEqual(Key{ .id = 7, .generation = 2 }, closed.key);

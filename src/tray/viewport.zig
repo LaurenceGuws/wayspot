@@ -15,7 +15,7 @@ pub const Viewport = struct {
     offset: usize = 0,
     hovered: ?usize = null,
 
-    /// Logical menu width shared by both native presenters.
+    /// Logical menu width shared by both presenters.
     pub const width = 306;
     const row_height = 27;
     const separator_height = 9;

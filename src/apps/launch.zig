@@ -189,7 +189,7 @@ fn validateArguments(argv: []const []const u8) !void {
 }
 
 /// One-shot process adapter; callers exit after launching the application.
-pub const Native = struct {
+pub const Process = struct {
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
 
@@ -197,14 +197,14 @@ pub const Native = struct {
     ///
     /// Wayspot exits immediately after success; the system process owner then
     /// adopts and reaps the application.
-    pub fn spawn(native: *Native, argv: []const []const u8, cwd: ?[]const u8) !void {
+    pub fn spawn(self: *Process, argv: []const []const u8, cwd: ?[]const u8) !void {
         try validateArguments(argv);
         try validateCwd(cwd);
         // zig-audit: acknowledge discard
         // reason: One-shot Linux caller exits; no parent pipe handles or application wait.
-        _ = try std.process.spawn(native.io, .{
+        _ = try std.process.spawn(self.io, .{
             .argv = argv,
-            .environ_map = native.environ_map,
+            .environ_map = self.environ_map,
             .cwd = if (cwd) |path| .{ .path = path } else .inherit,
             .stdin = .ignore,
             .stdout = .ignore,
@@ -251,14 +251,14 @@ pub fn runPlan(init: std.process.Init, argv: []const []const u8) !void {
     std.posix.sigaddset(&mask, .INT);
     std.posix.sigaddset(&mask, .TERM);
     std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &mask, null);
-    var native: Native = .{ .io = init.io, .environ_map = init.environ_map };
-    try native.spawn(argv, null);
+    var self: Process = .{ .io = init.io, .environ_map = init.environ_map };
+    try self.spawn(argv, null);
 }
 
 /// Starts one complete plan without keeping Wayspot attached to the application.
 pub fn spawn(
     // zig-audit: acknowledge anytype
-    // reason: Native, Detached and the transcript share this synchronous borrowed plan.
+    // reason: Process, Detached and the transcript share this synchronous borrowed plan.
     operations: anytype,
     app: *const apps.App,
     terminal: ?[]const u8,
@@ -343,10 +343,10 @@ test "detached start presents the same bounded plan without replacing the CLI" {
 
     var environ_map = std.process.Environ.Map.init(std.testing.allocator);
     defer environ_map.deinit();
-    var native = Native{ .io = std.Io.failing, .environ_map = &environ_map };
+    var self = Process{ .io = std.Io.failing, .environ_map = &environ_map };
     try std.testing.expectError(
         error.OperationUnsupported,
-        spawn(&native, &app, null, "/home/user"),
+        spawn(&self, &app, null, "/home/user"),
     );
 }
 
@@ -423,7 +423,7 @@ test "argument and byte bounds are exact and failure atomic" {
     try std.testing.expectEqual(@as(usize, 0), plan.used);
 }
 
-test "terminal policy is explicit and native spawn failure is visible" {
+test "terminal policy is explicit and process spawn failure is visible" {
     const terminal = testApp("Monitor", "btop", null, true);
     var transcript = Transcript{ .argv = &.{"never"}, .cwd = null };
     try std.testing.expectError(
@@ -442,10 +442,10 @@ test "terminal policy is explicit and native spawn failure is visible" {
     const plain = testApp("App", "app", null, false);
     var environ_map = std.process.Environ.Map.init(std.testing.allocator);
     defer environ_map.deinit();
-    var native = Native{ .io = std.Io.failing, .environ_map = &environ_map };
+    var self = Process{ .io = std.Io.failing, .environ_map = &environ_map };
     try std.testing.expectError(
         error.OperationUnsupported,
-        spawn(&native, &plain, null, "/home/user"),
+        spawn(&self, &plain, null, "/home/user"),
     );
 }
 
@@ -508,9 +508,9 @@ test "expanded arguments and working directory cannot carry embedded NUL" {
 test "raw launch adapters refuse nonrepresentable arguments before process creation" {
     var environ_map = std.process.Environ.Map.init(std.testing.allocator);
     defer environ_map.deinit();
-    var native = Native{ .io = std.Io.failing, .environ_map = &environ_map };
+    var self = Process{ .io = std.Io.failing, .environ_map = &environ_map };
     var detached = Detached{ .io = std.Io.failing, .environ_map = &environ_map };
-    try std.testing.expectError(error.ArgumentContainsNul, native.spawn(
+    try std.testing.expectError(error.ArgumentContainsNul, self.spawn(
         &.{ "app", "prefix\x00suffix" },
         null,
     ));
@@ -522,7 +522,7 @@ test "raw launch adapters refuse nonrepresentable arguments before process creat
         &.{"app"},
         "/work\x00suffix",
     ));
-    try std.testing.expectError(error.ExecutableMissing, native.spawn(&.{""}, null));
+    try std.testing.expectError(error.ExecutableMissing, self.spawn(&.{""}, null));
     try std.testing.expectError(error.LaunchArgumentsInvalid, detached.spawn(&.{}, null));
     try std.testing.expectError(error.OperationUnsupported, detached.spawn(&.{"app"}, null));
 }

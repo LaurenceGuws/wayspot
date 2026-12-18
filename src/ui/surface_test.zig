@@ -1,10 +1,10 @@
-//! Deterministic native-surface proof. The other end of a real Unix socket
+//! Deterministic surface proof. The other end of a real Unix socket
 //! acts as the compositor; all production requests, callbacks, memfd buffers
-//! and buffer release transitions run through the pinned native Wayland code.
+//! and buffer release transitions run through the pinned Wayland code.
 const std = @import("std");
 const linux = std.os.linux;
 const testing = std.testing;
-const native = @import("surface.zig");
+const surface_api = @import("surface.zig");
 const Connection = @import("wayland-client").Connection;
 const wire = @import("wayland-wire");
 const wl = @import("wayland-protocols").wl;
@@ -13,12 +13,12 @@ const wp = @import("wayland-protocols").wp;
 const present = @import("wayland-present");
 const render = @import("wattle_render");
 const Painter = @import("wattle_ui").Painter;
-const Input = native.Input;
+const Input = surface_api.Input;
 const zwp = @import("wayland-protocols").zwp;
 const xkb = @import("xkb_c");
 
 const endian = @import("builtin").cpu.arch.endian();
-const size = native.Extent{ .width = 64, .height = 32 };
+const size = surface_api.Extent{ .width = 64, .height = 32 };
 
 const Requests = struct {
     bytes: [16384]u8 = undefined,
@@ -77,18 +77,18 @@ fn closeFixtureFd(fd: i32) void {
     switch (linux.errno(linux.close(fd))) {
         // Linux retires the descriptor even if close reports EINTR.
         .SUCCESS, .INTR => {},
-        else => |err| std.log.err("native fixture descriptor close: {s}", .{@tagName(err)}),
+        else => |err| std.log.err("fixture descriptor close: {s}", .{@tagName(err)}),
     }
 }
 
-fn retireRemainingSurfaces(display: *native.Display) void {
+fn retireRemainingSurfaces(display: *surface_api.Display) void {
     // Last-resort cleanup if a test failed before its explicit retirement.
     // Never leave a surface alive when the display allocation is freed.
     for (display.occupied) |entry| {
         if (entry) |surface| {
             const failed = display.failed;
             surface.destroy() catch |err| {
-                if (failed and err == error.NativeConnectionFailed)
+                if (failed and err == error.WaylandConnectionFailed)
                     std.log.debug("fixture retires failed display surface", .{})
                 else
                     std.log.err("fixture surface retirement: {s}", .{@errorName(err)});
@@ -98,7 +98,7 @@ fn retireRemainingSurfaces(display: *native.Display) void {
 }
 
 const Fixture = struct {
-    display: *native.Display,
+    display: *surface_api.Display,
     server: i32,
     registry: wire.ObjectId,
 
@@ -121,9 +121,9 @@ const Fixture = struct {
             closeFixtureFd(fds[0]);
             return err;
         };
-        var self: Fixture = .{ .display = try native.Display.adopt(testing.allocator, conn), .server = fds[1], .registry = undefined };
+        var self: Fixture = .{ .display = try surface_api.Display.adopt(testing.allocator, conn), .server = fds[1], .registry = undefined };
         errdefer self.display.destroy();
-        try testing.expectEqual(native.Display.Status.discovering, self.display.status());
+        try testing.expectEqual(surface_api.Display.Status.discovering, self.display.status());
         const initial = try self.take();
         try testing.expectEqual(@as(usize, 1), try initial.count(.display, 1));
         try testing.expectEqual(@as(usize, 1), try initial.count(.display, 0));
@@ -136,7 +136,7 @@ const Fixture = struct {
         if (options.fractional) try self.global(5, "wp_fractional_scale_manager_v1", 1);
         for (0..options.outputs) |i| try self.global(@intCast(6 + i), "wl_output", 4);
         try self.done(callback);
-        try testing.expectEqual(native.Display.Status.ready, self.display.status());
+        try testing.expectEqual(surface_api.Display.Status.ready, self.display.status());
         const bindings = try self.take();
         const expected = 3 + @as(usize, @intFromBool(options.viewport)) +
             @as(usize, @intFromBool(options.fractional)) + options.outputs;
@@ -148,7 +148,7 @@ const Fixture = struct {
         try self.event(self.registry, &wl.Registry.interface, 0, &.{ .{ .uint = id }, .{ .string = name }, .{ .uint = version } });
     }
 
-    fn scale(self: *Fixture, surface: *native.Surface, numerator: u32) !void {
+    fn scale(self: *Fixture, surface: *surface_api.Surface, numerator: u32) !void {
         try self.event(surface.fractional.?.id, &wp.FractionalScaleV1.interface, 0, &.{.{ .uint = numerator }});
     }
 
@@ -160,7 +160,7 @@ const Fixture = struct {
         try self.event(output.id, &wl.Output.interface, 2, &.{});
     }
 
-    fn enter(self: *Fixture, surface: *native.Surface, output: wl.Output) !void {
+    fn enter(self: *Fixture, surface: *surface_api.Surface, output: wl.Output) !void {
         try self.event(surface.surface.?.id, &wl.Surface.interface, 0, &.{.{ .object = output.id }});
     }
 
@@ -211,13 +211,13 @@ const Fixture = struct {
         try self.event(.display, &wl.Display.interface, 1, &.{.{ .uint = @backingInt(id) }});
     }
 
-    fn configure(self: *Fixture, surface: *native.Surface, serial: u32, extent: native.Extent) !void {
+    fn configure(self: *Fixture, surface: *surface_api.Surface, serial: u32, extent: surface_api.Extent) !void {
         try self.event(surface.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = serial }, .{ .uint = extent.width }, .{ .uint = extent.height } });
         const requests = try self.take();
         try testing.expectEqual(serial, try requests.firstWord(surface.layer.?.id, 6));
     }
 
-    fn frame(self: *Fixture, surface: *native.Surface) !void {
+    fn frame(self: *Fixture, surface: *surface_api.Surface) !void {
         try self.done(surface.presenter.?.frame.?.id);
     }
 
@@ -253,10 +253,10 @@ const Paint = struct {
     byte: u8 = 0x12,
     fail: bool = false,
     last_scale: u32 = 0,
-    last_logical: native.Extent = undefined,
-    last_pixels: native.Extent = undefined,
+    last_logical: surface_api.Extent = undefined,
+    last_pixels: surface_api.Extent = undefined,
 
-    fn draw(self: *Paint, frame: native.Frame) !void {
+    fn draw(self: *Paint, frame: surface_api.Frame) !void {
         self.calls += 1;
         self.last_scale = frame.scale_120;
         self.last_logical = frame.logical_extent;
@@ -267,8 +267,8 @@ const Paint = struct {
     }
 };
 
-fn submitted(f: *Fixture, surface: *native.Surface, paint: *Paint) !*present.Buffer {
-    try testing.expectEqual(native.Draw.presented, try surface.draw(paint, Paint.draw));
+fn submitted(f: *Fixture, surface: *surface_api.Surface, paint: *Paint) !*present.Buffer {
+    try testing.expectEqual(surface_api.Draw.presented, try surface.draw(paint, Paint.draw));
     const requests = try f.take();
     const id = try requests.firstWord(surface.surface.?.id, 1);
     try testing.expectEqual(@as(usize, 1), try requests.count(surface.surface.?.id, 1));
@@ -282,7 +282,7 @@ fn submitted(f: *Fixture, surface: *native.Surface, paint: *Paint) !*present.Buf
         try testing.expectEqual(@as(i32, 1), surface.presenter.?.scale);
         try testing.expectEqual(@as(usize, 0), try requests.count(surface.surface.?.id, 8));
     } else {
-        try testing.expectEqual(@as(i32, @intCast(surface.scale_120 / native.scale_unit)), surface.presenter.?.scale);
+        try testing.expectEqual(@as(i32, @intCast(surface.scale_120 / surface_api.scale_unit)), surface.presenter.?.scale);
     }
     for (surface.pool.?.buffers.items) |buffer| {
         if (@backingInt(buffer.wl_buffer.id) == id) {
@@ -295,7 +295,7 @@ fn submitted(f: *Fixture, surface: *native.Surface, paint: *Paint) !*present.Buf
     return error.MissingBuffer;
 }
 
-fn expectInitialCommit(requests: *const Requests, surface: *const native.Surface) !void {
+fn expectInitialCommit(requests: *const Requests, surface: *const surface_api.Surface) !void {
     const id = surface.surface.?.id;
     try testing.expectEqual(@as(usize, 1), try requests.count(id, 6));
     try testing.expectEqual(@as(usize, 0), try requests.count(id, 1));
@@ -305,15 +305,15 @@ test "picker clock invalidation waits for the frame fence and wakes without anot
     const picker = @import("../picker/root.zig");
     var f = try Fixture.open();
     defer f.close();
-    const surface = try native.Surface.create(f.display, .picker, size, null);
+    const surface = try surface_api.Surface.create(f.display, .picker, size, null);
     try f.configure(surface, 1, size);
     var paint: Paint = .{};
     const first = try submitted(&f, surface, &paint);
-    var owner: @import("owner.zig") = .{ .native = f.display, .native_users = 1 };
-    var view: @import("../picker/view.zig").Native = .{
+    var owner: @import("owner.zig") = .{ .connection = f.display, .transient_leases = 1 };
+    var view: @import("../picker/view.zig").View = .{
         .ui_owner = &owner,
-        .native_display = f.display,
-        .native_surface = surface,
+        .wayland_display = f.display,
+        .wayland_surface = surface,
         .applications = &.{},
         .allocator = testing.allocator,
         .io = testing.io,
@@ -322,7 +322,7 @@ test "picker clock invalidation waits for the frame fence and wakes without anot
         .clock_deadline = 0,
     };
     var events: picker.Events = .{};
-    try view.nativeEvents(&events);
+    try view.waylandEvents(&events);
     try testing.expect(surface.dirty);
     try testing.expectEqual(@as(usize, 0), events.count);
     try testing.expect(view.waitTimeout() > 0);
@@ -330,7 +330,7 @@ test "picker clock invalidation waits for the frame fence and wakes without anot
     try testing.expect(view.waitTimeout() > 0);
     try f.frame(surface);
     try testing.expectEqual(@as(u64, 0), view.waitTimeout());
-    try view.nativeEvents(&events);
+    try view.waylandEvents(&events);
     try testing.expectEqual(@as(usize, 1), events.count);
     try testing.expectEqual(picker.Event.redraw, events.items[0]);
     try surface.destroy();
@@ -339,19 +339,19 @@ test "picker clock invalidation waits for the frame fence and wakes without anot
 test "configure before pixels; frame and release are separate fences across resize" {
     var f = try Fixture.open();
     defer f.close();
-    const s = try native.Surface.create(f.display, .picker, size, null);
+    const s = try surface_api.Surface.create(f.display, .picker, size, null);
     const open = try f.take();
     try testing.expectEqual(@as(usize, 1), try open.count(s.surface.?.id, 6));
     try testing.expectEqual(@as(usize, 0), try open.count(s.surface.?.id, 1));
     var paint: Paint = .{};
-    try testing.expectEqual(native.Draw.not_configured, try s.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.not_configured, try s.draw(&paint, Paint.draw));
     try testing.expectEqual(@as(usize, 0), paint.calls);
     try f.configure(s, 1, .{ .width = 0, .height = 0 });
     const a = try submitted(&f, s, &paint);
     const a_id = a.wl_buffer.id;
     s.invalidate();
     s.invalidate();
-    try testing.expectEqual(native.Draw.frame_pending, try s.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.frame_pending, try s.draw(&paint, Paint.draw));
     try testing.expectEqual(@as(usize, 1), paint.calls);
     try testing.expectEqual(@as(usize, 0), (try f.take()).len);
     // A frame done says nothing about buffer release.
@@ -371,7 +371,7 @@ test "configure before pixels; frame and release are separate fences across resi
     // The upstream bound alone permits more stale shapes. The product
     // refuses a fourth buffer even with an entirely new configure size.
     try f.configure(s, 3, .{ .width = 96, .height = 48 });
-    try testing.expectEqual(native.Draw.buffers_busy, try s.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.buffers_busy, try s.draw(&paint, Paint.draw));
     try testing.expectEqual(@as(usize, 3), paint.calls);
     try testing.expectEqual(@as(usize, 3), s.pool.?.count());
     try testing.expectEqual(@as(usize, 0), (try f.take()).len);
@@ -385,16 +385,16 @@ test "configure before pixels; frame and release are separate fences across resi
     try testing.expectEqual(@as(usize, 3), s.pool.?.count());
     try testing.expectEqual(@as(u8, 0x56), c.pixels()[0]);
     try f.frame(s);
-    try testing.expectEqual(native.Draw.clean, try s.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.clean, try s.draw(&paint, Paint.draw));
     try f.configure(s, 4, .{ .width = 96, .height = 48 });
-    try testing.expectEqual(native.Draw.clean, try s.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.clean, try s.draw(&paint, Paint.draw));
     try s.destroy();
 }
 
 test "aborted painting cancels the borrow without a partial attach" {
     var f = try Fixture.open();
     defer f.close();
-    const s = try native.Surface.create(f.display, .picker, size, null);
+    const s = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), s);
     try f.configure(s, 1, size);
     var paint: Paint = .{ .fail = true };
@@ -412,10 +412,10 @@ test "aborted painting cancels the borrow without a partial attach" {
 test "independent roles retire with late events and explicit sync on a shared display" {
     var f = try Fixture.open();
     defer f.close();
-    var picker: ?*native.Surface = try native.Surface.create(f.display, .picker, size, null);
-    try testing.expectError(error.NativeRoleAlreadyOwned, native.Surface.create(f.display, .picker, size, null));
-    const banner = try native.Surface.create(f.display, .notification, size, null);
-    try testing.expectError(error.NativeSurfaceLimit, native.Surface.create(f.display, .picker, size, null));
+    var picker: ?*surface_api.Surface = try surface_api.Surface.create(f.display, .picker, size, null);
+    try testing.expectError(error.WaylandRoleAlreadyOwned, surface_api.Surface.create(f.display, .picker, size, null));
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
+    try testing.expectError(error.WaylandSurfaceLimit, surface_api.Surface.create(f.display, .picker, size, null));
     const opened = try f.take();
     try expectInitialCommit(&opened, picker.?);
     try expectInitialCommit(&opened, banner);
@@ -436,7 +436,7 @@ test "independent roles retire with late events and explicit sync on a shared di
     try testing.expectEqual(@as(usize, 1), try retire.count(old_layer, 7));
     const fence_id: wire.ObjectId = @fromBackingInt(try retire.firstWord(.display, 0));
     try testing.expect(f.display.sync_pending);
-    try testing.expectError(error.NativeSyncPending, f.display.requestSync());
+    try testing.expectError(error.WaylandSyncPending, f.display.requestSync());
     // These can be queued before the server processes destruction. No
     // listener may dereference the retired Surface or the retired Buffer.
     try f.release(old_buffer);
@@ -448,21 +448,21 @@ test "independent roles retire with late events and explicit sync on a shared di
     const next_banner = try submitted(&f, banner, &paint);
     try testing.expectEqual(banner.extent.?.width, next_banner.width);
     try f.event(banner.layer.?.id, &zwlr.LayerSurfaceV1.interface, 1, &.{});
-    try testing.expectEqual(native.Draw.closed, try banner.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.closed, try banner.draw(&paint, Paint.draw));
     try banner.destroy();
 }
 
 test "oversized configure poisons the connection before allocation" {
     var f = try Fixture.open();
     defer f.close();
-    const s = try native.Surface.create(f.display, .picker, size, null);
+    const s = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), s);
     try testing.expectError(error.InvalidSurfaceExtent, f.event(s.layer.?.id, &zwlr.LayerSurfaceV1.interface, 0, &.{ .{ .uint = 1 }, .{ .uint = 4096 }, .{ .uint = 4096 } }));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
     try testing.expectEqual(@as(usize, 0), s.pool.?.count());
     var paint: Paint = .{};
-    try testing.expectError(error.NativeConnectionFailed, s.draw(&paint, Paint.draw));
-    try testing.expectError(error.NativeConnectionFailed, s.destroy());
+    try testing.expectError(error.WaylandConnectionFailed, s.draw(&paint, Paint.draw));
+    try testing.expectError(error.WaylandConnectionFailed, s.destroy());
     try testing.expectEqual(@as(u8, 0), f.display.surfaces);
 }
 
@@ -471,24 +471,24 @@ test "raw send failure poisons a libc-linked connection" {
     defer f.close();
     f.closeServer();
     try testing.expectError(error.ConnectionClosed, f.display.requestSync());
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
-    try testing.expectError(error.NativeConnectionFailed, f.display.flush());
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
+    try testing.expectError(error.WaylandConnectionFailed, f.display.flush());
 }
 
 test "the shared UI owner reads only its ready socket and leaves teardown to both roles" {
     var f = try Fixture.open();
     defer f.close();
-    var owner: @import("owner.zig") = .{ .native = f.display, .native_users = 2 };
+    var owner: @import("owner.zig") = .{ .connection = f.display, .transient_leases = 2 };
     f.closeServer();
-    var fds = [_]linux.pollfd{.{ .fd = owner.nativeFd(), .events = linux.POLL.IN, .revents = 0 }};
+    var fds = [_]linux.pollfd{.{ .fd = owner.displayFd(), .events = linux.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 1000));
     try testing.expect(fds[0].revents & linux.POLL.HUP != 0);
-    try owner.readNative(0);
+    try owner.readDisplay(0);
     try testing.expect(!f.display.failed);
-    try testing.expectError(error.NativeConnectionFailed, owner.readNative(fds[0].revents));
+    try testing.expectError(error.WaylandConnectionFailed, owner.readDisplay(fds[0].revents));
     try testing.expect(f.display.failed);
-    try testing.expectEqual(@as(u8, 2), owner.native_users);
-    try testing.expectEqual(f.display, owner.native.?);
+    try testing.expectEqual(@as(u8, 2), owner.transient_leases);
+    try testing.expectEqual(f.display, owner.connection.?);
 }
 
 test "raw receive EOF is a connection failure, not an idle frame" {
@@ -496,22 +496,22 @@ test "raw receive EOF is a connection failure, not an idle frame" {
     defer f.close();
     f.closeServer();
     try testing.expectError(error.ConnectionClosed, f.display.readReady());
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
 }
 
 test "fractional scale uses exact rounded pixels and preserves independent logical extents" {
     var f = try Fixture.openWith(.{ .compositor_version = 6, .viewport = true, .fractional = true });
     defer f.close();
-    const logical: native.Extent = .{ .width = 63, .height = 31 };
-    const picker = try native.Surface.create(f.display, .picker, logical, null);
-    const banner = try native.Surface.create(f.display, .notification, size, null);
+    const logical: surface_api.Extent = .{ .width = 63, .height = 31 };
+    const picker = try surface_api.Surface.create(f.display, .picker, logical, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
     const opened = try f.take();
     try expectInitialCommit(&opened, picker);
     try expectInitialCommit(&opened, banner);
     var paint: Paint = .{};
     try f.scale(picker, 150);
     try f.scale(banner, 210);
-    try testing.expectEqual(native.Draw.not_configured, try picker.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.not_configured, try picker.draw(&paint, Paint.draw));
     try f.configure(picker, 1, logical);
     try f.configure(banner, 2, size);
     const a = try submitted(&f, picker, &paint);
@@ -525,7 +525,7 @@ test "fractional scale uses exact rounded pixels and preserves independent logic
     try f.event(picker.surface.?.id, &wl.Surface.interface, 2, &.{.{ .int = 2 }});
     try testing.expectEqual(@as(u32, 150), picker.scale_120);
     try f.scale(picker, 180);
-    try testing.expectEqual(native.Draw.frame_pending, try picker.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.frame_pending, try picker.draw(&paint, Paint.draw));
     try f.frame(picker);
     paint.byte = 0x34;
     const b = try submitted(&f, picker, &paint);
@@ -538,7 +538,7 @@ test "fractional scale uses exact rounded pixels and preserves independent logic
     try testing.expectEqual(@as(usize, 3), picker.pool.?.count());
     try f.scale(picker, 240);
     try f.frame(picker);
-    try testing.expectEqual(native.Draw.buffers_busy, try picker.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.buffers_busy, try picker.draw(&paint, Paint.draw));
     try testing.expectEqual(@as(usize, 0), (try f.take()).len);
     try testing.expectEqual(@as(usize, 3), picker.pool.?.count());
     try f.scale(picker, 120); // coalesce another scale while all slots are held
@@ -550,7 +550,7 @@ test "fractional scale uses exact rounded pixels and preserves independent logic
     try testing.expectEqual(logical.height, d.height);
     try f.frame(picker);
     try f.scale(picker, 120);
-    try testing.expectEqual(native.Draw.clean, try picker.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.clean, try picker.draw(&paint, Paint.draw));
     try testing.expectEqual(@as(u32, 210), banner.scale_120);
     try testing.expectEqual(@as(u32, 112), separate.width);
     try picker.destroy();
@@ -560,7 +560,7 @@ test "fractional scale uses exact rounded pixels and preserves independent logic
 test "integer fallback follows entered outputs atomically and core preferred scale wins" {
     var f = try Fixture.openWith(.{ .compositor_version = 6, .fractional = true, .outputs = 2 });
     defer f.close();
-    const s = try native.Surface.create(f.display, .picker, size, null);
+    const s = try surface_api.Surface.create(f.display, .picker, size, null);
     // The fractional manager alone is insufficient without a viewport.
     try testing.expect(s.fractional == null and s.viewport == null);
     try expectInitialCommit(&(try f.take()), s);
@@ -609,20 +609,20 @@ test "integer fallback follows entered outputs atomically and core preferred sca
 }
 
 test "invalid fractional hints and physical extent bounds fail before allocating" {
-    try testing.expectEqual(@as(u32, 2), try native.scaledPixels(1, 180));
-    try testing.expectEqual(@as(u32, 1), try native.scaledPixels(1, 120));
-    try testing.expectError(error.InvalidSurfaceScale, native.scaledPixels(1, 0));
-    try testing.expectError(error.InvalidSurfaceScale, native.scaledPixels(1, 961));
-    try testing.expectError(error.InvalidSurfaceExtent, (native.Extent{ .width = 2048, .height = 2048 }).scaled(180));
+    try testing.expectEqual(@as(u32, 2), try surface_api.scaledPixels(1, 180));
+    try testing.expectEqual(@as(u32, 1), try surface_api.scaledPixels(1, 120));
+    try testing.expectError(error.InvalidSurfaceScale, surface_api.scaledPixels(1, 0));
+    try testing.expectError(error.InvalidSurfaceScale, surface_api.scaledPixels(1, 961));
+    try testing.expectError(error.InvalidSurfaceExtent, (surface_api.Extent{ .width = 2048, .height = 2048 }).scaled(180));
     var f = try Fixture.openWith(.{ .viewport = true, .fractional = true });
     defer f.close();
-    const s = try native.Surface.create(f.display, .picker, size, null);
+    const s = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), s);
     try f.configure(s, 1, size);
     try testing.expectError(error.InvalidSurfaceScale, f.scale(s, 0));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
     try testing.expectEqual(@as(usize, 0), s.pool.?.count());
-    try testing.expectError(error.NativeConnectionFailed, s.destroy());
+    try testing.expectError(error.WaylandConnectionFailed, s.destroy());
     try testing.expectEqual(@as(u8, 0), f.display.surfaces);
 }
 
@@ -651,7 +651,7 @@ fn keymapEvent(f: *Fixture, bytes: []const u8, declared_size: u32) !void {
     try f.eventFd(f.display.input.keyboard.?.id, &wl.Keyboard.interface, 0, &.{ .{ .uint = 1 }, .{ .fd = fd }, .{ .uint = declared_size } }, fd);
 }
 
-fn keyboardEnter(f: *Fixture, surface: *native.Surface, held: []const u8) !void {
+fn keyboardEnter(f: *Fixture, surface: *surface_api.Surface, held: []const u8) !void {
     try f.event(f.display.input.keyboard.?.id, &wl.Keyboard.interface, 1, &.{ .{ .uint = 1 }, .{ .object = surface.surface.?.id }, .{ .array = held } });
 }
 
@@ -663,7 +663,7 @@ fn modifiers(f: *Fixture, mask: u32) !void {
     try f.event(f.display.input.keyboard.?.id, &wl.Keyboard.interface, 4, &.{ .{ .uint = 3 }, .{ .uint = mask }, .{ .uint = 0 }, .{ .uint = 0 }, .{ .uint = 0 } });
 }
 
-fn pointerEnter(f: *Fixture, surface: *native.Surface, x: f64, y: f64) !void {
+fn pointerEnter(f: *Fixture, surface: *surface_api.Surface, x: f64, y: f64) !void {
     try f.event(f.display.input.pointer.?.id, &wl.Pointer.interface, 0, &.{ .{ .uint = 1 }, .{ .object = surface.surface.?.id }, .{ .fixed = .fromDouble(x) }, .{ .fixed = .fromDouble(y) } });
 }
 
@@ -671,7 +671,7 @@ fn buttonEvent(f: *Fixture, pressed: bool) !void {
     try f.event(f.display.input.pointer.?.id, &wl.Pointer.interface, 3, &.{ .{ .uint = 2 }, .{ .uint = 10 }, .{ .uint = 272 }, .{ .uint = @intFromBool(pressed) } });
 }
 
-fn nextInput(f: *Fixture, surface: *native.Surface, tag: std.meta.Tag(@FieldType(Input.Event, "value"))) !Input.Event {
+fn nextInput(f: *Fixture, surface: *surface_api.Surface, tag: std.meta.Tag(@FieldType(Input.Event, "value"))) !Input.Event {
     const event = f.display.input.pop() orelse return error.MissingInput;
     try testing.expectEqual(surface.surface.?.id, event.surface);
     try testing.expectEqual(tag, std.meta.activeTag(event.value));
@@ -690,7 +690,7 @@ fn expectSeatDevices(f: *Fixture, seat: wl.Seat, requests: *const Requests) !voi
     try testing.expectEqual(@backingInt(keyboard.id), try requests.firstWord(seat.id, 1));
 }
 
-fn expectKeyboardFocus(f: *Fixture, surface: *native.Surface, focused: bool) !void {
+fn expectKeyboardFocus(f: *Fixture, surface: *surface_api.Surface, focused: bool) !void {
     const event = try nextInput(f, surface, if (focused) .keyboard_enter else .keyboard_leave);
     const input = &f.display.input;
     if (focused) {
@@ -703,34 +703,34 @@ fn expectKeyboardFocus(f: *Fixture, surface: *native.Surface, focused: bool) !vo
     }
 }
 
-fn expectKeyRelease(f: *Fixture, surface: *native.Surface, code: u32) !void {
+fn expectKeyRelease(f: *Fixture, surface: *surface_api.Surface, code: u32) !void {
     const key = (try nextInput(f, surface, .key)).value.key;
     try testing.expectEqual(code, key.code);
     try testing.expect(!key.pressed and !key.repeated and !key.compose_consumed);
     try testing.expectEqualStrings("", key.utf8());
 }
 
-fn expectPointerEnter(f: *Fixture, surface: *native.Surface, x: f64, y: f64) !void {
+fn expectPointerEnter(f: *Fixture, surface: *surface_api.Surface, x: f64, y: f64) !void {
     const event = try nextInput(f, surface, .pointer_enter);
     try testing.expectEqual(Input.Point{ .x = x, .y = y }, event.value.pointer_enter);
     try testing.expectEqual(@as(?wire.ObjectId, event.surface), f.display.input.pointer_focus);
 }
 
-fn expectPointerLeave(f: *Fixture, surface: *native.Surface) !void {
+fn expectPointerLeave(f: *Fixture, surface: *surface_api.Surface) !void {
     const event = try nextInput(f, surface, .pointer_leave);
     try testing.expect(f.display.input.pointer_focus != event.surface);
     try testing.expectEqual(@as(usize, 0), f.display.input.buttons.count());
     try testing.expectEqual(@as(i64, 0), f.display.input.axis_units);
 }
 
-fn expectButton(f: *Fixture, surface: *native.Surface, pressed: bool, x: f64, y: f64) !void {
+fn expectButton(f: *Fixture, surface: *surface_api.Surface, pressed: bool, x: f64, y: f64) !void {
     const button = (try nextInput(f, surface, .button)).value.button;
     try testing.expectEqual(@as(u32, 272), button.code);
     try testing.expectEqual(pressed, button.pressed);
     try testing.expectEqual(Input.Point{ .x = x, .y = y }, button.at);
 }
 
-fn expectEmptyIme(f: *Fixture, surface: *native.Surface, matched: bool) !void {
+fn expectEmptyIme(f: *Fixture, surface: *surface_api.Surface, matched: bool) !void {
     const batch = (try nextInput(f, surface, .ime)).value.ime;
     try testing.expectEqual(matched, batch.serial_matches);
     try testing.expectEqualStrings("", batch.preedit.slice());
@@ -742,7 +742,7 @@ fn expectEmptyIme(f: *Fixture, surface: *native.Surface, matched: bool) !void {
     try testing.expectEqual(matched, f.display.input.ime_can_update);
 }
 
-test "native keyboard owns seat0, inherited keys, keymap and compositor modifier facts" {
+test "keyboard owns seat0, inherited keys, keymap and compositor modifier facts" {
     var f = try Fixture.open();
     defer f.close();
     try f.global(19, "wl_seat", 8);
@@ -756,8 +756,8 @@ test "native keyboard owns seat0, inherited keys, keymap and compositor modifier
     const other_seat = f.display.input.seats[0].?.object.id;
     try testing.expectEqual(@as(usize, 0), try devices.count(other_seat, 0));
     try testing.expectEqual(@as(usize, 0), try devices.count(other_seat, 1));
-    const picker = try native.Surface.create(f.display, .picker, size, null);
-    const banner = try native.Surface.create(f.display, .notification, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
     const opened = try f.take();
     try expectInitialCommit(&opened, picker);
     try expectInitialCommit(&opened, banner);
@@ -818,12 +818,12 @@ test "native keyboard owns seat0, inherited keys, keymap and compositor modifier
     try banner.destroy();
 }
 
-test "native pointer preserves logical coordinates, matched release and scroll frames" {
+test "pointer preserves logical coordinates, matched release and scroll frames" {
     var f = try Fixture.openWith(.{ .fractional = true, .viewport = true });
     defer f.close();
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
-    const banner = try native.Surface.create(f.display, .notification, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
     const opened = try f.take();
     try expectInitialCommit(&opened, picker);
     try expectInitialCommit(&opened, banner);
@@ -875,16 +875,16 @@ test "truncated keymap fails before keymap parsing" {
     var f = try Fixture.open();
     defer f.close();
     try localInput(&f);
-    try testing.expectError(error.NativeKeymapTruncated, keymapEvent(&f, input_keymap, input_keymap.len + 1));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectError(error.KeymapTruncated, keymapEvent(&f, input_keymap, input_keymap.len + 1));
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
     try testing.expect(f.display.input.state == null);
 }
 
-test "bounded native input queue refuses overflow instead of dropping a release" {
+test "bounded Wayland input queue refuses overflow instead of dropping a release" {
     var f = try Fixture.open();
     defer f.close();
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     try pointerEnter(&f, picker, 1, 1);
     for (0..Input.max_events * 2) |i| try f.event(f.display.input.pointer.?.id, &wl.Pointer.interface, 2, &.{ .{ .uint = 1 }, .{ .fixed = .fromInt(@intCast(i)) }, .{ .fixed = .fromInt(3) } });
@@ -892,14 +892,14 @@ test "bounded native input queue refuses overflow instead of dropping a release"
     try expectPointerEnter(&f, picker, 1, 1);
     try testing.expectEqual(@as(f64, Input.max_events * 2 - 1), (try nextInput(&f, picker, .motion)).value.motion.x);
     for (0..Input.max_events) |i| try buttonEvent(&f, i % 2 == 0);
-    try testing.expectError(error.NativeInputOverflow, buttonEvent(&f, true));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectError(error.InputOverflow, buttonEvent(&f, true));
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
     try testing.expectEqual(Input.max_events, f.display.input.count);
     for (0..Input.max_events) |index| {
         try expectButton(&f, picker, index % 2 == 0, Input.max_events * 2 - 1, 3);
     }
     try testing.expect(f.display.input.pop() == null);
-    try testing.expectError(error.NativeConnectionFailed, picker.destroy());
+    try testing.expectError(error.WaylandConnectionFailed, picker.destroy());
     try testing.expectEqual(@as(u8, 0), f.display.surfaces);
 }
 
@@ -907,7 +907,7 @@ test "repeat follows one monotonic deadline, current modifiers and focus cancell
     var f = try Fixture.open();
     defer f.close();
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     try keymapEvent(&f, input_keymap, input_keymap.len);
     try f.event(f.display.input.keyboard.?.id, &wl.Keyboard.interface, 5, &.{ .{ .int = 25 }, .{ .int = 400 } });
@@ -966,8 +966,8 @@ test "compose preparation waits for editable keyboard focus" {
     try f.display.input.rememberComposeLocale(testing.allocator, &env);
     try testing.expectEqualStrings("C.UTF-8", f.display.input.compose_locale.?);
     try localInput(&f);
-    const banner = try native.Surface.create(f.display, .notification, size, null);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     const opened = try f.take();
     try expectInitialCommit(&opened, picker);
     try expectInitialCommit(&opened, banner);
@@ -985,7 +985,7 @@ test "local compose produces one UTF8 result and cancels on leave" {
     var f = try Fixture.open();
     defer f.close();
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     try keymapEvent(&f, input_keymap, input_keymap.len);
     const context = xkb.xkb_context_new(xkb.XKB_CONTEXT_NO_FLAGS) orelse return error.ComposeFixture;
@@ -1035,7 +1035,7 @@ test "cursor shape uses enter serial; immutable SHM fallback retains one buffer"
     var f = try Fixture.open();
     defer f.close();
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     try pointerEnter(&f, picker, 5, 6);
     try expectPointerEnter(&f, picker, 5, 6);
@@ -1083,8 +1083,8 @@ test "IME batches apply only on done and do not suppress forwarded keys" {
     defer f.close();
     try f.global(21, "zwp_text_input_manager_v3", 1);
     try localInput(&f);
-    var picker: ?*native.Surface = try native.Surface.create(f.display, .picker, size, null);
-    const banner = try native.Surface.create(f.display, .notification, size, null);
+    var picker: ?*surface_api.Surface = try surface_api.Surface.create(f.display, .picker, size, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
     const opened = try f.take();
     try expectInitialCommit(&opened, picker.?);
     try expectInitialCommit(&opened, banner);
@@ -1144,24 +1144,24 @@ test "IME rejects a preedit cursor in the middle of a UTF8 code point" {
     defer f.close();
     try localInput(&f);
     try f.global(21, "zwp_text_input_manager_v3", 1);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     const object = f.display.input.ime_object.?.id;
     try f.event(object, &zwp.TextInputV3.interface, 0, &.{.{ .object = picker.surface.?.id }});
-    try testing.expectError(error.NativeImeCursor, f.event(object, &zwp.TextInputV3.interface, 2, &.{ .{ .string = "é" }, .{ .int = 1 }, .{ .int = 1 } }));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
-    try testing.expectError(error.NativeConnectionFailed, picker.destroy());
+    try testing.expectError(error.ImeCursor, f.event(object, &zwp.TextInputV3.interface, 2, &.{ .{ .string = "é" }, .{ .int = 1 }, .{ .int = 1 } }));
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
+    try testing.expectError(error.WaylandConnectionFailed, picker.destroy());
     try testing.expectEqual(@as(u8, 0), f.display.surfaces);
 }
 
-// The opt-in integration test renders actual native CPU pixels, then witnesses
+// The opt-in integration test renders actual CPU pixels, then witnesses
 // their composition through a private real Wayland compositor. No synthetic
 // injected toolkit events, wall-clock-dependent sleeps, or product runtime replacement.
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
 const CpuPaint = struct {
     rgb: [3]u8,
-    fn draw(self: CpuPaint, frame: native.Frame) !void {
+    fn draw(self: CpuPaint, frame: surface_api.Frame) !void {
         const target = try render.Target.init(frame.pixels, .{
             .width_px = frame.extent.width,
             .height_px = frame.extent.height,
@@ -1174,38 +1174,38 @@ const CpuPaint = struct {
             .max_total_texture_bytes = 16 * 1024 * 1024,
         } });
         defer renderer.deinit();
-        const font_pixels = try native.scaledPixels(16, frame.scale_120);
+        const font_pixels = try surface_api.scaledPixels(16, frame.scale_120);
         const text = try Painter.init(testing.allocator, renderer, .{ .font_size = @intCast(font_pixels) });
         defer text.deinit();
         const drawing = try renderer.begin(target, null);
         errdefer drawing.abort() catch |err| std.log.err("fixture frame abort: {t}", .{err});
         try drawing.clear(.{ .red = self.rgb[0], .green = self.rgb[1], .blue = self.rgb[2] });
-        try text.draw(try drawing.canvas(), "Wayspot native surface", .{ .red = 235, .green = 235, .blue = 240 }, @floatFromInt(try native.scaledPixels(20, frame.scale_120)), @floatFromInt(try native.scaledPixels(12, frame.scale_120)));
+        try text.draw(try drawing.canvas(), "Wayspot surface_api surface", .{ .red = 235, .green = 235, .blue = 240 }, @floatFromInt(try surface_api.scaledPixels(20, frame.scale_120)), @floatFromInt(try surface_api.scaledPixels(12, frame.scale_120)));
         try drawing.end();
     }
 };
 
-fn readBefore(display: *native.Display, start: std.Io.Timestamp) !void {
+fn readBefore(display: *surface_api.Display, start: std.Io.Timestamp) !void {
     const elapsed = start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds();
-    if (elapsed >= 3000) return error.NativeFixtureDeadline;
+    if (elapsed >= 3000) return error.FixtureDeadline;
     var fds = [_]linux.pollfd{.{ .fd = display.fd(), .events = linux.POLL.IN, .revents = 0 }};
     const rc = linux.poll(&fds, fds.len, @intCast(3000 - elapsed));
-    if (linux.errno(rc) != .SUCCESS or rc != 1) return error.NativeFixtureDeadline;
+    if (linux.errno(rc) != .SUCCESS or rc != 1) return error.FixtureDeadline;
     try display.readReady();
 }
 
-fn drawBefore(display: *native.Display, surface: *native.Surface, rgb: [3]u8) !void {
+fn drawBefore(display: *surface_api.Display, surface: *surface_api.Surface, rgb: [3]u8) !void {
     const start = std.Io.Clock.awake.now(testing.io);
     while (true) {
         switch (try surface.draw(CpuPaint{ .rgb = rgb }, CpuPaint.draw)) {
             .presented => return,
             .not_configured, .frame_pending, .buffers_busy => try readBefore(display, start),
-            else => return error.NativeFixtureDraw,
+            else => return error.FixtureDraw,
         }
     }
 }
 
-fn barrier(display: *native.Display) !void {
+fn barrier(display: *surface_api.Display) !void {
     try display.requestSync();
     const start = std.Io.Clock.awake.now(testing.io);
     while (display.sync_pending) try readBefore(display, start);
@@ -1230,26 +1230,26 @@ fn expectOutputPixels(env: *const std.process.Environ.Map, output: ?[]const u8, 
         });
         defer testing.allocator.free(result.stdout);
         defer testing.allocator.free(result.stderr);
-        if (result.term != .exited or result.term.exited != 0) return error.NativeFixtureCapture;
-        const offset = (std.mem.indexOf(u8, result.stdout[0..@min(result.stdout.len, 150)], "\n255\n") orelse return error.NativeFixtureCapture) + 5;
+        if (result.term != .exited or result.term.exited != 0) return error.FixtureCapture;
+        const offset = (std.mem.indexOf(u8, result.stdout[0..@min(result.stdout.len, 150)], "\n255\n") orelse return error.FixtureCapture) + 5;
         var fields = std.mem.tokenizeAny(u8, result.stdout[0..offset], " \r\n\t");
-        if (!std.mem.eql(u8, fields.next() orelse "", "P6")) return error.NativeFixtureCapture;
+        if (!std.mem.eql(u8, fields.next() orelse "", "P6")) return error.FixtureCapture;
         const width = try std.fmt.parseInt(usize, fields.next() orelse "", 10);
         const height = try std.fmt.parseInt(usize, fields.next() orelse "", 10);
-        if (width != try native.scaledPixels(1280, scale) or height != try native.scaledPixels(720, scale) or result.stdout.len - offset != width * height * 3) return error.NativeFixtureSize;
+        if (width != try surface_api.scaledPixels(1280, scale) or height != try surface_api.scaledPixels(720, scale) or result.stdout.len - offset != width * height * 3) return error.FixtureSize;
         const pixels = result.stdout[offset..];
-        const center_at = (try native.scaledPixels(360, scale) * width + try native.scaledPixels(640, scale)) * 3;
-        const corner_at = (try native.scaledPixels(36, scale) * width + try native.scaledPixels(1240, scale)) * 3;
+        const center_at = (try surface_api.scaledPixels(360, scale) * width + try surface_api.scaledPixels(640, scale)) * 3;
+        const corner_at = (try surface_api.scaledPixels(36, scale) * width + try surface_api.scaledPixels(1240, scale)) * 3;
         if (!std.mem.eql(u8, pixels[center_at..][0..3], &center) or !std.mem.eql(u8, pixels[corner_at..][0..3], &corner)) continue;
         if (text_expected) {
             // The logical picker remains 720x520, regardless of the physical
             // buffer density. Check inside and outside its top-left boundary.
-            const inside = (try native.scaledPixels(105, scale) * width + try native.scaledPixels(285, scale)) * 3;
-            const outside = (try native.scaledPixels(95, scale) * width + try native.scaledPixels(275, scale)) * 3;
+            const inside = (try surface_api.scaledPixels(105, scale) * width + try surface_api.scaledPixels(285, scale)) * 3;
+            const outside = (try surface_api.scaledPixels(95, scale) * width + try surface_api.scaledPixels(275, scale)) * 3;
             if (!std.mem.eql(u8, pixels[inside..][0..3], &center) or !std.mem.eql(u8, pixels[outside..][0..3], &.{ 0, 0, 0 })) continue;
             var bright = false;
-            for (try native.scaledPixels(112, scale)..try native.scaledPixels(140, scale)) |y| {
-                for (try native.scaledPixels(300, scale)..try native.scaledPixels(520, scale)) |x| {
+            for (try surface_api.scaledPixels(112, scale)..try surface_api.scaledPixels(140, scale)) |y| {
+                for (try surface_api.scaledPixels(300, scale)..try surface_api.scaledPixels(520, scale)) |x| {
                     const rgb = pixels[(y * width + x) * 3 ..][0..3];
                     if (rgb[0] > 200 and rgb[1] > 200 and rgb[2] > 200) bright = true;
                 }
@@ -1258,7 +1258,7 @@ fn expectOutputPixels(env: *const std.process.Environ.Map, output: ?[]const u8, 
         }
         return;
     }
-    return error.NativeFixturePixels;
+    return error.FixturePixels;
 }
 
 fn privateEnvironment() !?std.process.Environ.Map {
@@ -1273,7 +1273,7 @@ fn privateEnvironment() !?std.process.Environ.Map {
     return env;
 }
 
-test "private real native layers draw CPU pixels and retire independently" {
+test "private real layers draw CPU pixels and retire independently" {
     if (getenv("WAYSPOT_NATIVE_MIXED_TEST") != null or getenv("WAYSPOT_NATIVE_INPUT_TEST") != null) return;
     var env = (try privateEnvironment()) orelse return;
     defer env.deinit();
@@ -1283,16 +1283,16 @@ test "private real native layers draw CPU pixels and retire independently" {
     const red = [3]u8{ 130, 30, 60 };
     try expectPixels(&env, black, black, false);
     for (0..3) |_| {
-        const display = try native.Display.open(testing.allocator, testing.io, &env);
+        const display = try surface_api.Display.open(testing.allocator, testing.io, &env);
         defer {
             retireRemainingSurfaces(display);
             display.destroy();
         }
         const start = std.Io.Clock.awake.now(testing.io);
         while (display.status() == .discovering) try readBefore(display, start);
-        try testing.expectEqual(native.Display.Status.ready, display.status());
-        const picker = try native.Surface.create(display, .picker, .{ .width = 720, .height = 520 }, null);
-        const banner = try native.Surface.create(display, .notification, .{ .width = 420, .height = 120 }, null);
+        try testing.expectEqual(surface_api.Display.Status.ready, display.status());
+        const picker = try surface_api.Surface.create(display, .picker, .{ .width = 720, .height = 520 }, null);
+        const banner = try surface_api.Surface.create(display, .notification, .{ .width = 420, .height = 120 }, null);
         try drawBefore(display, picker, green);
         try drawBefore(display, banner, red);
         try expectPixels(&env, green, red, true);
@@ -1312,10 +1312,10 @@ test "private real native layers draw CPU pixels and retire independently" {
 }
 
 fn cliJson(env: *const std.process.Environ.Map, args: []const []const u8) !std.json.Parsed(std.json.Value) {
-    const cli = std.mem.span(getenv("WAYSPOT_NATIVE_CLI") orelse return error.NativeFixtureCliMissing);
-    if (!std.fs.path.isAbsolute(cli) or std.mem.startsWith(u8, cli, "/usr/local/bin/")) return error.NativeFixtureCliInvalid;
+    const cli = std.mem.span(getenv("WAYSPOT_NATIVE_CLI") orelse return error.FixtureCliMissing);
+    if (!std.fs.path.isAbsolute(cli) or std.mem.startsWith(u8, cli, "/usr/local/bin/")) return error.FixtureCliInvalid;
     var argv: [5][]const u8 = undefined;
-    if (args.len >= argv.len) return error.NativeFixtureCliInvalid;
+    if (args.len >= argv.len) return error.FixtureCliInvalid;
     argv[0] = cli;
     @memcpy(argv[1..][0..args.len], args);
     const result = try std.process.run(testing.allocator, testing.io, .{
@@ -1329,11 +1329,11 @@ fn cliJson(env: *const std.process.Environ.Map, args: []const []const u8) !std.j
     defer testing.allocator.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
         std.debug.print("private display command failed: {s}\n", .{result.stderr});
-        return error.NativeFixtureCliFailed;
+        return error.FixtureCliFailed;
     }
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, result.stdout, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
-    if (!parsed.value.object.get("ok").?.bool) return error.NativeFixtureCliFailed;
+    if (!parsed.value.object.get("ok").?.bool) return error.FixtureCliFailed;
     return parsed;
 }
 
@@ -1368,7 +1368,7 @@ fn changeScale(env: *const std.process.Environ.Map, numerator: u32) !void {
         const scale = if (right) numerator else 120;
         head.* = .{
             .id = @intCast(monitor.object.get("id").?.integer),
-            .custom_mode = .{ .width = try native.scaledPixels(1280, scale), .height = try native.scaledPixels(720, scale) },
+            .custom_mode = .{ .width = try surface_api.scaledPixels(1280, scale), .height = try surface_api.scaledPixels(720, scale) },
             .scale = @as(f64, @floatFromInt(scale)) / 120.0,
             .at = .{ .x = if (right) 1280 else 0 },
         };
@@ -1380,13 +1380,13 @@ fn changeScale(env: *const std.process.Environ.Map, numerator: u32) !void {
         .heads = heads,
     }, .{});
     defer testing.allocator.free(payload);
-    const path = try std.fs.path.join(testing.allocator, &.{ env.get("XDG_RUNTIME_DIR").?, "native-scale.json" });
+    const path = try std.fs.path.join(testing.allocator, &.{ env.get("XDG_RUNTIME_DIR").?, "surface_api-scale.json" });
     defer testing.allocator.free(path);
     const dir = std.Io.Dir.cwd();
     const file = try dir.createFile(testing.io, path, .{ .exclusive = true });
     errdefer dir.deleteFile(testing.io, path) catch |err| {
         if (err != error.FileNotFound)
-            std.log.err("native scale fixture cleanup: {s}", .{@errorName(err)});
+            std.log.err("surface_api scale fixture cleanup: {s}", .{@errorName(err)});
     };
     {
         defer file.close(testing.io);
@@ -1398,7 +1398,7 @@ fn changeScale(env: *const std.process.Environ.Map, numerator: u32) !void {
     try dir.deleteFile(testing.io, path);
 }
 
-fn settleScale(display: *native.Display, surface: *native.Surface, rgb: [3]u8, expected: u32) !void {
+fn settleScale(display: *surface_api.Display, surface: *surface_api.Surface, rgb: [3]u8, expected: u32) !void {
     const start = std.Io.Clock.awake.now(testing.io);
     while (surface.fractional_preferred != expected) try readBefore(display, start);
     if (surface.dirty) try drawBefore(display, surface, rgb);
@@ -1411,7 +1411,7 @@ fn settleScale(display: *native.Display, surface: *native.Surface, rgb: [3]u8, e
         if (!buffer.stale and buffer.width == pixels.width and buffer.height == pixels.height) matching = true;
     }
     try testing.expect(matching);
-    try testing.expect(surface.pool.?.count() <= native.max_buffers);
+    try testing.expect(surface.pool.?.count() <= surface_api.max_buffers);
     std.debug.print("NATIVE_SCALE_FRAME {s} {d}/120 logical={d}x{d} pixels={d}x{d}\n", .{ @tagName(surface.role), expected, surface.requested.width, surface.requested.height, pixels.width, pixels.height });
 }
 
@@ -1422,24 +1422,24 @@ test "private mixed density layers keep their roles through real output scale ch
     const black = [3]u8{ 0, 0, 0 };
     const green = [3]u8{ 20, 110, 60 };
     const red = [3]u8{ 130, 30, 60 };
-    const display = try native.Display.open(testing.allocator, testing.io, &env);
+    const display = try surface_api.Display.open(testing.allocator, testing.io, &env);
     defer {
         retireRemainingSurfaces(display);
         display.destroy();
     }
     const start = std.Io.Clock.awake.now(testing.io);
     while (display.status() == .discovering) try readBefore(display, start);
-    try testing.expectEqual(native.Display.Status.ready, display.status());
+    try testing.expectEqual(surface_api.Display.Status.ready, display.status());
     // Registry discovery and output property delivery are separate fences.
     try barrier(display);
     var left: ?wl.Output = null;
     var right: ?wl.Output = null;
     for (display.outputs) |slot| {
         const output = slot orelse continue;
-        if (output.scale == 120 and left == null) left = output.object else if (output.scale == 240 and right == null) right = output.object else return error.NativeFixtureOutputs;
+        if (output.scale == 120 and left == null) left = output.object else if (output.scale == 240 and right == null) right = output.object else return error.FixtureOutputs;
     }
-    const picker = try native.Surface.create(display, .picker, .{ .width = 720, .height = 520 }, right orelse return error.NativeFixtureOutputs);
-    const banner = try native.Surface.create(display, .notification, .{ .width = 420, .height = 120 }, left orelse return error.NativeFixtureOutputs);
+    const picker = try surface_api.Surface.create(display, .picker, .{ .width = 720, .height = 520 }, right orelse return error.FixtureOutputs);
+    const banner = try surface_api.Surface.create(display, .notification, .{ .width = 420, .height = 120 }, left orelse return error.FixtureOutputs);
     try drawBefore(display, picker, green);
     try drawBefore(display, banner, red);
     try settleScale(display, picker, green, 180);
@@ -1468,10 +1468,10 @@ test "private mixed density layers keep their roles through real output scale ch
     try barrier(display);
     try expectOutputPixels(&env, "HEADLESS-2", 120, black, black, false);
     try testing.expectEqual(@as(u8, 0), display.surfaces);
-    std.debug.print("NATIVE_SCALE_LIVE_PASS mixed density, four live scale transitions, stable role identity, native raster pixels and independent retirement\n", .{});
+    std.debug.print("NATIVE_SCALE_LIVE_PASS mixed density, four live scale transitions, stable role identity, CPU raster pixels and independent retirement\n", .{});
 }
 
-fn awaitInput(display: *native.Display, surface: wire.ObjectId, tag: std.meta.Tag(@FieldType(Input.Event, "value"))) !Input.Event {
+fn awaitInput(display: *surface_api.Display, surface: wire.ObjectId, tag: std.meta.Tag(@FieldType(Input.Event, "value"))) !Input.Event {
     const start = std.Io.Clock.awake.now(testing.io);
     while (true) {
         while (display.input.pop()) |event| {
@@ -1497,13 +1497,13 @@ fn expectCursorPixels(env: *const std.process.Environ.Map, enabled: bool) !void 
         });
         defer testing.allocator.free(result.stdout);
         defer testing.allocator.free(result.stderr);
-        if (result.term != .exited or result.term.exited != 0) return error.NativeFixtureCapture;
-        const offset = (std.mem.indexOf(u8, result.stdout[0..@min(result.stdout.len, 150)], "\n255\n") orelse return error.NativeFixtureCapture) + 5;
+        if (result.term != .exited or result.term.exited != 0) return error.FixtureCapture;
+        const offset = (std.mem.indexOf(u8, result.stdout[0..@min(result.stdout.len, 150)], "\n255\n") orelse return error.FixtureCapture) + 5;
         var fields = std.mem.tokenizeAny(u8, result.stdout[0..offset], " \r\n\t");
         try testing.expectEqualStrings("P6", fields.next() orelse "");
         const width = try std.fmt.parseInt(usize, fields.next() orelse "", 10);
         const height = try std.fmt.parseInt(usize, fields.next() orelse "", 10);
-        if (width != 2240 or height != 1260 or result.stdout.len - offset != width * height * 3) return error.NativeFixtureSize;
+        if (width != 2240 or height != 1260 or result.stdout.len - offset != width * height * 3) return error.FixtureSize;
         const pixels = result.stdout[offset..];
         var white: usize = 0;
         var dark: usize = 0;
@@ -1518,32 +1518,32 @@ fn expectCursorPixels(env: *const std.process.Environ.Map, enabled: bool) !void 
         }
         if (if (enabled) white >= 10 and dark >= 10 else changed == 0) return;
     }
-    return error.NativeCursorPixels;
+    return error.CursorPixels;
 }
 
-test "private actual Wayland keyboard and pointer reach the native fractional picker" {
+test "private actual Wayland keyboard and pointer reach the fractional picker" {
     if (getenv("WAYSPOT_NATIVE_INPUT_TEST") == null) return;
     var env = (try privateEnvironment()) orelse return error.PrivateRuntimeRequired;
     defer env.deinit();
-    const actor_path = std.mem.span(getenv("WAYSPOT_NATIVE_ACTOR") orelse return error.NativeFixtureActorMissing);
-    if (!std.fs.path.isAbsolute(actor_path) or std.mem.startsWith(u8, actor_path, "/usr/local/bin/") or !std.mem.eql(u8, std.fs.path.basename(actor_path), "snowman-sim-client")) return error.NativeFixtureActorInvalid;
+    const actor_path = std.mem.span(getenv("WAYSPOT_NATIVE_ACTOR") orelse return error.FixtureActorMissing);
+    if (!std.fs.path.isAbsolute(actor_path) or std.mem.startsWith(u8, actor_path, "/usr/local/bin/") or !std.mem.eql(u8, std.fs.path.basename(actor_path), "snowman-sim-client")) return error.FixtureActorInvalid;
     var actor = try std.process.spawn(testing.io, .{ .argv = &.{ actor_path, "red", "ff0000" }, .environ_map = &env, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
     defer actor.kill(testing.io);
     try actor.stdin.?.writeStreamingAll(testing.io, "input\n");
-    const display = try native.Display.open(testing.allocator, testing.io, &env);
+    const display = try surface_api.Display.open(testing.allocator, testing.io, &env);
     defer {
         retireRemainingSurfaces(display);
         display.destroy();
     }
     const start = std.Io.Clock.awake.now(testing.io);
     while (display.status() == .discovering or display.input.pointer == null or display.input.state == null) try readBefore(display, start);
-    try testing.expectEqual(native.Display.Status.ready, display.status());
+    try testing.expectEqual(surface_api.Display.Status.ready, display.status());
     var seat_count: usize = 0;
     for (display.input.seats) |seat| if (seat != null) {
         seat_count += 1;
     };
     try testing.expectEqual(@as(usize, 2), seat_count);
-    const picker = try native.Surface.create(display, .picker, .{ .width = 720, .height = 520 }, null);
+    const picker = try surface_api.Surface.create(display, .picker, .{ .width = 720, .height = 520 }, null);
     const id = picker.surface.?.id;
     try drawBefore(display, picker, .{ 20, 110, 60 });
     try settleScale(display, picker, .{ 20, 110, 60 }, 210);
@@ -1614,7 +1614,7 @@ test "IME surrounding context is committed once and waits for a matching done" {
     defer f.close();
     try f.global(21, "zwp_text_input_manager_v3", 1);
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     const object = f.display.input.ime_object.?.id;
     const rect: [4]i32 = .{ 20, 52, 1, 20 };
@@ -1641,12 +1641,12 @@ test "IME surrounding context is committed once and waits for a matching done" {
     try picker.destroy();
 }
 
-test "shared native display drains each role without discarding sibling input" {
+test "shared Wayland display drains each role without discarding sibling input" {
     var f = try Fixture.open();
     defer f.close();
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
-    const banner = try native.Surface.create(f.display, .notification, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
     const opened = try f.take();
     try expectInitialCommit(&opened, picker);
     try expectInitialCommit(&opened, banner);
@@ -1693,7 +1693,7 @@ test "Hyprland selects its named seat even when seat0 is advertised first" {
     try testing.expectEqual(seat.id, f.display.input.selected.?.id);
     try testing.expect(f.display.input.pointer != null and f.display.input.keyboard != null);
     try expectSeatDevices(&f, seat, &(try f.take()));
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     try keymapEvent(&f, input_keymap, input_keymap.len);
     try keyboardEnter(&f, picker, &.{});
@@ -1707,10 +1707,10 @@ test "Hyprland selects its named seat even when seat0 is advertised first" {
     try picker.destroy();
 }
 
-test "native picker and banner roles reserve no tile space on the wire" {
+test "picker and banner roles reserve no tile space on the wire" {
     var f = try Fixture.open();
     defer f.close();
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     const p = try f.take();
     try expectInitialCommit(&p, picker);
     const manager = f.display.manager.?.id;
@@ -1720,7 +1720,7 @@ test "native picker and banner roles reserve no tile space on the wire" {
     try testing.expectEqual(std.math.maxInt(u32), try p.firstWord(pl, 2)); // zone -1
     try testing.expectEqual(@as(u32, 1), try p.firstWord(pl, 4)); // exclusive keyboard
     try testing.expectEqual(@as(usize, 0), try p.count(pl, 3));
-    const banner = try native.Surface.create(f.display, .notification, size, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
     const b = try f.take();
     try expectInitialCommit(&b, banner);
     const bl = banner.layer.?.id;
@@ -1737,29 +1737,29 @@ test "native picker and banner roles reserve no tile space on the wire" {
 test "actual shared display lease survives sibling retirement and rejects failed acquisition" {
     const Owner = @import("owner.zig");
     var cold: Owner = .{};
-    try testing.expectError(error.NativeDisplayEnvironment, cold.acquireNative(testing.allocator, testing.io));
-    try testing.expect(cold.native == null and cold.native_users == 0 and cold.nativeFd() == -1);
+    try testing.expectError(error.WaylandDisplayEnvironment, cold.acquireTransient(testing.allocator, testing.io));
+    try testing.expect(cold.connection == null and cold.transient_leases == 0 and cold.displayFd() == -1);
     var f = try Fixture.open();
     // Transfer the ready fixture display to the real lease owner.
     defer f.closeServer();
-    var owner: Owner = .{ .native = f.display, .native_users = 1 };
+    var owner: Owner = .{ .connection = f.display, .transient_leases = 1 };
     defer {
-        if (owner.native) |display| retireRemainingSurfaces(display);
-        while (owner.native_users > 0) owner.releaseNative();
+        if (owner.connection) |display| retireRemainingSurfaces(display);
+        while (owner.transient_leases > 0) owner.releaseTransient();
     }
-    var picker: ?*native.Surface = try native.Surface.create(f.display, .picker, size, null);
-    const same = try owner.acquireNative(testing.allocator, testing.io);
-    try testing.expect(same == f.display and owner.native_users == 2);
-    try testing.expectError(error.NativeLeaseLimit, owner.acquireNative(testing.allocator, testing.io));
-    try testing.expectEqual(@as(u8, 2), owner.native_users);
-    try testing.expectEqual(same, owner.native.?);
+    var picker: ?*surface_api.Surface = try surface_api.Surface.create(f.display, .picker, size, null);
+    const same = try owner.acquireTransient(testing.allocator, testing.io);
+    try testing.expect(same == f.display and owner.transient_leases == 2);
+    try testing.expectError(error.TransientLeaseLimit, owner.acquireTransient(testing.allocator, testing.io));
+    try testing.expectEqual(@as(u8, 2), owner.transient_leases);
+    try testing.expectEqual(same, owner.connection.?);
 
     // A rejected partial role acquisition releases only its own lease.
-    try testing.expectError(error.NativeRoleAlreadyOwned, native.Surface.create(same, .picker, size, null));
-    owner.releaseNative();
-    try testing.expect(owner.native_users == 1 and owner.native == f.display);
-    try testing.expectEqual(same, try owner.acquireNative(testing.allocator, testing.io));
-    var banner: ?*native.Surface = try native.Surface.create(same, .notification, size, null);
+    try testing.expectError(error.WaylandRoleAlreadyOwned, surface_api.Surface.create(same, .picker, size, null));
+    owner.releaseTransient();
+    try testing.expect(owner.transient_leases == 1 and owner.connection == f.display);
+    try testing.expectEqual(same, try owner.acquireTransient(testing.allocator, testing.io));
+    var banner: ?*surface_api.Surface = try surface_api.Surface.create(same, .notification, size, null);
     const opened = try f.take();
     try expectInitialCommit(&opened, picker.?);
     try expectInitialCommit(&opened, banner.?);
@@ -1767,8 +1767,8 @@ test "actual shared display lease survives sibling retirement and rejects failed
     const retired = picker.?;
     picker = null;
     try retired.destroy();
-    owner.releaseNative();
-    try testing.expectEqual(@as(u8, 1), owner.native_users);
+    owner.releaseTransient();
+    try testing.expectEqual(@as(u8, 1), owner.transient_leases);
     var paint: Paint = .{};
     const displayed = try submitted(&f, banner.?, &paint);
     try testing.expectEqual(size.width, displayed.width);
@@ -1777,13 +1777,13 @@ test "actual shared display lease survives sibling retirement and rejects failed
     banner = null;
     try last.destroy();
     f.display.failed = true;
-    try testing.expectError(error.NativeConnectionFailed, owner.acquireNative(testing.allocator, testing.io));
-    try testing.expectEqual(@as(u8, 1), owner.native_users);
-    owner.releaseNative();
-    try testing.expect(owner.native == null and owner.nativeFd() == -1 and owner.native_users == 0);
+    try testing.expectError(error.WaylandConnectionFailed, owner.acquireTransient(testing.allocator, testing.io));
+    try testing.expectEqual(@as(u8, 1), owner.transient_leases);
+    owner.releaseTransient();
+    try testing.expect(owner.connection == null and owner.displayFd() == -1 and owner.transient_leases == 0);
 }
 
-test "selected native backend is CPU and draws exact pixels without a display" {
+test "selected backend is CPU and draws exact pixels without a display" {
     try testing.expectEqualSlices(render.Backend, &.{.cpu}, render.availableBackends());
     const limits: render.Limits = .{ .max_textures = 1, .max_texture_bytes = 64, .max_total_texture_bytes = 64 };
     try testing.expectError(error.BackendUnavailable, render.Renderer.init(testing.allocator, .{ .backend = .vulkan, .limits = limits }));
@@ -1798,7 +1798,7 @@ test "selected native backend is CPU and draws exact pixels without a display" {
     for (0..64) |i| try testing.expectEqual(@as(u32, 0x00141e28), std.mem.readInt(u32, bytes[i * 4 ..][0..4], endian));
 }
 
-test "native UI discovery wait has one deadline across interrupted poll" {
+test "Wattle UI discovery wait has one deadline across interrupted poll" {
     const Owner = @import("owner.zig");
     var fds: [2]i32 = undefined;
     try testing.expectEqual(
@@ -1812,38 +1812,38 @@ test "native UI discovery wait has one deadline across interrupted poll" {
         file.close(testing.io);
         return err;
     };
-    const display = try native.Display.adopt(testing.allocator, conn);
+    const display = try surface_api.Display.adopt(testing.allocator, conn);
     defer display.destroy();
     const started = std.Io.Clock.awake.now(testing.io).subDuration(.fromMilliseconds(1750));
-    try testing.expectError(error.NativeUiDeadline, Owner.readBefore(display, testing.io, started));
+    try testing.expectError(error.DisplayDeadline, Owner.readBefore(display, testing.io, started));
     try testing.expect(!display.failed);
 }
 
-test "duplicate output global cannot reserve a second native output slot" {
+test "duplicate output global cannot reserve a second output slot" {
     var f = try Fixture.openWith(.{ .outputs = 1 });
     defer f.close();
     const first = f.display.outputs[0].?.object;
-    try testing.expectError(error.NativeOutputDuplicate, f.global(6, "wl_output", 4));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectError(error.WaylandOutputDuplicate, f.global(6, "wl_output", 4));
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
     try testing.expectEqual(first, f.display.outputs[0].?.object);
     try testing.expect(f.display.outputs[1] == null);
 }
 
-test "recursive native paint refuses before borrowing another buffer" {
+test "recursive paint refuses before borrowing another buffer" {
     const Reentrant = struct {
-        surface: *native.Surface,
-        fn draw(self: *@This(), _: native.Frame) !void {
+        surface: *surface_api.Surface,
+        fn draw(self: *@This(), _: surface_api.Frame) !void {
             var nested: Paint = .{};
-            try testing.expectError(error.NativePaintInProgress, self.surface.draw(&nested, Paint.draw));
+            try testing.expectError(error.PaintInProgress, self.surface.draw(&nested, Paint.draw));
             try testing.expectEqual(@as(usize, 0), nested.calls);
-            try testing.expectError(error.NativePaintInProgress, self.surface.destroy());
+            try testing.expectError(error.PaintInProgress, self.surface.destroy());
             try testing.expect(self.surface.painting);
             try testing.expectEqual(@as(u8, 1), self.surface.display.surfaces);
         }
     };
     var f = try Fixture.open();
     defer f.close();
-    const surface = try native.Surface.create(f.display, .picker, size, null);
+    const surface = try surface_api.Surface.create(f.display, .picker, size, null);
     defer surface.destroy() catch |err| {
         std.log.warn("recursive paint fixture retirement: {s}", .{@errorName(err)});
     };
@@ -1851,7 +1851,7 @@ test "recursive native paint refuses before borrowing another buffer" {
     try testing.expect(initial.len > 0);
     try f.configure(surface, 1, size);
     var nested: Reentrant = .{ .surface = surface };
-    try testing.expectEqual(native.Draw.presented, try surface.draw(&nested, Reentrant.draw));
+    try testing.expectEqual(surface_api.Draw.presented, try surface.draw(&nested, Reentrant.draw));
     try testing.expectEqual(@as(usize, 1), surface.pool.?.count());
     try testing.expect(!surface.painting);
 }
@@ -1863,8 +1863,8 @@ test "duplicate seat global is refused before binding another input device" {
     const selected = f.display.input.selected.?;
     const keyboard = f.display.input.keyboard.?;
     const pointer = f.display.input.pointer.?;
-    try testing.expectError(error.NativeSeatDuplicate, f.global(20, "wl_seat", 8));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectError(error.WaylandSeatDuplicate, f.global(20, "wl_seat", 8));
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
     try testing.expectEqual(selected, f.display.input.selected.?);
     try testing.expectEqual(keyboard, f.display.input.keyboard.?);
     try testing.expectEqual(pointer, f.display.input.pointer.?);
@@ -1882,7 +1882,7 @@ test "cursor preparation refusal does not publish a partial fallback" {
     const shm = cursor.shm;
     cursor.shm = null;
     defer cursor.shm = shm;
-    try testing.expectError(error.NativeCursorShm, cursor.show(conn, pointer, 1));
+    try testing.expectError(error.CursorShm, cursor.show(conn, pointer, 1));
     try testing.expect(cursor.surface == null and cursor.pool == null);
     try f.display.flush();
     try testing.expectEqual(@as(usize, 0), (try f.take()).len);
@@ -1901,7 +1901,7 @@ test "cursor preparation refusal does not publish a partial fallback" {
     try f.display.flush();
     try testing.expectEqual(@as(usize, 0), (try f.take()).len);
 
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     defer picker.destroy() catch |err| {
         std.log.warn("cursor preparation fixture retirement: {s}", .{@errorName(err)});
     };
@@ -1943,22 +1943,22 @@ test "request capture refuses incomplete socket transcript" {
     try testing.expectError(error.FixtureRequestTruncated, f.take());
 }
 
-test "full native input queue refuses a release without replacing queued transitions" {
+test "full Wayland input queue refuses a release without replacing queued transitions" {
     var f = try Fixture.open();
     defer f.close();
     try localInput(&f);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
     try pointerEnter(&f, picker, 2, 3);
     for (0..Input.max_events - 1) |index| try buttonEvent(&f, index % 2 == 0);
     try testing.expectEqual(Input.max_events, f.display.input.count);
-    try testing.expectError(error.NativeInputOverflow, buttonEvent(&f, false));
-    try testing.expectEqual(native.Display.Status.failed, f.display.status());
+    try testing.expectError(error.InputOverflow, buttonEvent(&f, false));
+    try testing.expectEqual(surface_api.Display.Status.failed, f.display.status());
     try testing.expectEqual(Input.max_events, f.display.input.count);
     try expectPointerEnter(&f, picker, 2, 3);
     for (0..Input.max_events - 1) |index| try expectButton(&f, picker, index % 2 == 0, 2, 3);
     try testing.expect(f.display.input.pop() == null);
-    try testing.expectError(error.NativeConnectionFailed, picker.destroy());
+    try testing.expectError(error.WaylandConnectionFailed, picker.destroy());
     try testing.expectEqual(@as(u8, 0), f.display.surfaces);
 }
 
@@ -1968,8 +1968,8 @@ test "picker session invalid terminal action retires its lease and wake descript
     const allocator = testing.allocator;
     var f = try Fixture.open();
     defer f.closeServer();
-    var owner: Owner = .{ .native = f.display, .native_users = 1 };
-    defer owner.releaseNative();
+    var owner: Owner = .{ .connection = f.display, .transient_leases = 1 };
+    defer owner.releaseTransient();
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     const Action = @import("../picker/root.zig").Action;
@@ -2004,8 +2004,8 @@ test "picker session invalid terminal action retires its lease and wake descript
         try testing.expect(fd >= 0);
         const expected = if (action == .launch) error.ApplicationIndexInvalid else error.PickerActionNotTerminal;
         try testing.expectError(expected, session.finish(action));
-        try testing.expectEqual(@as(u8, 1), owner.native_users);
-        try testing.expectEqual(f.display, owner.native.?);
+        try testing.expectEqual(@as(u8, 1), owner.transient_leases);
+        try testing.expectEqual(f.display, owner.connection.?);
         try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
     }
 }
@@ -2022,18 +2022,18 @@ test "explicit panel slots are independent of each other and legacy graphical ro
     try testing.expectEqualStrings("LEFT", f.display.outputs[0].?.name());
     try testing.expectEqualStrings("RIGHT", f.display.outputs[1].?.name());
     try testing.expect(f.display.outputs[0].?.ready and f.display.outputs[1].?.ready);
-    try testing.expectError(error.NativeOutputRequired, native.Surface.create(f.display, .panel, size, null));
-    const a = try native.Surface.create(f.display, .panel, size, left);
+    try testing.expectError(error.WaylandOutputRequired, surface_api.Surface.create(f.display, .panel, size, null));
+    const a = try surface_api.Surface.create(f.display, .panel, size, left);
     try expectInitialCommit(&(try f.take()), a);
-    const b = try native.Surface.create(f.display, .panel, size, right);
+    const b = try surface_api.Surface.create(f.display, .panel, size, right);
     try expectInitialCommit(&(try f.take()), b);
-    const picker = try native.Surface.create(f.display, .picker, size, null);
+    const picker = try surface_api.Surface.create(f.display, .picker, size, null);
     try expectInitialCommit(&(try f.take()), picker);
-    const banner = try native.Surface.create(f.display, .notification, size, null);
+    const banner = try surface_api.Surface.create(f.display, .notification, size, null);
     try expectInitialCommit(&(try f.take()), banner);
     try testing.expect(a.slot != b.slot and a.slot >= 2 and b.slot >= 2);
     try testing.expectEqual(@as(u8, 4), f.display.surfaces);
-    try testing.expectError(error.NativeRoleAlreadyOwned, native.Surface.create(f.display, .panel, size, left));
+    try testing.expectError(error.WaylandRoleAlreadyOwned, surface_api.Surface.create(f.display, .panel, size, left));
     try f.configure(a, 1, size);
     try f.configure(b, 2, size);
     var paint: Paint = .{};
@@ -2053,7 +2053,7 @@ test "explicit panel slots are independent of each other and legacy graphical ro
     try testing.expect(f.display.occupied[bslot] == b);
     try f.frame(b);
     try f.release(retained.wl_buffer.id);
-    try testing.expectEqual(native.Draw.clean, try b.draw(&paint, Paint.draw));
+    try testing.expectEqual(surface_api.Draw.clean, try b.draw(&paint, Paint.draw));
     try b.destroy();
     try testing.expect((try f.take()).len > 0);
     try picker.destroy();
@@ -2062,26 +2062,26 @@ test "explicit panel slots are independent of each other and legacy graphical ro
     try testing.expectEqual(@as(u8, 0), f.display.surfaces);
 }
 
-test "panel registry lease is independent of two visible native role leases" {
+test "panel registry lease is independent of two visible surface role leases" {
     const Owner = @import("owner.zig");
     var f = try Fixture.open();
     defer f.closeServer();
-    var owner: Owner = .{ .native = f.display, .native_users = 1 };
+    var owner: Owner = .{ .connection = f.display, .transient_leases = 1 };
     defer {
-        if (owner.native) |display| retireRemainingSurfaces(display);
-        while (owner.native_users > 0) owner.releaseNative();
+        if (owner.connection) |display| retireRemainingSurfaces(display);
+        while (owner.transient_leases > 0) owner.releaseTransient();
         if (owner.panel_registry) owner.releasePanels();
     }
     try testing.expectEqual(f.display, try owner.acquirePanels(testing.allocator, testing.io));
     try testing.expectError(error.PanelRegistryAlreadyOwned, owner.acquirePanels(testing.allocator, testing.io));
-    try testing.expectEqual(f.display, try owner.acquireNative(testing.allocator, testing.io));
-    try testing.expectError(error.NativeLeaseLimit, owner.acquireNative(testing.allocator, testing.io));
-    owner.releaseNative();
-    owner.releaseNative();
-    try testing.expect(owner.panel_registry and owner.native_users == 0 and owner.native == f.display);
-    try testing.expectEqual(f.display, try owner.acquireNative(testing.allocator, testing.io));
+    try testing.expectEqual(f.display, try owner.acquireTransient(testing.allocator, testing.io));
+    try testing.expectError(error.TransientLeaseLimit, owner.acquireTransient(testing.allocator, testing.io));
+    owner.releaseTransient();
+    owner.releaseTransient();
+    try testing.expect(owner.panel_registry and owner.transient_leases == 0 and owner.connection == f.display);
+    try testing.expectEqual(f.display, try owner.acquireTransient(testing.allocator, testing.io));
     owner.releasePanels();
-    try testing.expect(!owner.panel_registry and owner.native_users == 1 and owner.native == f.display);
-    owner.releaseNative();
-    try testing.expect(owner.native == null and owner.nativeFd() == -1);
+    try testing.expect(!owner.panel_registry and owner.transient_leases == 1 and owner.connection == f.display);
+    owner.releaseTransient();
+    try testing.expect(owner.connection == null and owner.displayFd() == -1);
 }

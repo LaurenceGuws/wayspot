@@ -20,7 +20,7 @@ pub fn build(b: *Build) void {
     addDependencies(b, target, optimize, wattle, product, tests, tray);
 
     const Link = enum { auto, system, bundled };
-    const lua_link = b.option(Link, "lua-link", "auto: compatible native system else pinned bundled; system: require it; bundled: pinned source") orelse .auto;
+    const lua_link = b.option(Link, "lua-link", "auto: compatible host system else pinned bundled; system: require it; bundled: pinned source") orelse .auto;
     const lua = b.dependency("lua_mod", .{ .target = target, .optimize = optimize, .@"lua-link" = lua_link });
     product.addImport("lua_mod", lua.module("lua"));
     tests.addImport("lua_mod", lua.module("lua"));
@@ -52,7 +52,7 @@ pub fn build(b: *Build) void {
     });
     const test_step = b.step("test", "Run Wayspot tests");
     test_step.dependOn(&b.addRunArtifact(source_tests).step);
-    // Keep the exact selected native UI, renderer, icon and image tests.
+    // Keep the exact selected Wattle UI, renderer, icon and image tests.
     // Wattle's independent legacy comparison remains in its default graph.
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     test_step.dependOn(&canary.step);
@@ -61,16 +61,16 @@ pub fn build(b: *Build) void {
     cli_contract.addArtifactArg(executable);
     cli_contract.setCwd(b.path("."));
     test_step.dependOn(&cli_contract.step);
-    const native_completion = b.addSystemCommand(&.{ "python3", "-B", "tools/cli_test.py" });
-    native_completion.addArtifactArg(executable);
-    native_completion.addArg("--native");
-    native_completion.setCwd(b.path("."));
-    b.step("native-completion-test", "Qualify actual shell completion and application launch").dependOn(&native_completion.step);
+    const completion_test = b.addSystemCommand(&.{ "python3", "-B", "tools/cli_test.py" });
+    completion_test.addArtifactArg(executable);
+    completion_test.addArg("--native");
+    completion_test.setCwd(b.path("."));
+    b.step("native-completion-test", "Qualify actual shell completion and application launch").dependOn(&completion_test.step);
 
     addChecks(b, test_step);
 
     // The private compositor gates are opt-in. The canary is never a desktop service.
-    b.step("tray-canary", "Build the disposable native tray canary")
+    b.step("tray-canary", "Build the disposable tray canary")
         .dependOn(&b.addInstallArtifact(canary, .{}).step);
     addLiveTests(b, executable.getEmittedBin(), source_tests.getEmittedBin(), canary.getEmittedBin());
 }
@@ -98,11 +98,11 @@ fn addDependencies(
     dbus_translate.linkSystemLibrary("dbus-1", .{});
     const dbus_c = dbus_translate.createModule();
 
-    const native_wayland = b.dependency("wayland", .{ .target = target, .optimize = optimize });
+    const wayland_dep = b.dependency("wayland", .{ .target = target, .optimize = optimize });
     const layer_xml = b.path("protocols/wlr-layer-shell-unstable-v1.xml");
     const viewport_xml = b.path("protocols/viewporter.xml");
-    const xml = native_wayland.namedLazyPath("wayland-protocols");
-    const native_protocols = @import("wayland").addProtocols(b, native_wayland, .{
+    const xml = wayland_dep.namedLazyPath("wayland-protocols");
+    const protocols = @import("wayland").addProtocols(b, wayland_dep, .{
         .target = target,
         .optimize = optimize,
         .extra = &.{
@@ -115,16 +115,16 @@ fn addDependencies(
             xml.path(b, "staging/cursor-shape/cursor-shape-v1.xml"),
         },
     });
-    const native_present = @import("wayland").addPresent(b, native_wayland, native_protocols);
+    const present = @import("wayland").addPresent(b, wayland_dep, protocols);
 
-    // The tray canary needs the same native Wayland and D-Bus bindings,
+    // The tray canary needs the same Wayland and D-Bus bindings,
     // but none of the product's rendering, keyboard or wallpaper dependencies.
     for ([_]*Build.Module{ product, tests, tray }) |root| {
         root.linkSystemLibrary("dbus-1", .{});
         root.addImport("dbus_c", dbus_c);
-        root.addImport("wayland-client", native_wayland.module("client"));
-        root.addImport("wayland-protocols", native_protocols);
-        root.addImport("wayland-present", native_present);
+        root.addImport("wayland-client", wayland_dep.module("client"));
+        root.addImport("wayland-protocols", protocols);
+        root.addImport("wayland-present", present);
     }
 
     const sql = b.addTranslateC(.{
@@ -166,7 +166,7 @@ fn addDependencies(
             "wattle_ui_editor", "wattle_ui_grapheme_editor", "wattle_ui_composition",
             "wattle_text",      "wattle_text_visual",
         }) |name| root.addImport(name, wattle.module(name));
-        root.addImport("wayland-wire", native_wayland.module("protocol"));
+        root.addImport("wayland-wire", wayland_dep.module("protocol"));
         root.addImport("time_c", time_c);
         root.addImport("canberra_c", sound_c);
         root.linkSystemLibrary("libcanberra", .{});
@@ -195,7 +195,7 @@ fn addWallpaper(
     const viewport_code = waylandCode(b, viewport_xml, "viewporter");
     // Layer-shell's get_popup signature references xdg_popup_interface
     // even though wallpaper never invokes that request. Use the exact
-    // same pinned xdg-shell XML as the native bindings, not SDL symbols.
+    // same pinned xdg-shell XML as the bindings, not SDL symbols.
     const xdg_shell_code = waylandCode(b, xdg_shell_xml, "xdg-shell");
     const wayland_protocol_module = b.createModule(.{
         .target = target,
@@ -251,21 +251,21 @@ fn addChecks(b: *Build, test_step: *Build.Step) void {
 }
 
 fn addLiveTests(b: *Build, wayspot: Build.LazyPath, tests: Build.LazyPath, canary: Build.LazyPath) void {
-    const native = b.path("tools/native-surface-live.py");
+    const surface_fixture = b.path("tools/native-surface-live.py");
     const resident = b.path("tools/resident-live.py");
     const cli_picker = liveTest(b, "python3", b.path("tools/cli_picker_live.py"), wayspot);
     b.step("cli-picker-live", "Compare actual picker startup and resident command dispatch in a private session").dependOn(&cli_picker.step);
-    const surface = liveTest(b, "python3", native, tests);
-    b.step("native-surface-live", "Prove the native surface owner on an explicit private compositor").dependOn(&surface.step);
-    const scale = liveTest(b, "python3", native, tests);
+    const surface = liveTest(b, "python3", surface_fixture, tests);
+    b.step("native-surface-live", "Prove the Wayland surface owner on an explicit private compositor").dependOn(&surface.step);
+    const scale = liveTest(b, "python3", surface_fixture, tests);
     scale.addArg("--mixed");
     b.step("native-scale-live", "Prove real mixed-density layers and in-place scale changes").dependOn(&scale.step);
-    const input = liveTest(b, "python3", native, tests);
+    const input = liveTest(b, "python3", surface_fixture, tests);
     input.addArg("--input");
-    b.step("native-input-live", "Prove actual native keyboard and pointer events on a private seat").dependOn(&input.step);
+    b.step("native-input-live", "Prove actual Wayland keyboard and pointer events on a private seat").dependOn(&input.step);
 
     const wallpaper = liveTest(b, "bash", b.path("tools/wallpaper-live.sh"), wayspot);
-    b.step("wallpaper-live", "Prove Wayland-native wallpaper against explicit isolated compositor").dependOn(&wallpaper.step);
+    b.step("wallpaper-live", "Prove Wayland wallpaper against explicit isolated compositor").dependOn(&wallpaper.step);
     const shell = liveTest(b, "python3", b.path("tools/shell-live.py"), wayspot);
     b.step("shell-live", "Prove unified roles and fault containment on an explicit private compositor").dependOn(&shell.step);
     const combined = liveTest(b, "python3", resident, wayspot);
@@ -273,7 +273,7 @@ fn addLiveTests(b: *Build, wayspot: Build.LazyPath, tests: Build.LazyPath, canar
     const tray = liveTest(b, "python3", resident, wayspot);
     tray.addArg("--tray-canary");
     tray.addFileArg(canary);
-    b.step("tray-live", "Prove native tray and menu actions in an isolated session").dependOn(&tray.step);
+    b.step("tray-live", "Prove tray and menu actions in an isolated session").dependOn(&tray.step);
 }
 
 fn liveTest(b: *Build, interpreter: []const u8, script: Build.LazyPath, binary: Build.LazyPath) *Build.Step.Run {

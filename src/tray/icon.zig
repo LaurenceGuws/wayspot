@@ -48,7 +48,7 @@ pub const Context = struct {
     /// Resolve a StatusNotifier pixmap or named icon using the existing icon search.
     pub fn makeTrayTexture(self: Context, entry: *const tray.Entry) !?render.Texture {
         if (entry.pixels) |raw| {
-            // The host owns native numeric ARGB words, not RGBA byte
+            // The host owns numeric ARGB words, not RGBA byte
             // order. Preserve straight alpha without mutating its snapshot.
             if (entry.width == 0 or entry.height == 0 or entry.width > 128 or entry.height > 128 or raw.len != @as(usize, entry.width) * entry.height) return error.InvalidTrayPixels;
             const rgba = try self.allocator.alloc(u8, raw.len * 4);

@@ -129,7 +129,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     while (true) {
         const tick = now(init.io);
         if (notifications) |*service| {
-            const signaled = try service.nativeTurn(tick);
+            const signaled = try service.bannerTurn(tick);
             if (notification_ready or signaled or due(service.wake(), tick)) {
                 notification_ready = try service.tick(tick);
             }
@@ -211,7 +211,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         .tray = config.tray,
                         .tray_items = if (tray) |*service| service.count() else 0,
                         .video_users = 0, // Retained for resident/v1 clients.
-                        .native_ui_users = ui_owner.native_users,
+                        .native_ui_users = ui_owner.transient_leases,
                         .panel_registry = ui_owner.panel_registry,
                         .shell_panels = if (panel_host) |*host| host.count() else 0,
                         .shell_presentations = if (panel_host) |*host| host.presentations() else 0,
@@ -252,7 +252,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         const picker_more = pump(&current);
         if (notifications) |*service| {
             // Picker startup and focus fences can dispatch events for the banner.
-            if (try service.nativeTurn(now(init.io))) notification_ready = true;
+            if (try service.bannerTurn(now(init.io))) notification_ready = true;
         }
         var panel_summon = false;
         if (panel_host) |*host| {
@@ -274,7 +274,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 };
             }
         }
-        if (ui_owner.native) |display| if (display.failed) {
+        if (ui_owner.connection) |display| if (display.failed) {
             closePicker(&current, .dismiss);
             if (notifications) |*service| service.displayLost();
             retirePanels(&panel_host, &generation);
@@ -294,7 +294,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
-            .display = pollFd(ui_owner.nativeFd()),
+            .display = pollFd(ui_owner.displayFd()),
             .panel_clock = pollFd(if (panel_host) |*host| host.clockFd() else -1),
             .panel_desktop = pollFd(if (panel_host) |*host| host.desktopFd() else -1),
             .panel_menu = pollFd(if (panel_host) |*host| host.menuFd() else -1),
@@ -314,8 +314,8 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         notification_ready = notification_ready or fds.get(.notifications).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
-        ui_owner.readNative(fds.get(.display).revents) catch |err| {
-            std.log.warn("native UI display failed: {s}", .{@errorName(err)});
+        ui_owner.readDisplay(fds.get(.display).revents) catch |err| {
+            std.log.warn("Wayland display failed: {s}", .{@errorName(err)});
             closePicker(&current, .dismiss);
             if (notifications) |*service| service.displayLost();
             retirePanels(&panel_host, &generation);
@@ -344,7 +344,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
 }
 
 // A failed panel owner cannot execute callbacks again in this generation.
-// The picker and notification plans are independent native values.
+// The picker and notification plans are independent values.
 fn retirePanels(host: *?PanelHost, generation: *?Shell.Generation) void {
     if (host.*) |*active| active.deinit();
     host.* = null;
@@ -371,7 +371,7 @@ fn pollTurn(io: std.Io, fds: []posix.pollfd, timeout: ?u64) !?usize {
 fn pump(current: *?*Picker) bool {
     const session = current.* orelse return false;
     var batch: picker.Events = .{};
-    session.view.nativeEvents(&batch) catch |err| {
+    session.view.waylandEvents(&batch) catch |err| {
         std.log.warn("picker input failed: {s}", .{@errorName(err)});
         closePicker(current, .dismiss);
         return false;

@@ -1,4 +1,4 @@
-//! A picker invocation owns its fresh application facts and native layer.
+//! A picker invocation owns its fresh application facts and Wayland layer.
 //! Allocate at a stable address; close the surface before executing selection.
 const std = @import("std");
 const Stop = @import("../stop.zig");
@@ -8,7 +8,7 @@ const notification = @import("../notifications/history.zig");
 const picker = @import("root.zig");
 const navigator = @import("navigator.zig");
 const geometry = @import("geometry.zig");
-const View = @import("view.zig").Native;
+const View = @import("view.zig").View;
 const UiOwner = @import("../ui/owner.zig");
 const Self = @This();
 
@@ -40,7 +40,7 @@ fn runStandalone(self: *Self) !void {
         break :blk try picker.run(&self.state, &self.view, self, self.navigation());
     };
     // The child must inherit the caller's original signal mask.
-    if (selected) |index| try self.spawn(launch.Native, index);
+    if (selected) |index| try self.spawn(launch.Process, index);
 }
 
 /// Opens one resident invocation on the shared display, rolling back partial startup.
@@ -100,7 +100,7 @@ fn spawn(self: *Self, comptime Process: type, index: usize) !void {
     try launch.spawn(&process, &self.state.applications[index], self.discovery.terminal, self.discovery.home);
 }
 
-fn navigation(self: *const Self) navigator.Native {
+fn navigation(self: *const Self) navigator.CommandRunner {
     return .{ .io = self.process.io, .environ_map = self.process.environ_map };
 }
 

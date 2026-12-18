@@ -14,7 +14,7 @@ pub const Record = struct {
     title: nav.Title,
 };
 
-/// One admitted ordered projection of native observations. Whole snapshots replace
+/// One admitted ordered projection of observations. Whole snapshots replace
 /// the prior projection atomically; identities survive reordering by value.
 pub const Collection = struct {
     records: [abi.max_nodes]Record = undefined,
@@ -46,7 +46,7 @@ pub const Collection = struct {
     }
 };
 
-/// Both native record projections share one exact incarnation and watch packet.
+/// Both record projections share one exact incarnation and watch packet.
 pub const Desktop = struct {
     // The incarnation is carried even when no window rows are requested.
     windows: Collection = .{},

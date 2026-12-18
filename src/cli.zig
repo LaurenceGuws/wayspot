@@ -41,7 +41,7 @@ pub fn writeSchema(init: std.process.Init) !void {
     try stdout.interface.flush();
 }
 
-/// Generate one native shell registration without modifying the shell.
+/// Generate one shell registration without modifying the shell.
 pub fn writeShell(init: std.process.Init, shell: cmd.Shell) !void {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);

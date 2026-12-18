@@ -1,6 +1,6 @@
-//! Native Wayland layer lifetimes and release-fenced CPU presentation.
+//! Wayland layer lifetimes and release-fenced CPU presentation.
 //! No renderer, toolkit, compositor CLI, timer or thread belongs here.
-//! One native connection can own a picker, a banner, per-output panels and one panel popup.
+//! One connection can own a picker, a banner, per-output panels and one panel popup.
 //! Its caller drives the fd and retires it when all leases close.
 const std = @import("std");
 const linux = std.os.linux;
@@ -12,10 +12,10 @@ const zwlr = @import("wayland-protocols").zwlr;
 const xdg = @import("wayland-protocols").xdg;
 const wp = @import("wayland-protocols").wp;
 const Allocator = std.mem.Allocator;
-/// Input owner shared by native graphical roles.
+/// Input owner shared by graphical roles.
 pub const Input = @import("input.zig");
 
-/// Native layer role determines slot and input policy.
+/// Wayland layer role determines slot and input policy.
 pub const Role = enum { picker, notification, tray_popup, panel };
 /// Maximum total buffers per role, including busy stale shapes.
 pub const max_buffers: usize = 3;
@@ -28,7 +28,7 @@ comptime {
     std.debug.assert(max_surfaces == Input.max_targets);
 }
 const max_buffer_bytes: usize = 16 * 1024 * 1024;
-/// Maximum registry output occurrences tracked by the native connection.
+/// Maximum registry output occurrences tracked by the connection.
 pub const max_outputs = 32;
 /// Wayland fractional scale denominator.
 pub const scale_unit: u32 = 120;
@@ -138,7 +138,7 @@ pub const Display = struct {
         self.* = .{ .allocator = allocator, .conn = owned };
         errdefer self.destroy();
         const timeout: linux.timeval = .{ .sec = 2, .usec = 0 };
-        if (linux.errno(linux.setsockopt(self.conn.fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval))) != .SUCCESS) return error.NativeSendTimeoutSetup;
+        if (linux.errno(linux.setsockopt(self.conn.fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval))) != .SUCCESS) return error.WaylandSendTimeoutSetup;
         const registry = try (wl.Display{ .id = .display }).getRegistry(&self.conn.session);
         try self.conn.setListener(registry, self, onRegistry);
         try self.requestSync();
@@ -162,14 +162,14 @@ pub const Display = struct {
         return .ready;
     }
 
-    /// Borrows the native connection descriptor for the caller's event loop.
+    /// Borrows the connection descriptor for the caller's event loop.
     pub fn fd(self: *const Display) std.posix.fd_t {
         return self.conn.fd;
     }
 
     /// Call only for a readable/hung-up socket, on the single owner thread.
     pub fn readReady(self: *Display) !void {
-        if (self.failed) return error.NativeConnectionFailed;
+        if (self.failed) return error.WaylandConnectionFailed;
         errdefer self.failed = true;
         try self.conn.read();
         // zig-audit: acknowledge discard
@@ -180,7 +180,7 @@ pub const Display = struct {
 
     /// Flushes queued protocol requests; failure makes the connection unusable.
     pub fn flush(self: *Display) !void {
-        if (self.failed) return error.NativeConnectionFailed;
+        if (self.failed) return error.WaylandConnectionFailed;
         errdefer self.failed = true;
         try self.conn.flush();
     }
@@ -188,8 +188,8 @@ pub const Display = struct {
     /// One explicit sync fence. Following role destruction, wait for its
     /// reply in the event loop before requesting physical window focus.
     pub fn requestSync(self: *Display) !void {
-        if (self.failed) return error.NativeConnectionFailed;
-        if (self.sync_pending) return error.NativeSyncPending;
+        if (self.failed) return error.WaylandConnectionFailed;
+        if (self.sync_pending) return error.WaylandSyncPending;
         errdefer self.failed = true;
         const callback = try (wl.Display{ .id = .display }).sync(&self.conn.session);
         try self.conn.setListener(callback, self, onSync);
@@ -208,7 +208,7 @@ pub const Display = struct {
             .global_remove => |r| {
                 // A removed bound manager invalidates this display owner;
                 // ordinary output hotplug does not.
-                for (self.globals) |name| if (name == r.name) return error.NativeGlobalRemoved;
+                for (self.globals) |name| if (name == r.name) return error.WaylandGlobalRemoved;
                 try self.input.cursor.removeManager(r.name);
                 try self.input.removeSeat(conn, r.name);
                 for (&self.outputs, 0..) |*slot, i| {
@@ -231,7 +231,7 @@ pub const Display = struct {
         };
         const session = &conn.session;
         if (std.mem.eql(u8, global.interface, "wl_compositor") and self.compositor == null) {
-            if (global.version < 4) return error.NativeCompositorVersion;
+            if (global.version < 4) return error.WaylandCompositorVersion;
             self.compositor = try registry.bind(session, global.name, wl.Compositor, @min(global.version, 6));
             self.globals[0] = global.name;
             self.input.cursor.compositor = self.compositor;
@@ -263,7 +263,7 @@ pub const Display = struct {
         } else if (std.mem.eql(u8, global.interface, "wl_output") and global.version >= 3) {
             for (self.outputs) |slot| {
                 if (slot) |output| {
-                    if (output.global == global.name) return error.NativeOutputDuplicate;
+                    if (output.global == global.name) return error.WaylandOutputDuplicate;
                 }
             }
             // Version 3 provides release on hot-unplug. Older outputs are
@@ -275,7 +275,7 @@ pub const Display = struct {
                 try conn.setListener(object, self, onOutput);
                 return;
             }
-            return error.NativeOutputLimit;
+            return error.WaylandOutputLimit;
         }
     }
 
@@ -302,7 +302,7 @@ pub const Display = struct {
             },
             .scale => |hint| output.pending_scale = try integerScale(hint.factor),
             .name => |hint| {
-                if (hint.name.len == 0 or hint.name.len > output.name_bytes.len or !std.unicode.utf8ValidateSlice(hint.name)) return error.NativeOutputName;
+                if (hint.name.len == 0 or hint.name.len > output.name_bytes.len or !std.unicode.utf8ValidateSlice(hint.name)) return error.WaylandOutputName;
                 @memcpy(output.name_bytes[0..hint.name.len], hint.name);
                 output.name_len = hint.name.len;
             },
@@ -366,26 +366,26 @@ pub const Surface = struct {
     /// must be a currently bound object on this connection. The heap address
     /// stays stable for protocol callback lifetime.
     pub fn create(display: *Display, role: Role, requested: Extent, output: ?wl.Output) !*Surface {
-        if (role == .tray_popup) return error.NativePopupParentRequired;
+        if (role == .tray_popup) return error.PopupParentRequired;
         return createRole(display, role, requested, output, null);
     }
 
     /// Make an XDG popup parented to an exact existing layer surface.
     pub fn createPopup(parent: *Surface, requested: Extent, anchor: [4]i32) !*Surface {
-        if (parent.role != .panel or parent.closed or parent.display.wm_base == null) return error.NativePopupUnavailable;
+        if (parent.role != .panel or parent.closed or parent.display.wm_base == null) return error.PopupUnavailable;
         return createRole(parent.display, .tray_popup, requested, null, .{ .parent = parent, .anchor = anchor });
     }
 
     const PopupParent = struct { parent: *Surface, anchor: [4]i32 };
     fn createRole(display: *Display, role: Role, requested: Extent, output: ?wl.Output, popup_parent: ?PopupParent) !*Surface {
         try requested.validate();
-        if (display.status() != .ready) return error.NativeDisplayNotReady;
-        const target_index = if (output) |target| display.outputIndex(target) orelse return error.NativeOutputUnknown else null;
-        if (display.surfaces >= max_surfaces) return error.NativeSurfaceLimit;
+        if (display.status() != .ready) return error.WaylandDisplayNotReady;
+        const target_index = if (output) |target| display.outputIndex(target) orelse return error.WaylandOutputUnknown else null;
+        if (display.surfaces >= max_surfaces) return error.WaylandSurfaceLimit;
         // Preserve the singleton pair's original admission limit independent of panels.
-        if (role != .panel and role != .tray_popup and display.occupied[0] != null and display.occupied[1] != null) return error.NativeSurfaceLimit;
-        const slot = if (role == .panel) max_legacy_roles + panel_popup_slots + (target_index orelse return error.NativeOutputRequired) else @backingInt(role);
-        if (display.occupied[slot] != null) return error.NativeRoleAlreadyOwned;
+        if (role != .panel and role != .tray_popup and display.occupied[0] != null and display.occupied[1] != null) return error.WaylandSurfaceLimit;
+        const slot = if (role == .panel) max_legacy_roles + panel_popup_slots + (target_index orelse return error.WaylandOutputRequired) else @backingInt(role);
+        if (display.occupied[slot] != null) return error.WaylandRoleAlreadyOwned;
         const self = try display.allocator.create(Surface);
         self.* = .{ .display = display, .role = role, .slot = slot, .target_global = if (role == .panel) display.outputs[target_index.?].?.global else if (popup_parent) |p| p.parent.target_global else null, .requested = requested };
         display.surfaces += 1;
@@ -393,7 +393,7 @@ pub const Surface = struct {
         errdefer {
             display.failed = true;
             self.destroy() catch |err| {
-                std.log.debug("native surface construction cleanup: {s}", .{@errorName(err)});
+                std.log.debug("Wayland surface construction cleanup: {s}", .{@errorName(err)});
             };
         }
         const conn = &display.conn;
@@ -432,7 +432,7 @@ pub const Surface = struct {
             .picker => "wayspot-picker",
             .notification => "wayspot-notification",
             .panel => "wayspot-shell-panel",
-            .tray_popup => return error.NativePopupParentRequired,
+            .tray_popup => return error.PopupParentRequired,
         });
         self.layer = layer;
         try conn.setListener(layer, self, onLayer);
@@ -441,7 +441,7 @@ pub const Surface = struct {
             .picker => .{},
             .notification => .{ .top = true, .right = true },
             .panel => .{ .top = true },
-            .tray_popup => return error.NativePopupParentRequired,
+            .tray_popup => return error.PopupParentRequired,
         });
         try layer.setExclusiveZone(session, if (role == .panel) @intCast(requested.height) else -1);
         try layer.setKeyboardInteractivity(session, if (role == .picker) .exclusive else .none);
@@ -491,8 +491,8 @@ pub const Surface = struct {
     /// Resize an existing compositor-positioned popup; gate input until the new configure is painted.
     pub fn resizePopup(self: *Surface, requested: Extent, anchor: [4]i32) !void {
         try requested.validate();
-        if (!self.display.popup_reposition or self.closed) return error.NativePopupRepositionUnavailable;
-        const popup = self.popup orelse return error.NativePopupParentRequired;
+        if (!self.display.popup_reposition or self.closed) return error.PopupRepositionUnavailable;
+        const popup = self.popup orelse return error.PopupParentRequired;
         const session = &self.display.conn.session;
         errdefer self.display.failed = true;
         const positioner = try popupPositioner(self.display, requested, anchor);
@@ -636,8 +636,8 @@ pub const Surface = struct {
         // reason: The synchronous painter consumes the matching concrete context and Frame.
         comptime paint: anytype,
     ) !Draw {
-        if (self.painting) return error.NativePaintInProgress;
-        if (self.display.failed) return error.NativeConnectionFailed;
+        if (self.painting) return error.PaintInProgress;
+        if (self.display.failed) return error.WaylandConnectionFailed;
         if (self.drawBlocker()) |reason| return reason;
         const extent = self.extent.?;
         const pool = self.pool.?;
@@ -686,7 +686,7 @@ pub const Surface = struct {
     /// callback contexts before freeing the pool and keep sibling surfaces
     /// alive on a healthy connection. A caller may request a sync fence.
     pub fn destroy(self: *Surface) !void {
-        if (self.painting) return error.NativePaintInProgress;
+        if (self.painting) return error.PaintInProgress;
         const display = self.display;
         const conn = &display.conn;
         defer {

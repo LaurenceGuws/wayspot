@@ -1,27 +1,27 @@
-//! Native bounded composition records and layout.
+//! Zig bounded composition records and layout.
 const std = @import("std");
 const render = @import("wattle_render");
 /// Maximum nodes in any one presentation tree.
 pub const max_nodes = 32;
 /// Maximum output templates per admitted shell.
 pub const max_templates = 8;
-/// Maximum generation-wide native integer properties.
+/// Maximum generation-wide integer properties.
 pub const max_properties = 16;
-/// Native binding IDs shared with the protected Lua admission parser.
+/// Built-in binding IDs shared with the protected Lua admission parser.
 pub const clock_binding = 1;
-/// Last native panel picker request receipt.
+/// Last panel picker request receipt.
 pub const picker_receipt_binding = 2;
-/// Current native picker visibility, including external requests.
+/// Current picker visibility, including external requests.
 pub const picker_visible_binding = 5;
-/// First named property binding; subsequent IDs are dense native slots.
+/// First named property binding; subsequent IDs are dense slots.
 pub const property_base = 6;
-/// Native signed adjustment action, with no Lua callback.
+/// Zig signed adjustment action, with no Lua callback.
 pub const adjust_action = 3;
-/// Native exact-window focus action, admitted only inside Windows.
+/// Zig exact-window focus action, admitted only inside Windows.
 pub const window_focus_action = 4;
-/// Native exact-workspace selection, admitted only inside Workspaces.
+/// Zig exact-workspace selection, admitted only inside Workspaces.
 pub const workspace_focus_action = 5;
-/// Native StatusNotifier item activation.
+/// Zig StatusNotifier item activation.
 pub const tray_activate_action = 6;
 /// Conditional component equality comparison.
 pub const when_equals = 1;
@@ -31,7 +31,7 @@ pub const when_at_least = 2;
 const fixed = 0;
 const fit = 1;
 const fill = 2;
-/// Native bounded component record; the schema resolves action and binding slots.
+/// Zig bounded component record; the schema resolves action and binding slots.
 pub const Node = struct {
     kind: u32,
     key: u32,
@@ -68,7 +68,7 @@ pub const Node = struct {
     }
 
     /// Convert Wattle's logical shaped advance to a bounded logical extent.
-    /// Long text remains clipped by the native child canvas at the cap.
+    /// Long text remains clipped by the child canvas at the cap.
     pub fn fittedWidth(self: *const Node, advance: f32) !u32 {
         if (!self.fitsText() or self.width < 24 or self.width <= 2 * self.inset_x or
             !std.math.isFinite(advance) or advance < 0) return error.LayoutTextExtent;
@@ -88,7 +88,7 @@ pub const Property = struct {
     min: i32,
     max: i32,
 };
-/// One parsed shell, including optional native role declarations.
+/// One parsed shell, including optional surface role declarations.
 pub const ShellConfig = struct {
     count: u32,
     templates: [max_templates]Template,
@@ -99,7 +99,7 @@ pub const ShellConfig = struct {
     property_count: u32,
     properties: [max_properties]Property,
 };
-/// Bounded callback result, validated before native publication.
+/// Bounded callback result, validated before publication.
 pub const Action = struct { color: u32, len: u32, text: [96]u8 };
 const Size = struct { width: u32 = 0, height: u32 = 0 };
 

@@ -514,7 +514,7 @@ test "source PNG decode and linear cover scaling" {
     for (pixels.pixels) |pixel| try std.testing.expectEqual(@as(u32, 0x00800000), pixel);
 }
 
-test "native wallpaper cover preserves centered crop and pixel-centre scaling" {
+test "wallpaper cover preserves centered crop and pixel-centre scaling" {
     var source = Source{ .io = std.testing.io };
     // A wider source must discard exactly its two outside columns.
     const words = [_]u32{
@@ -1014,7 +1014,7 @@ fn writeBacking(file: std.Io.File, io: std.Io, bytes: []const u8) !void {
 fn publishBuffers(
     comptime Buffer: type,
     // zig-audit: acknowledge anytype
-    // reason: Native proxy owner and deterministic buffer target share preparation and commit.
+    // reason: Zig proxy owner and deterministic buffer target share preparation and commit.
     destination: anytype,
     source: *Source,
     allocator: std.mem.Allocator,
@@ -1385,7 +1385,7 @@ pub const Service = struct {
     }
 
     // zig-audit: acknowledge anyerror
-    // reason: Preserve exact native and allocation errors; only transport loss reconnects.
+    // reason: Preserve exact Live operations and allocation errors; only transport loss reconnects.
     fn recover(self: *Service, err: anyerror) !void {
         switch (err) {
             error.WaylandDisplayLost, error.WaylandConnectFailed => {
@@ -1731,7 +1731,7 @@ test "all buffer preparation precedes every commit and failures discard only can
     try std.testing.expect(!success.invalid);
 }
 
-test "native image open rejects paths replaced after catalogue discovery" {
+test "image open rejects paths replaced after catalogue discovery" {
     const io = std.testing.io;
     var fixture = std.testing.tmpDir(.{});
     defer fixture.cleanup();

@@ -93,7 +93,7 @@ fn absent(v: Value, key: []const u8) !bool {
     defer f.deinit();
     return f.value == null;
 }
-fn nativeBinding(name: []const u8) u32 {
+fn builtinBinding(name: []const u8) u32 {
     for ([_][]const u8{ "clock", "picker_receipt", "notification_summary", "notification_body", "picker_visible" }, 1..) |key, i| {
         if (eql(u8, key, name)) return @intCast(i);
     }
@@ -114,7 +114,7 @@ fn parseProperty(v: Value, shell: *abi.ShellConfig) !void {
     for (name, 0..) |c, i| {
         if (!std.ascii.isAlphabetic(c) and c != '_' and !(i != 0 and std.ascii.isDigit(c))) return error.InvalidPropertyName;
     }
-    if (nativeBinding(name) != 0 or propertyBinding(shell, name) != 0) return error.DuplicateProperty;
+    if (builtinBinding(name) != 0 or propertyBinding(shell, name) != 0) return error.DuplicateProperty;
     p.initial = try signedInteger(v, "initial");
     p.min = try signedInteger(v, "min");
     p.max = try signedInteger(v, "max");
@@ -302,7 +302,7 @@ fn parseNode(vm: *Owner, v: Value, shell: *const abi.ShellConfig, config: *abi.C
         if (binding.value) |item| {
             if (n.kind != 1) return error.InvalidBinding;
             const name = item.string() orelse return error.ExpectedString;
-            n.binding = nativeBinding(name);
+            n.binding = builtinBinding(name);
             if (n.binding == 0) n.binding = propertyBinding(shell, name);
             if (n.binding == 0) return error.InvalidBinding;
         }
@@ -408,7 +408,7 @@ fn parseShell(vm: *Owner, v: Value, out: *abi.ShellConfig) !void {
     }
 }
 
-test "native schema retains callbacks independently of their parsed tree" {
+test "schema retains callbacks independently of their parsed tree" {
     var config: abi.ShellConfig = undefined;
     const source = "return Shell{panels={Panel{id=1,width=200,height=40,padding=0,gap=0,color=0,children={Button{id=2,width=80,height=30,color=0,text='Start',on_click=function(n) return {color=n,text=tostring(n)} end}}}}}";
     const vm = try load(std.testing.allocator, source, &config);

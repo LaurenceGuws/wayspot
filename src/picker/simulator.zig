@@ -1,4 +1,4 @@
-//! Strict native operation transcript and deterministic picker simulations.
+//! Strict operation transcript and deterministic picker simulations.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1098,7 +1098,7 @@ fn expectFailure(expected: GeneratedFailure, steps: []const Step) !void {
 }
 
 test "transcript mismatch cannot masquerade as compositor discovery failure" {
-    // The model intentionally recovers from native discovery errors. A
+    // The model intentionally recovers from discovery errors. A
     // malformed test script must not be accepted as one of those errors.
     for ([_]navigator.Backend{ .hyprland, .snowman }) |backend| {
         try std.testing.expectError(error.TranscriptMismatch, simulateHistoryBackend(&.{
