@@ -1639,7 +1639,7 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
     }
     self.popup = .{ .parent = parent, .tray_item = tray_item, .anchor = anchor, .panel = .{
         .allocator = self.allocator,
-        .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .key_repeat = spec.key_repeat },
+        .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .on_scroll = spec.on_scroll, .key_repeat = spec.key_repeat },
         .output_len = parent.output_len,
         .tray_rows = if (tray_item != null) 0 else null,
         .surface = surface,
@@ -1744,7 +1744,7 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
                 errdefer self.allocator.destroy(child);
                 child.* = .{
                     .allocator = self.allocator,
-                    .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .key_repeat = spec.key_repeat },
+                    .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .on_scroll = spec.on_scroll, .key_repeat = spec.key_repeat },
                     .output_len = parent.output_len,
                     .surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = height }, .{
                         .nested_popup = .{ .parent = panel.surface, .placement = placement },
@@ -1792,6 +1792,23 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
     }
 }
 
+// An authored scroll changes the viewport, not the authority of its previous hits.
+fn scrollViewport(self: *Self, panel: *Panel, keyboard: *Panel, delta: f64, now: u64) void {
+    if (keyboard.keyboard != .focused or delta == 0) return;
+    const callback = panel.config.on_scroll orelse return;
+    const moved = Shell.onScroll(self.vm, callback, delta) catch |err| {
+        std.log.info("surface wheel ignored: {t}", .{err});
+        return;
+    };
+    if (!moved) return;
+    panel.pressed = null;
+    panel.movePointer(null);
+    panel.viewport_unpainted = true;
+    keyboard.after_paint = null;
+    keyboard.keyboard_deadline = now + 15_000;
+    if (panel == keyboard) panel.refresh(self.vm) else self.refreshPopup();
+}
+
 fn turnPopup(self: *Self, now: u64) !void {
     const live = if (self.popup) |*value| value else return;
     const parent = live.parent;
@@ -1835,24 +1852,7 @@ fn turnPopup(self: *Self, now: u64) !void {
                 panel.pressed = null;
                 panel.movePointer(null);
             },
-            .axis => |axis| {
-                if (live.tray_item == null or parent.keyboard != .focused or axis.axis != .vertical_scroll) continue;
-                const delta = axis.value.toDouble();
-                if (delta == 0) continue;
-                const spec = parent.config.popup orelse continue;
-                const moved = spec.scroll(self.vm, delta) catch |err| {
-                    std.log.info("popup wheel ignored: {t}", .{err});
-                    continue;
-                };
-                if (moved) {
-                    panel.pressed = null;
-                    // A stationary pointer must not add a second moving highlight.
-                    panel.movePointer(null);
-                    panel.viewport_unpainted = true;
-                    parent.keyboard_deadline = now + 15_000;
-                    self.refreshPopup();
-                }
-            },
+            .axis => |axis| if (axis.axis == .vertical_scroll) self.scrollViewport(panel, parent, axis.value.toDouble(), now),
             .button => |button| {
                 if (button.code != 272 or parent.keyboard != .focused or panel.viewport_unpainted or clipboardBusy(panel)) continue;
                 const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
@@ -2155,6 +2155,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 panel.secondary_pressed = null;
                 panel.movePointer(null);
             },
+            .axis => |axis| if (axis.axis == .vertical_scroll) self.scrollViewport(panel, panel, axis.value.toDouble(), now),
             .button => |button| {
                 if (button.code == 273 and (panel.config.on_key != null or panel.config.popup != null)) {
                     const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
@@ -2185,7 +2186,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     }
                     continue;
                 }
-                if (button.code != 272) continue;
+                if (button.code != 272 or panel.viewport_unpainted) continue;
                 const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     panel.pressed = hit;

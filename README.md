@@ -265,7 +265,9 @@ The bar uses three resident modules:
   the popup's configured height.
 - Click **Apps** to open the keyboard-first picker above its button. Type to
   rank installed applications using the same catalogue as the CLI. Arrows or
-  Tab select, Enter or a click launches, and Escape or clicking Apps again
+  Tab select and reveal one row at a time. The wheel scrolls the viewport,
+  keeping the selected app until it leaves view. Enter or a click launches,
+  and Escape or clicking Apps again
   closes the picker. The Lua config describes the bar and its popup together:
   `wattle.popup.new` takes a size, a view and its key handler, and a button
   returns `wattle.popup.toggle()` to anchor it at the painted button.

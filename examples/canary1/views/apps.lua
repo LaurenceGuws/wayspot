@@ -9,6 +9,7 @@ local application_label = require("views.app_label")
 
 return function()
     local previous_query, app_index, visible_apps = "", 1, {}
+    local first, slots, wheel_remainder = 1, 0, 0
     local shortcut_down = false
 
     local function launcher_key(key)
@@ -37,12 +38,28 @@ return function()
         return true
     end
 
+    local function launcher_scroll(delta)
+        if slots == 0 or #visible_apps <= slots then return false end
+        local units_per_row = 15
+        if wheel_remainder * delta < 0 then wheel_remainder = 0 end
+        local total = wheel_remainder + delta
+        local steps = (total < 0 and -1 or 1) * math.floor(math.abs(total) / units_per_row)
+        local next_first, count = layout.row_range(#visible_apps, slots, first + steps)
+        wheel_remainder = next_first == first + steps and total - steps * units_per_row or 0
+        if next_first == first then return false end
+        first = next_first
+        -- Unlike the tray, keep the current app selected until it leaves the list.
+        app_index = math.max(first, math.min(app_index, first + count - 1))
+        return true
+    end
+
     return layer.new {
         width = 360, height = 302,
-        on_key = launcher_key, key_repeat = "text",
+        on_key = launcher_key, on_scroll = launcher_scroll, key_repeat = "text",
         view = function()
             local width, height = layer.size()
             local inset, gap, row_height = 10, 5, 35
+            visible_apps, slots = {}, 0
             if width <= 2 * inset or height <= 2 * inset + 44 then return text.new { fill = 0x121623 } end
             local content_width = width - 2 * inset
             local rows = {
@@ -54,22 +71,24 @@ return function()
                 },
             }
             local query = field.text()
-            if query ~= previous_query then previous_query, app_index = query, 1 end
+            if query ~= previous_query then
+                previous_query, app_index, first, wheel_remainder = query, 1, 1, 0
+            end
             local results, status = apps.search(query)
-            visible_apps = {}
             if results then
                 if app_index > #results then app_index = 1 end
                 local list_height = height - inset - 40 - 2 * gap
                 if #results ~= 0 and list_height > 0 then
                     rows[#rows + 1] = layout.rows {
                         height = list_height, row_height = row_height, gap = gap,
-                        children = function(slots)
-                            if slots == 0 then return {} end
-                            -- Apps has non-overlapping pages, including a short last page.
-                            local before_page = ((app_index - 1) // slots) * slots
-                            local _, count = layout.row_range(#results - before_page, slots, 1)
+                        children = function(capacity)
+                            if capacity == 0 then return {} end
+                            slots = capacity
+                            local requested = math.max(app_index - slots + 1, math.min(first, app_index))
+                            local start, count = layout.row_range(#results, slots, requested)
+                            first = start
                             local children = {}
-                            for i = before_page + 1, before_page + count do
+                            for i = first, first + count - 1 do
                                 local app = results[i]
                                 children[#children + 1] = button.new {
                                     width = content_width, height = row_height, radius = 8,
