@@ -132,8 +132,10 @@ returns focus.
 Set `history_directory` in the profile to an existing owner-only directory
 to opt in to clipboard capture. Open Clipboard, choose a copy, then paste
 manually in the previous app. Each text row starts with a short excerpt of the copy;
-the selected row gets a longer multiline preview. Search and image previews
-are not enabled.
+the selected row gets a longer multiline preview. Use **Pin / Unpin** (P)
+or **Remove** (Delete) on the selected entry. These change only history, not
+the live clipboard. Pinning sorts an entry first and favors it under capacity
+limits; it does not bypass the age limit. Search and image previews are not enabled.
 
 ## Canaries exercise capabilities, not built-in views
 

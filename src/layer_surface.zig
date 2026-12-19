@@ -5,6 +5,8 @@ const Window = wattle.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const Control = @import("control.zig");
+const Edit = @import("clipboard/edit.zig");
+const History = @import("clipboard/history.zig");
 const ClipboardList = @import("clipboard/list.zig");
 const Preview = @import("clipboard/preview.zig");
 const Restore = @import("clipboard/restore.zig");
@@ -92,7 +94,8 @@ const Panel = struct {
         time_seconds: i64 = 0,
         requested: bool = false,
         preview: ?Preview.Result = null,
-        restore_after_preview: ?[32]u8 = null,
+        preferred: usize = 0,
+        after_preview: ?union(enum) { restore: [32]u8, edit: ClipboardEdit } = null,
     } = null,
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
@@ -135,6 +138,7 @@ const Panel = struct {
                     .base = clip.base,
                     .time_seconds = clip.time_seconds,
                     .entries = clip.page.slice(),
+                    .preferred = clip.preferred,
                     .preview = if (clip.preview) |*preview| preview else null,
                 } else null,
             }) catch |err| {
@@ -399,7 +403,7 @@ fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
     if (!self.mounted) return error.LayerNotReady;
     if (self.popup != null or self.receipt >= 0) return error.SurfaceKeyboardBusy;
     if (self.overlay) |*live| {
-        if (clipboardRestoring(&live.panel)) return error.ClipboardRestorePending;
+        if (clipboardBusy(&live.panel)) return error.ClipboardActionPending;
         try leaveKeyboard(&live.panel, null, now);
         if (live.panel.keyboard == .idle) live.retire = true;
         self.next_surface = if (std.meta.eql(live.name, invocation.name)) null else invocation;
@@ -703,7 +707,8 @@ fn refreshTransient(self: *Self, panel: *Panel) void {
     panel.refresh(self.vm);
 }
 
-const ClipboardRequest = union(enum) { list, preview: u64, restore };
+const ClipboardEdit = struct { kind: Edit.Kind, key: History.Key, index: usize };
+const ClipboardRequest = union(enum) { list, preview: u64, restore, edit: ClipboardEdit };
 
 fn closeClipboardRequest(self: *Self) void {
     if (self.clipboard_fd >= 0) Restore.closeFd(self.clipboard_fd);
@@ -736,7 +741,7 @@ fn requestClipboardPreview(self: *Self, now: u64) void {
     const live = self.activeTransient() orelse return;
     const panel = live.view;
     const clip = if (panel.clipboard) |*value| value else return;
-    if (clip.status != .ready and clip.status != .refused) return;
+    if (!clipboardReady(clip.status)) return;
     const handle = panel.desired_preview orelse return;
     if (handle < clip.base or handle - clip.base >= clip.page.len) return;
     if (clip.preview) |preview| if (preview.handle == handle) return;
@@ -752,13 +757,13 @@ fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at:
     const clip = if (panel.clipboard) |*value| value else return;
     if (handle < clip.base) return;
     const index = handle - clip.base;
-    if (index >= clip.page.len or (clip.status != .ready and clip.status != .refused)) return;
+    if (index >= clip.page.len or !clipboardReady(clip.status)) return;
     const packet = Restore.packet(clip.page.items[index].key, at);
     if (self.clipboard_request) |request| {
         if (request != .preview) return;
         // Preserve the selected key and the original action time. Do not
         // bypass the watcher's selection fence while a preview drains.
-        clip.restore_after_preview = packet;
+        clip.after_preview = .{ .restore = packet };
         clip.status = .restoring;
         parent.keyboard_deadline = now + 31_000;
     } else if (self.beginClipboardRequest(.restore, &packet, now + 30_000)) {
@@ -768,8 +773,48 @@ fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at:
     self.refreshTransient(panel);
 }
 
-fn clipboardRestoring(panel: *const Panel) bool {
-    return if (panel.clipboard) |*clip| clip.status == .restoring else false;
+fn clipboardReady(status: Shell.ClipboardView.Status) bool {
+    return status == .ready or status == .refused or status == .edit_refused;
+}
+
+fn clipboardBusy(panel: *const Panel) bool {
+    const clip = if (panel.clipboard) |*value| value else return false;
+    return clip.status == .restoring or clip.status == .updating;
+}
+
+fn beginClipboardEdit(self: *Self, edit: ClipboardEdit, now: u64) bool {
+    return self.beginClipboardRequest(.{ .edit = edit }, &Edit.packet(edit.kind, edit.key), now + 2000);
+}
+
+// Called only for exact actions in the current painted transient. A history
+// edit keeps the keyboard lease; only an explicit restore can leave to paste.
+fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Action, at: u64, now: u64) bool {
+    const kind: Edit.Kind, const handle = switch (action) {
+        .clipboard_restore => |id| {
+            self.restoreClipboard(view, owner, id, at, now);
+            return true;
+        },
+        .clipboard_pin => |id| .{ .pin, id },
+        .clipboard_unpin => |id| .{ .unpin, id },
+        .clipboard_remove => |id| .{ .remove, id },
+        else => return false,
+    };
+    const clip = if (view.clipboard) |*value| value else return true;
+    if (!clipboardReady(clip.status) or handle < clip.base or handle - clip.base >= clip.page.len) return true;
+    const index = handle - clip.base;
+    const key = clip.page.items[index].key;
+    if ((kind == .pin and key.pinned) or (kind == .unpin and !key.pinned)) return true;
+    const edit: ClipboardEdit = .{ .kind = kind, .key = key, .index = index };
+    if (self.clipboard_request) |request| {
+        if (request != .preview) return true;
+        clip.after_preview = .{ .edit = edit };
+        clip.status = .updating;
+    } else {
+        clip.status = if (self.beginClipboardEdit(edit, now)) .updating else .edit_refused;
+    }
+    owner.keyboard_deadline = now + 15_000;
+    self.refreshTransient(view);
+    return true;
 }
 
 /// Read the serialized watcher receipt before relinquishing its request.
@@ -801,15 +846,41 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
         } else |_| {
             clip.status = .unavailable;
         },
+        .edit => |edit| if (ClipboardList.decode(packet)) |page| {
+            clip.page = page;
+            clip.time_seconds = wall_time;
+            clip.status = .ready;
+            // Never reuse a painted handle for a different row after reordering.
+            clip.base = self.clipboard_base;
+            self.clipboard_base += ClipboardList.capacity;
+            clip.preview = null;
+            clip.preferred = @min(edit.index, page.len -| 1);
+            if (edit.kind != .remove) for (page.slice(), 0..) |entry, index| {
+                if (entry.key.id != edit.key.id) continue;
+                clip.preferred = index;
+                break;
+            };
+        } else |_| {
+            clip.status = .edit_refused;
+        },
         .preview => |handle| {
-            if (clip.restore_after_preview) |restore| {
-                clip.restore_after_preview = null;
-                if (self.beginClipboardRequest(.restore, &restore, now + 30_000)) return;
-                clip.status = .refused;
-                live.keyboard.keyboard_deadline = now + 15_000;
-            } else if (live.view.desired_preview == handle) {
+            if (live.view.desired_preview == handle) {
                 clip.preview = .{ .handle = handle, .text = Preview.decode(packet) catch null };
-            } else return;
+            }
+            if (clip.after_preview) |pending| {
+                clip.after_preview = null;
+                switch (pending) {
+                    .restore => |restore| {
+                        if (self.beginClipboardRequest(.restore, &restore, now + 30_000)) return;
+                        clip.status = .refused;
+                        live.keyboard.keyboard_deadline = now + 15_000;
+                    },
+                    .edit => |edit| {
+                        if (self.beginClipboardEdit(edit, now)) return;
+                        clip.status = .edit_refused;
+                    },
+                }
+            } else if (live.view.desired_preview != handle) return;
         },
     }
     self.refreshTransient(live.view);
@@ -997,7 +1068,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
         },
-        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore => {}, // Surface actions are handled by their parent.
+        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -1035,7 +1106,7 @@ fn leaveKeyboard(panel: *Panel, target: ?Shell.Action, now: u64) !void {
 pub fn togglePopup(self: *Self, now: u64) !void {
     if (self.overlay != null) return error.SurfaceKeyboardBusy;
     if (self.popup) |*live| {
-        if (clipboardRestoring(&live.panel)) return error.ClipboardRestorePending;
+        if (clipboardBusy(&live.panel)) return error.ClipboardActionPending;
         return leaveKeyboard(live.parent, null, now);
     }
     const Anchor = struct { panel: *Panel, bounds: render.Rect };
@@ -1139,7 +1210,7 @@ fn turnPopup(self: *Self, now: u64) !void {
                 panel.movePointer(null);
             },
             .button => |button| {
-                if (button.code != 272 or parent.keyboard != .focused or clipboardRestoring(panel)) continue;
+                if (button.code != 272 or parent.keyboard != .focused or clipboardBusy(panel)) continue;
                 const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     panel.pressed = hit;
@@ -1150,9 +1221,8 @@ fn turnPopup(self: *Self, now: u64) !void {
                 if (hit == null or prior == null or !std.meta.eql(hit.?, prior.?)) continue;
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target) or target == .keyboard_capture) continue;
-                if (target == .clipboard_restore) {
-                    self.restoreClipboard(panel, parent, target.clipboard_restore, now, now);
-                } else try leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
+                if (!self.activateClipboard(panel, parent, target, now, now))
+                    try leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
             },
             else => {},
         }
@@ -1178,9 +1248,8 @@ fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
     keyboard.after_paint = null;
     if (keyboard.keyboard != .focused or !view.painted.contains(pending.action) or
         !currentAction(&view.view, pending.action)) return;
-    if (pending.action == .clipboard_restore) {
-        self.restoreClipboard(view, keyboard, pending.action.clipboard_restore, pending.at, now);
-    } else try leaveKeyboard(keyboard, pending.action, now);
+    if (!self.activateClipboard(view, keyboard, pending.action, pending.at, now))
+        try leaveKeyboard(keyboard, pending.action, now);
 }
 
 fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
@@ -1246,7 +1315,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             .key => |key| {
                 if (panel.keyboard != .focused or key.repeated) continue;
                 const view = self.popupPanel(panel) orelse panel;
-                if (clipboardRestoring(view)) continue;
+                if (clipboardBusy(view)) continue;
                 const input = if (key.pressed and (panel.keyboard_mode != null or view != panel or panel.standalone)) key.utf8() else "";
                 // A popup may recognize a modifier chord on press, but decide
                 // to release its lease only after the chord's key has gone up.
@@ -1281,9 +1350,8 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     .activate => |target| {
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
                         if (view.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
-                            if (target == .clipboard_restore) {
-                                self.restoreClipboard(view, panel, target.clipboard_restore, now, now);
-                            } else try leaveKeyboard(panel, target, now);
+                            if (!self.activateClipboard(view, panel, target, now, now))
+                                try leaveKeyboard(panel, target, now);
                         } else if (target == .app_launch or target == .clipboard_restore) {
                             // Fast Enter waits for the matching result to actually be presented.
                             panel.after_paint = .{ .action = target, .at = now };
@@ -1327,15 +1395,15 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target)) continue;
-                if (clipboardRestoring(panel)) continue;
-                if (self.popupPanel(panel)) |child| if (clipboardRestoring(child)) continue;
+                if (clipboardBusy(panel)) continue;
+                if (self.popupPanel(panel)) |child| if (clipboardBusy(child)) continue;
                 if (target == .surface_toggle) {
                     self.toggleInvocation(.{
                         .name = target.surface_toggle.name,
                         .launcher = self.fromLauncher(panel, hit.?),
                     }, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
-                } else if (target == .clipboard_restore and panel.standalone and panel.keyboard == .focused) {
-                    self.restoreClipboard(panel, panel, target.clipboard_restore, now, now);
+                } else if (panel.standalone and panel.keyboard == .focused and self.activateClipboard(panel, panel, target, now, now)) {
+                    continue;
                 } else if (target == .popup_toggle) {
                     if (self.popupPanel(panel) != null) {
                         try leaveKeyboard(panel, null, now);

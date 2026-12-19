@@ -30,12 +30,18 @@ end
 local leave_keyboard = {}
 local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed, popup_allowed
 local clipboard_allowed, surface_allowed
+local function clipboard_action(kind, entry)
+    assert(type(entry) == "table" and type(entry.handle) == "number", "expected a clipboard entry")
+    clipboard_allowed = true
+    return { kind = kind, id = entry.handle }
+end
+
 local modules = {
     ["wayspot.clipboard"] = {
         list = function()
             assert(extent and extent.transient, "clipboard.list() requires an open transient surface")
             extent.needs_clipboard = true
-            return extent.clipboard_entries, extent.clipboard_status
+            return extent.clipboard_entries, extent.clipboard_status, extent.clipboard_preferred
         end,
         preview = function(entry)
             assert(extent and extent.transient, "clipboard.preview() requires an open transient surface")
@@ -47,11 +53,10 @@ local modules = {
             if extent.clipboard_preview_text == nil then return nil, "unavailable" end
             return extent.clipboard_preview_text, extent.clipboard_preview_truncated and "truncated" or "ready"
         end,
-        restore = function(entry)
-            assert(type(entry) == "table" and type(entry.handle) == "number", "expected a clipboard entry")
-            clipboard_allowed = true
-            return { kind = "clipboard_restore", id = entry.handle }
-        end,
+        restore = function(entry) return clipboard_action("clipboard_restore", entry) end,
+        pin = function(entry) return clipboard_action("clipboard_pin", entry) end,
+        unpin = function(entry) return clipboard_action("clipboard_unpin", entry) end,
+        remove = function(entry) return clipboard_action("clipboard_remove", entry) end,
     },
     ["wayspot.tray"] = {
         items = function()
@@ -242,7 +247,8 @@ local function action_available(action)
     if action.kind == "tray_activate" or action.kind == "tray_menu" or action.kind == "tray_invoke" then return tray_allowed end
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
-    if action.kind == "clipboard_restore" then return clipboard_allowed end
+    if action.kind == "clipboard_restore" or action.kind == "clipboard_pin"
+       or action.kind == "clipboard_unpin" or action.kind == "clipboard_remove" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
     if action.kind == "surface_toggle" then return surface_allowed end

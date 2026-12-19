@@ -52,6 +52,26 @@ local function history_row(entry, width, selected, interactive)
     }
 end
 
+local function pin_action(entry)
+    return (entry.pinned and clipboard.unpin or clipboard.pin)(entry)
+end
+
+local function history_actions(entry, width)
+    return layout.row {
+        width = width, height = 36, gap = 8,
+        children = {
+            button.new {
+                width = (width - 8) // 2, text = entry.pinned and "Unpin  [P]" or "Pin  [P]",
+                radius = 6, fill = 0x223248, hover = 0x344d72, color = 0xe0eaf6, action = pin_action(entry),
+            },
+            button.new {
+                text = "Remove  [Del]", radius = 6, fill = 0x402b39, hover = 0x573748,
+                color = 0xf2c4ce, action = clipboard.remove(entry),
+            },
+        },
+    }
+end
+
 local function preview_pane(entry, width, height)
     local content, status
     if entry then content, status = clipboard.preview(entry) end
@@ -109,7 +129,7 @@ return function()
     return layer.new {
         width = 684, height = 390,
         view = function()
-            local entries, status = clipboard.list()
+            local entries, status, preferred = clipboard.list()
             local width, height = layer.size()
             local gap = 12
             local list_width = math.min(272, math.floor((width - gap) / 2))
@@ -118,24 +138,37 @@ return function()
                 unavailable = "Clipboard history unavailable",
                 restoring = "Restoring to clipboard…",
                 refused = "Restore refused · Esc to reopen",
+                updating = "Updating history…",
+                edit_refused = "Change not confirmed · reopen",
             })[status]
             visible = entries or {}
             if #visible == 0 and not header then header = "Clipboard history is empty" end
             if visible[1] and visible[1].handle ~= last_handle then
-                last_handle, selected = visible[1].handle, 1
+                last_handle, selected = visible[1].handle, preferred or 1
             end
+            local refused = status == "edit_refused" or status == "refused"
             local rows = {
-                text.new { height = 34, text = header or "Clipboard history", text_align = "left", fill = 0x25334c, color = 0xdce7fa, radius = 7 },
+                text.new {
+                    height = 34, text = header or "Clipboard history", text_align = "left", radius = 7,
+                    fill = refused and 0x402b39 or 0x25334c, color = refused and 0xf2c4ce or 0xdce7fa,
+                },
             }
             local count = math.min(#visible, math.max(0, math.floor((height - 42) / 42)))
+            selected = math.max(1, math.min(selected, count))
             for i = count + 1, #visible do visible[i] = nil end
+            local interactive = status == "ready" or status == "refused" or status == "edit_refused"
             for i, entry in ipairs(visible) do
-                rows[#rows + 1] = history_row(entry, list_width, i == selected, status == "ready" or status == "refused")
+                rows[#rows + 1] = history_row(entry, list_width, i == selected, interactive)
             end
+            local right_width = width - list_width - gap
+            local entry = visible[selected]
+            local actions = entry and interactive and height >= 130 and right_width >= 150
+            local right = { preview_pane(entry, right_width, actions and height - 44 or height) }
+            if actions then right[2] = history_actions(entry, right_width) end
             return layout.row {
                 width = width, height = height, gap = gap, fill = 0x121a29, children = {
                     layout.column { width = list_width, height = height, gap = 4, children = rows },
-                    preview_pane(visible[selected], width - list_width - gap, height),
+                    layout.column { width = right_width, height = height, gap = 8, children = right },
                 },
             }
         end,
@@ -149,8 +182,12 @@ return function()
             elseif key.name == "Up" and selected > 1 then
                 selected = selected - 1
                 return true
-            elseif key.name == "Return" and visible[selected] then
+            elseif key.name == "Return" then
                 return clipboard.restore(visible[selected])
+            elseif key.name == "p" or key.name == "P" then
+                return pin_action(visible[selected])
+            elseif key.name == "Delete" then
+                return clipboard.remove(visible[selected])
             end
         end,
     }

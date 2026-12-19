@@ -9,6 +9,7 @@ test {
         @import("apps/icons.zig"),
         @import("apps/launch.zig"),
         @import("clipboard/history.zig"),
+        @import("clipboard/edit.zig"),
         @import("clipboard/watch.zig"),
         @import("clipboard/restore.zig"),
         @import("control.zig"),

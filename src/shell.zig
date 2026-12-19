@@ -184,6 +184,9 @@ pub const Action = union(enum) {
     popup_toggle,
     surface_toggle: SurfaceAction,
     clipboard_restore: u64,
+    clipboard_pin: u64,
+    clipboard_unpin: u64,
+    clipboard_remove: u64,
 };
 
 /// One copied rectangle with optional paint, text, and click action.
@@ -477,11 +480,12 @@ pub const ViewState = struct {
 /// Borrow clipboard rows and at most one selected multiline preview for this view.
 pub const ClipboardView = struct {
     /// Presentation state of the one live watcher request.
-    pub const Status = enum { loading, ready, restoring, refused, unavailable };
+    pub const Status = enum { loading, ready, restoring, refused, unavailable, updating, edit_refused };
     status: Status,
     base: u64,
     time_seconds: i64,
     entries: []const ClipboardList.Entry,
+    preferred: usize = 0,
     preview: ?*const Preview.Result = null,
 };
 
@@ -513,7 +517,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try out.writeByte('}');
     }
     if (state.clipboard) |clip| {
-        try out.print(",clipboard_status='{s}',clipboard_entries={{", .{@tagName(clip.status)});
+        try out.print(",clipboard_status='{s}',clipboard_preferred={d},clipboard_entries={{", .{ @tagName(clip.status), clip.preferred + 1 });
         for (clip.entries, 0..) |*entry, index| {
             try out.print(
                 "{{handle={d},age={d},bytes={d},image={},pinned={},excerpt=",
@@ -685,7 +689,7 @@ fn appId(value: Lua.Value) !AppId {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -742,5 +746,8 @@ fn action(value: Lua.Value) !Action {
         .popup_toggle => .popup_toggle,
         .surface_toggle => .{ .surface_toggle = .{ .name = surface_name orelse return error.ViewAction, .launcher_gap = launcher_gap } },
         .clipboard_restore => .{ .clipboard_restore = target },
+        .clipboard_pin => .{ .clipboard_pin = target },
+        .clipboard_unpin => .{ .clipboard_unpin = target },
+        .clipboard_remove => .{ .clipboard_remove = target },
     };
 }

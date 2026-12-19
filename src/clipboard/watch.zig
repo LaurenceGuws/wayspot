@@ -7,6 +7,7 @@ const Stop = @import("../stop.zig");
 const History = @import("history.zig");
 const Control = @import("../control.zig");
 const Restore = @import("restore.zig");
+const Edit = @import("edit.zig");
 const List = @import("list.zig");
 const Preview = @import("preview.zig");
 const Self = @This();
@@ -306,6 +307,11 @@ fn command(self: *Self, directory: i32) !void {
         if (std.mem.eql(u8, packet, List.request)) {
             var buffer: [List.receipt_capacity]u8 = undefined;
             const receipt = List.list(self.history, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);
+            return self.control.reply(receipt);
+        }
+        if (Edit.kindOf(packet[0])) |kind| {
+            var buffer: [List.receipt_capacity]u8 = undefined;
+            const receipt = Edit.apply(self.history, kind, packet, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);
             return self.control.reply(receipt);
         }
         if (packet[0] == Preview.operation) {
