@@ -1,0 +1,68 @@
+local outputs = require("wattle.outputs")
+local layer = require("wattle.layer")
+local layout = require("wattle.layout")
+local text = require("wattle.text")
+local button = require("wattle.button")
+local workspaces = require("snowman.workspaces")
+local windows = require("snowman.windows")
+local focus = require("snowman.focus")
+
+local function bar(output)
+    return layer.new {
+        output = output.name,
+        edge = "bottom", width = "fill", height = 44,
+        margin = 8, reserve = true,
+        view = function()
+            local width, height = layer.size()
+            local label_width = math.min(152, width)
+            local row = {
+                text.new {
+                    width = label_width, fill = 0x273151, radius = 8,
+                    text = output.name .. " · " .. width,
+                },
+            }
+            local room = width - label_width
+            local spaces = workspaces.list()
+            local tasks = windows.list()
+            if spaces then
+                for i = 1, math.min(6, #spaces, math.floor(room / 42)) do
+                    local space = spaces[i]
+                    row[#row + 1] = button.new {
+                        width = 36, radius = 8, text = tostring(space.id),
+                        fill = space.active and 0xf0bd8b or 0x252d40,
+                        color = space.active and 0x251a16 or 0xe8edff,
+                        action = focus.workspace(space.id),
+                    }
+                    room = room - 42
+                end
+            elseif room >= 170 then
+                row[#row + 1] = text.new {
+                    width = 164, radius = 8, text = "Snowman unavailable", fill = 0x333d57,
+                }
+                room = room - 170
+            end
+            if tasks then
+                for i = 1, math.min(3, #tasks, math.floor(room / 136)) do
+                    local task = tasks[i]
+                    row[#row + 1] = button.new {
+                        width = 130, radius = 8, text = task.title,
+                        fill = task.active and 0xadc7fa or 0x252d40,
+                        color = task.active and 0x18233b or 0xe8edff,
+                        action = focus.window(task.id),
+                    }
+                end
+            end
+            return layout.row { height = height, gap = 6, fill = 0x121623, children = row }
+        end,
+    }
+end
+
+return {
+    layers = function()
+        local bars = {}
+        for _, output in ipairs(outputs.list()) do
+            bars[#bars + 1] = bar(output)
+        end
+        return bars
+    end,
+}

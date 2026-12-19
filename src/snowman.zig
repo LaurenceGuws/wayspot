@@ -148,53 +148,67 @@ pub fn receive(fd: i32, buffer: []u8) !?[]const u8 {
     return buffer[0..n];
 }
 
-/// Read and validate one bounded desktop projection.
-pub fn read(fd: i32, allocator: std.mem.Allocator, output: []const u8) !?Snapshot {
-    var buffer: [64 * 1024]u8 = undefined;
-    const bytes = (try receive(fd, &buffer)) orelse return null;
-    return try parse(allocator, bytes, output);
-}
+/// Parsed once per watch receipt and projected separately for each layer.
+pub const Report = struct {
+    parsed: std.json.Parsed(Joined),
+
+    /// Validate the receipt and normalize focus-independent window order.
+    pub fn init(allocator: std.mem.Allocator, bytes: []const u8) !Report {
+        const parsed = try std.json.parseFromSlice(Joined, allocator, bytes, .{ .ignore_unknown_fields = true });
+        errdefer parsed.deinit();
+        const report = parsed.value;
+        if (!report.ok or !std.mem.eql(u8, schema, report.schema) or !std.mem.eql(u8, "desktop_get", report.operation) or
+            !report.data.windows_mapped_filter or report.data.incarnation_id.len != 32) return error.DesktopReceipt;
+        for (report.data.incarnation_id) |ch| if (!std.ascii.isDigit(ch) and (ch < 'a' or ch > 'f')) return error.DesktopReceipt;
+        std.mem.sort(Window, report.data.windows, {}, struct {
+            fn less(_: void, a: Window, b: Window) bool {
+                return a.id < b.id;
+            }
+        }.less);
+        return .{ .parsed = parsed };
+    }
+
+    /// Release the receipt after all live views have been projected.
+    pub fn deinit(self: Report) void {
+        self.parsed.deinit();
+    }
+
+    /// Copy this output's workspace and windows for its view.
+    pub fn project(self: Report, output: []const u8) Snapshot {
+        const report = self.parsed.value;
+        var result: Snapshot = .{ .incarnation = report.data.incarnation_id[0..32].* };
+        result.focused = if (report.data.human) |human| human.focused_window else null;
+        const output_id: ?u64 = for (report.data.monitors) |m| {
+            if (m.enabled and std.mem.eql(u8, output, m.name)) break m.logical_output_id;
+        } else null;
+        for (report.data.workspaces) |item| {
+            if (item.owner != null or item.id == 0) continue;
+            if (output_id != null and item.presented_output_id == output_id) result.workspace = item.id;
+            if (result.workspace_count == max_records) continue;
+            result.workspaces[result.workspace_count] = .{ .id = item.id, .occupied = item.mapped_window_count != 0 };
+            result.workspace_count += 1;
+        }
+        for (report.data.windows) |item| {
+            if (!item.mapped or item.id == 0 or result.workspace != item.workspace_id) continue;
+            var record: Snapshot.Caption = .{ .id = item.id };
+            var label = if (item.title.len != 0) item.title else item.app_id;
+            if (label.len == 0 or !std.unicode.utf8ValidateSlice(label)) label = "Untitled";
+            var len = @min(label.len, record.bytes.len);
+            while (len < label.len and (label[len] & 0xc0) == 0x80) len -= 1;
+            for (label[0..len], record.bytes[0..len]) |ch, *dest| dest.* = if (ch < 32 or ch == 127) ' ' else ch;
+            record.len = len;
+            result.windows[result.window_count] = record;
+            result.window_count += 1;
+            if (result.window_count == max_records) break;
+        }
+        return result;
+    }
+};
 
 fn parse(allocator: std.mem.Allocator, bytes: []const u8, output: []const u8) !Snapshot {
-    const parsed = try std.json.parseFromSlice(Joined, allocator, bytes, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    const report = parsed.value;
-    if (!report.ok or !std.mem.eql(u8, schema, report.schema) or !std.mem.eql(u8, "desktop_get", report.operation) or
-        !report.data.windows_mapped_filter or report.data.incarnation_id.len != 32) return error.DesktopReceipt;
-    for (report.data.incarnation_id) |ch| if (!std.ascii.isDigit(ch) and (ch < 'a' or ch > 'f')) return error.DesktopReceipt;
-    var result: Snapshot = .{ .incarnation = report.data.incarnation_id[0..32].* };
-    result.focused = if (report.data.human) |human| human.focused_window else null;
-    const output_id: ?u64 = for (report.data.monitors) |m| {
-        if (m.enabled and std.mem.eql(u8, output, m.name)) break m.logical_output_id;
-    } else null;
-    for (report.data.workspaces) |item| {
-        if (item.owner != null or item.id == 0) continue;
-        if (output_id != null and item.presented_output_id == output_id) result.workspace = item.id;
-        if (result.workspace_count == max_records) continue;
-        result.workspaces[result.workspace_count] = .{ .id = item.id, .occupied = item.mapped_window_count != 0 };
-        result.workspace_count += 1;
-    }
-    // Snowman's observation order can change on focus. Task chips must not
-    // move under the pointer just because the user selected one.
-    std.mem.sort(Window, report.data.windows, {}, struct {
-        fn less(_: void, a: Window, b: Window) bool {
-            return a.id < b.id;
-        }
-    }.less);
-    for (report.data.windows) |item| {
-        if (!item.mapped or item.id == 0 or result.workspace != item.workspace_id) continue;
-        var record: Snapshot.Caption = .{ .id = item.id };
-        var label = if (item.title.len != 0) item.title else item.app_id;
-        if (label.len == 0 or !std.unicode.utf8ValidateSlice(label)) label = "Untitled";
-        var len = @min(label.len, record.bytes.len);
-        while (len < label.len and (label[len] & 0xc0) == 0x80) len -= 1;
-        for (label[0..len], record.bytes[0..len]) |ch, *dest| dest.* = if (ch < 32 or ch == 127) ' ' else ch;
-        record.len = len;
-        result.windows[result.window_count] = record;
-        result.window_count += 1;
-        if (result.window_count == max_records) break;
-    }
-    return result;
+    const report = try Report.init(allocator, bytes);
+    defer report.deinit();
+    return report.project(output);
 }
 
 test "desktop task projection uses exact output and human-owned workspaces" {

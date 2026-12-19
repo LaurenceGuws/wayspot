@@ -81,9 +81,18 @@ receives no automatic desktop argument. Calling a Snowman source in that
 view requests one shared watch. Imports alone don't connect to Snowman.
 Lua decides what to draw while the data is unavailable.
 
-The canary supports one layer. The view runs at first mount and when
-the watched desktop changes, not per paint. Edit the config and restart
-the resident to change it.
+For one bar per output, see [the output-fit example](assets/examples/taskbar-outputs.lua).
+The `layers = function() ... end` factory runs after Wattle discovers the
+startup outputs. Iterate `require("wattle.outputs").list()` and return a
+layer for each output name you want. `width = "fill"` fits a top/bottom
+bar between the side margins; `height = "fill"` does the same vertically
+for a left/right bar. `layer.size()` inside the view returns its actual
+logical width and height after compositor configure. It doesn't guess
+from the monitor's physical display mode. A new layer configure reruns the view. Restart the resident to
+enumerate newly attached outputs.
+
+Views run on first configure, size changes and changes to watched data,
+not per paint.
 
 ## Clipboard history
 

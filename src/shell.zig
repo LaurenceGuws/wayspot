@@ -9,6 +9,8 @@ pub const Layer = struct {
     edge: enum { top, bottom, left, right } = .bottom,
     width: u32 = 928,
     height: u32 = 52,
+    fill_width: bool = false,
+    fill_height: bool = false,
     margin: u32 = 0,
     reserve: bool = true,
     view: Lua.Callback,
@@ -30,19 +32,23 @@ pub const Layer = struct {
                 config.edge = std.meta.stringToEnum(@FieldType(Layer, "edge"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerEdge;
             } else if (eq(key, "reserve")) {
                 config.reserve = entry.value.boolean() orelse return error.ExpectedBoolean;
-            } else {
-                matched: {
-                    inline for (.{ "width", "height", "margin" }) |field| {
-                        if (eq(key, field)) {
-                            @field(config, field) = try number(entry.value, if (eq(field, "margin")) 64 else 4096);
-                            break :matched;
-                        }
-                    }
-                    return error.UnknownField;
+            } else if (eq(key, "width") or eq(key, "height")) {
+                const fill = if (entry.value.string()) |text| eq(text, "fill") else false;
+                if (eq(key, "width")) {
+                    config.fill_width = fill;
+                    if (!fill) config.width = try number(entry.value, 8192);
+                } else {
+                    config.fill_height = fill;
+                    if (!fill) config.height = try number(entry.value, 8192);
                 }
-            }
+            } else if (eq(key, "margin")) {
+                config.margin = try number(entry.value, 64);
+            } else return error.UnknownField;
         }
-        if (!has_render or config.width == 0 or config.height == 0 or @as(u64, config.width) * config.height > 4 * 1024 * 1024)
+        const horizontal = config.edge == .top or config.edge == .bottom;
+        if (!has_render or config.width == 0 or config.height == 0 or
+            @as(u64, config.width) * config.height > 4 * 1024 * 1024 or
+            (config.fill_width and !horizontal) or (config.fill_height and horizontal))
             return error.LayerConfig;
         return config;
     }
@@ -97,7 +103,7 @@ pub const Frame = struct {
                         inline for (.{ "x", "y", "width", "height", "radius", "fill", "hover", "color" }) |field| {
                             if (eq(key, field)) {
                                 const color_field = eq(field, "fill") or eq(field, "hover") or eq(field, "color");
-                                @field(node, field) = try number(entry.value, if (color_field) 0xffffff else 4096);
+                                @field(node, field) = try number(entry.value, if (color_field) 0xffffff else 8192);
                                 break :matched;
                             }
                         }
@@ -121,7 +127,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = 32 * 1024, .callbacks = 2 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = 32 * 1024, .callbacks = max_layers + 2 }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -149,6 +155,57 @@ pub const Runtime = struct {
     }
 };
 
+/// Bounded number of simultaneously mounted Lua layers.
+pub const max_layers = 8;
+
+/// Startup surface declaration, either one layer or a Lua output factory.
+pub const Plan = union(enum) {
+    one: Layer,
+    outputs: Lua.Callback,
+};
+
+/// Output identity offered by Wattle discovery. Width is obtained separately
+/// from the compositor's actual layer configure, not guessed from mode pixels.
+pub const Output = struct { name: []const u8 };
+
+/// Owned layer declarations for one startup topology.
+pub const Layers = struct {
+    items: [max_layers]Layer = undefined,
+    count: usize = 0,
+};
+
+/// Evaluate the output factory and retain one private view per returned layer.
+pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callback, outputs: []const Output) !Layers {
+    var storage: [20 * 1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&storage);
+    try out.writeAll("return {");
+    for (outputs) |output| {
+        try out.writeAll("{name=");
+        try literal(&out, output.name);
+        try out.writeAll("},");
+    }
+    try out.writeAll("}");
+    const vm = &runtime.vm;
+    // zig-audit: acknowledge discard
+    // reason: The output factory consumes this protected argument result.
+    _ = try vm.run(out.buffered());
+    defer vm.discardResult();
+    const value = try vm.callWithResult(factory, 100_000);
+    var layers: Layers = .{};
+    var entries = try value.array(max_layers);
+    defer entries.deinit();
+    while (entries.next()) |entry| {
+        const spec = try Layer.parse(allocator, vm, entry);
+        const name = spec.output orelse return error.LayerOutputRequired;
+        for (layers.items[0..layers.count]) |earlier| {
+            if (eq(name, earlier.output.?)) return error.DuplicateLayerOutput;
+        }
+        layers.items[layers.count] = spec;
+        layers.count += 1;
+    }
+    return layers;
+}
+
 /// Captions are always quoted data. Escape every byte, not just quotes, so
 /// compositor-provided text cannot contribute syntax to the bootstrap call.
 fn literal(out: *std.Io.Writer, bytes: []const u8) !void {
@@ -159,11 +216,17 @@ fn literal(out: *std.Io.Writer, bytes: []const u8) !void {
 
 /// Rebuild the view from the latest desktop state, not from a paint callback.
 pub fn renderFrame(runtime: *Runtime, layer: Layer, snapshot: ?*const Snowman.Snapshot) !Frame {
+    return renderSized(runtime, layer, layer.width, layer.height, snapshot);
+}
+
+/// Pass the actual logical dimensions from Wattle's layer configure.
+pub fn renderSized(runtime: *Runtime, layer: Layer, width: u32, height: u32, snapshot: ?*const Snowman.Snapshot) !Frame {
     const vm = &runtime.vm;
     var storage: [24 * 1024]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
+    try out.print("return {{width={d},height={d}", .{ width, height });
     if (snapshot) |data| {
-        try out.writeAll("return { workspaces = {");
+        try out.writeAll(",desktop={ workspaces = {");
         for (data.workspaces[0..data.workspace_count]) |workspace| try out.print(
             "{{id={d},active={},occupied={}}},",
             .{ workspace.id, workspace.id == data.workspace, workspace.occupied },
@@ -175,13 +238,14 @@ pub fn renderFrame(runtime: *Runtime, layer: Layer, snapshot: ?*const Snowman.Sn
             try out.writeAll("},");
         }
         try out.writeAll("} }");
-    } else try out.writeAll("return nil");
+    }
+    try out.writeByte('}');
     // zig-audit: acknowledge discard
     // reason: The retained callback consumes this protected chunk's result slot.
     _ = try vm.run(out.buffered());
     defer vm.discardResult();
     const value = try vm.callWithResult(layer.view, 100_000);
-    return Frame.read(value, layer.width, layer.height);
+    return Frame.read(value, width, height);
 }
 
 fn eq(a: []const u8, b: []const u8) bool {

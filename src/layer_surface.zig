@@ -1,4 +1,4 @@
-//! Presents one Lua-authored layer and dispatches actions from painted hit targets. The display owns buffers and input; Snowman owns focus.
+//! Presents authored layers over one display and dispatches actions from painted hit targets. The display owns buffers and input; Snowman owns focus.
 const std = @import("std");
 const wattle = @import("wattle_panel_window");
 const Window = wattle.Window;
@@ -40,68 +40,102 @@ const Hits = struct {
     }
 };
 
+const Panel = struct {
+    allocator: std.mem.Allocator,
+    config: Shell.Layer,
+    output: [96]u8 = undefined,
+    output_len: usize,
+    surface: *Window.Surface,
+    renderer: *render.Renderer,
+    painter: ?*ui.Painter = null,
+    scale: u32 = 0,
+    extent: ?Window.Extent = null,
+    view: Shell.Frame = .{},
+    snapshot: ?Snowman.Snapshot = null,
+    staged: Hits = .{},
+    painted: Hits = .{},
+    pressed: ?Snowman.Target = null,
+    pointer: ?[2]f64 = null,
+
+    fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
+        const extent = panel.extent orelse return;
+        const snapshot = if (panel.snapshot) |*value| value else null;
+        panel.view = Shell.renderSized(vm, panel.config, extent.width, extent.height, snapshot) catch |err| {
+            std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
+            return;
+        };
+        panel.surface.invalidate();
+    }
+
+    fn movePointer(panel: *Panel, point: ?[2]f64) void {
+        const before = if (panel.pointer) |at| panel.painted.at(at[0], at[1]) else null;
+        const after = if (point) |at| panel.painted.at(at[0], at[1]) else null;
+        panel.pointer = point;
+        if (!std.meta.eql(before, after)) panel.surface.invalidate();
+    }
+
+    fn close(panel: *Panel) void {
+        panel.surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
+        if (panel.painter) |painter| painter.deinit();
+    }
+};
+
 allocator: std.mem.Allocator,
-config: Shell.Layer,
+arena: std.mem.Allocator,
+plan: Shell.Plan,
 vm: *Shell.Runtime,
-view: Shell.Frame = .{},
 domain: wattle.Domain,
 display: *Window.Display = undefined,
-surface: ?*Window.Surface = null,
 renderer: *render.Renderer,
-painter: ?*ui.Painter = null,
-scale: u32 = 0,
-output: [96]u8 = undefined,
-output_len: usize = 0,
+panels: [Shell.max_layers]?Panel = @splat(null),
+mounted: bool = false,
 endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
+watch_attempted: bool = false,
 receipt: i32 = -1,
 deadline: ?u64 = null,
 startup_deadline: ?u64,
-snapshot: ?Snowman.Snapshot = null,
-staged: Hits = .{},
-painted: Hits = .{},
-pressed: ?Snowman.Target = null,
-pointer: ?[2]f64 = null,
 
-/// Start private panel discovery without claiming any desktop services.
-pub fn open(init: std.process.Init, vm: *Shell.Runtime, config: Shell.Layer, now: u64) !*Self {
+/// Open one Wattle connection for all Lua layers.
+pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: Shell.Plan, now: u64) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
-        .max_textures = ui.glyph_cache_capacity,
+        .max_textures = ui.glyph_cache_capacity * Shell.max_layers,
         .max_texture_bytes = 16 * 1024 * 1024,
-        .max_total_texture_bytes = 16 * 1024 * 1024,
+        .max_total_texture_bytes = 32 * 1024 * 1024,
     } });
     errdefer renderer.deinit();
-    self.* = .{ .allocator = init.gpa, .config = config, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
+    self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
-        .surfaces = 1,
+        .surfaces = Shell.max_layers,
         .buffers_per_surface = 3,
         .max_side = 8192,
         .max_buffer_bytes = 16 * 1024 * 1024,
-        .mapped_bytes = 48 * 1024 * 1024,
+        .mapped_bytes = 96 * 1024 * 1024,
         .seat_name = "seat0",
         .compose_locale = "C.UTF-8",
     });
     return self;
 }
 
-/// Retire the panel, its watch, and local graphics resources.
+/// Retire each surface before closing their shared display and feed.
 pub fn close(self: *Self) void {
     Snowman.close(self.watch);
     Snowman.close(self.receipt);
-    if (self.surface) |surface| surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
+    for (&self.panels) |*slot| if (slot.*) |*panel| panel.close();
     self.display.destroy() catch |err| std.log.warn("layer display retirement: {t}", .{err});
     self.domain.deinit() catch |err| std.log.warn("layer domain retirement: {t}", .{err});
-    if (self.painter) |painter| painter.deinit();
     self.renderer.deinit();
     self.allocator.destroy(self);
 }
 
-/// Whether Wattle has submitted a frame for this panel.
+/// Whether any of the Lua layers has submitted a frame.
 pub fn hasPresented(self: *const Self) bool {
-    const surface = self.surface orelse return false;
-    return surface.presents != 0;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.surface.presents != 0) return true;
+    };
+    return false;
 }
 
 /// Borrow a poll descriptor without retaining a prepared read.
@@ -118,40 +152,39 @@ pub fn advanceDisplay(self: *Self, revents: i16) !void {
     try self.display.advance(interest);
 }
 
-/// Adopt a changed desktop snapshot and request a repaint.
+/// Read one receipt; each subscribed view gets only its own output's projection.
 pub fn observe(self: *Self) !void {
-    const current = (try Snowman.read(self.watch, self.allocator, self.output[0..self.output_len])) orelse return;
-    if (self.snapshot) |*previous| {
-        const prior: *const Snowman.Snapshot = previous;
-        if (!std.mem.eql(u8, &prior.incarnation, &current.incarnation)) return error.DesktopIncarnationChanged;
-        if (prior.workspace == current.workspace and prior.focused == current.focused and
-            std.meta.eql(prior.workspaces[0..prior.workspace_count], current.workspaces[0..current.workspace_count]) and
-            std.meta.eql(prior.windows[0..prior.window_count], current.windows[0..current.window_count])) return;
-    }
-    self.snapshot = current;
-    self.refreshView();
-}
-
-fn refreshView(self: *Self) void {
-    // An invalid view leaves the last painted geometry intact.
-    self.view = Shell.renderFrame(self.vm, self.config, if (self.snapshot) |*value| value else null) catch |err| {
-        std.log.warn("Lua layer view rejected: {t} {s}", .{ err, self.vm.vm.lastDiagnostic() });
-        return;
+    var buffer: [64 * 1024]u8 = undefined;
+    const bytes = (try Snowman.receive(self.watch, &buffer)) orelse return;
+    const report = try Snowman.Report.init(self.allocator, bytes);
+    defer report.deinit();
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        const current = report.project(panel.output[0..panel.output_len]);
+        if (panel.snapshot) |*previous| {
+            const prior: *const Snowman.Snapshot = previous;
+            if (!same(&prior.incarnation, &current.incarnation)) return error.DesktopIncarnationChanged;
+            if (prior.workspace == current.workspace and prior.focused == current.focused and
+                std.meta.eql(prior.workspaces[0..prior.workspace_count], current.workspaces[0..current.workspace_count]) and
+                std.meta.eql(prior.windows[0..prior.window_count], current.windows[0..current.window_count])) continue;
+        }
+        panel.snapshot = current;
+        if (panel.view.snowman) panel.refresh(self.vm);
     };
-    if (self.surface) |surface| surface.invalidate();
 }
 
-/// Lose the optional feed without losing the Wattle surface or resident.
+/// Lose the optional feed without losing any Wattle surfaces.
 pub fn snowmanUnavailable(self: *Self) void {
     Snowman.close(self.watch);
     Snowman.close(self.receipt);
     self.watch = -1;
     self.receipt = -1;
     self.endpoint = null;
-    self.snapshot = null;
-    self.pressed = null;
     self.deadline = null;
-    self.refreshView();
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.snapshot = null;
+        panel.pressed = null;
+        if (panel.view.snowman) panel.refresh(self.vm);
+    };
 }
 
 fn subscribe(self: *Self, env: *const std.process.Environ.Map) !void {
@@ -181,19 +214,74 @@ pub fn receiveFocus(self: *Self) !void {
 
 /// Next bounded startup or action wait, or immediate queued input.
 pub fn wait(self: *const Self, now: u64) ?u64 {
-    if (self.surface) |surface| if (self.display.input.hasFor(surface.surface)) return 0;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (self.display.input.hasFor(panel.surface.surface)) return 0;
+    };
     const end = self.startup_deadline orelse self.deadline orelse return null;
     return end -| now;
 }
 
-fn movePointer(self: *Self, surface: *Window.Surface, point: ?[2]f64) void {
-    const before = if (self.pointer) |at| self.painted.at(at[0], at[1]) else null;
-    const after = if (point) |at| self.painted.at(at[0], at[1]) else null;
-    self.pointer = point;
-    if (!std.meta.eql(before, after)) surface.invalidate();
+fn mount(self: *Self) !bool {
+    var outputs: [Window.output_capacity]Shell.Output = undefined;
+    var count: usize = 0;
+    for (self.display.outputSnapshot()) |slot| {
+        const output = slot orelse continue;
+        if (output.name.len == 0 or output.name.len > 96) continue;
+        outputs[count] = .{ .name = output.name };
+        count += 1;
+    }
+    if (count == 0) return false;
+    const layers: Shell.Layers = switch (self.plan) {
+        .one => |spec| blk: {
+            if (spec.output) |name| if (self.display.outputNamed(name) == null) return false;
+            var layers: Shell.Layers = .{ .count = 1 };
+            layers.items[0] = spec;
+            break :blk layers;
+        },
+        .outputs => |factory| try Shell.plan(self.vm, self.arena, factory, outputs[0..count]),
+    };
+    for (layers.items[0..layers.count], 0..) |spec, i| {
+        const name = spec.output orelse outputs[0].name;
+        const output = self.display.outputNamed(name) orelse return error.LayerOutputMissing;
+        const margin: i32 = @intCast(spec.margin);
+        const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer = .{
+            .output = output,
+            .namespace = "wayspot-shell",
+            .level = .top,
+            .anchor = .{
+                .top = spec.edge == .top or spec.fill_height,
+                .bottom = spec.edge == .bottom or spec.fill_height,
+                .left = spec.edge == .left or spec.fill_width,
+                .right = spec.edge == .right or spec.fill_width,
+            },
+            .exclusive_zone = if (!spec.reserve) 0 else @intCast(switch (spec.edge) {
+                .top, .bottom => spec.height,
+                .left, .right => spec.width,
+            }),
+            .keyboard = .none,
+            .margin = .{
+                if (spec.edge == .top or spec.fill_height) margin else 0,
+                if (spec.edge == .right or spec.fill_width) margin else 0,
+                if (spec.edge == .bottom or spec.fill_height) margin else 0,
+                if (spec.edge == .left or spec.fill_width) margin else 0,
+            },
+            .fill_width = spec.fill_width,
+            .fill_height = spec.fill_height,
+        } });
+        var panel: Panel = .{
+            .allocator = self.allocator,
+            .config = spec,
+            .surface = surface,
+            .renderer = self.renderer,
+            .output_len = name.len,
+        };
+        @memcpy(panel.output[0..name.len], name);
+        self.panels[i] = panel;
+    }
+    return true;
 }
 
-/// Reconcile output discovery, pointer input, and frame publication.
+/// Reconcile configured dimensions, route input, and publish each layer.
 pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     if (self.deadline) |end| if (now >= end) {
         Snowman.close(self.receipt);
@@ -201,97 +289,81 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         self.deadline = null;
         std.log.warn("layer focus receipt timed out", .{});
     };
-    if (self.surface == null and self.display.ready()) {
-        const name = for (self.display.outputSnapshot()) |slot| {
-            const output = slot orelse continue;
-            if (self.config.output) |target| if (!same(target, output.name)) continue;
-            if (output.name.len == 0 or output.name.len > self.output.len) continue;
-            break output.name;
-        } else null;
-        if (name) |output| {
-            self.output_len = output.len;
-            @memcpy(self.output[0..output.len], output);
-            const margin: i32 = @intCast(self.config.margin);
-            self.surface = try Window.Surface.create(self.display, .{ .width = self.config.width, .height = self.config.height }, .{ .layer = .{
-                .output = self.display.outputNamed(output),
-                .namespace = "wayspot-shell",
-                .level = .top,
-                .anchor = .{
-                    .top = self.config.edge == .top,
-                    .bottom = self.config.edge == .bottom,
-                    .left = self.config.edge == .left,
-                    .right = self.config.edge == .right,
-                },
-                .exclusive_zone = if (!self.config.reserve) 0 else @intCast(switch (self.config.edge) {
-                    .top, .bottom => self.config.height,
-                    .left, .right => self.config.width,
-                }),
-                .keyboard = .none,
-                .margin = switch (self.config.edge) {
-                    .top => .{ margin, 0, 0, 0 },
-                    .right => .{ 0, margin, 0, 0 },
-                    .bottom => .{ 0, 0, margin, 0 },
-                    .left => .{ 0, 0, 0, margin },
-                },
-            } });
-            // Render even without Snowman; only a consumed source opens a watch.
-            self.refreshView();
-            if (self.view.snowman) self.subscribe(env) catch |err|
-                std.log.info("layer Snowman data unavailable: {t}", .{err});
-        }
-    }
+    if (!self.mounted and self.display.ready()) self.mounted = try self.mount();
     if (self.startup_deadline) |end| {
-        if (self.surface != null) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
+        if (self.mounted) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
     }
-    if (self.surface) |surface| {
-        for (0..64) |_| {
-            const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
-            if (event != .input) continue;
-            switch (event.input.value) {
-                .pointer_enter => |ent| self.movePointer(surface, .{ ent.at.x.toDouble(), ent.at.y.toDouble() }),
-                .motion => |motion| self.movePointer(surface, .{ motion.at.x.toDouble(), motion.at.y.toDouble() }),
-                .pointer_leave => {
-                    self.pressed = null;
-                    self.movePointer(surface, null);
-                },
-                .button => |button| {
-                    if (button.code != 272) continue;
-                    const hit = self.painted.at(button.at.x.toDouble(), button.at.y.toDouble());
-                    if (button.pressed) {
-                        self.pressed = hit;
-                        continue;
-                    }
-                    const pressed = self.pressed;
-                    self.pressed = null;
-                    if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?) or self.receipt >= 0) continue;
-                    if (self.snapshot) |*snapshot| if (snapshot.contains(hit.?)) {
-                        self.receipt = self.endpoint.?.focus(snapshot.incarnation, hit.?) catch |err| {
-                            std.log.warn("layer focus not sent: {t}", .{err});
-                            continue;
-                        };
-                        self.deadline = now + 1000;
-                    };
-                },
-                else => {},
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.surface.logical) |extent| {
+            if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
+                panel.extent = extent;
+                panel.refresh(self.vm);
             }
         }
-        switch (try surface.draw(self, paint)) {
-            .closed => return error.LayerClosed,
-            .presented => self.painted = self.staged,
-            else => {},
+        if (!self.watch_attempted and panel.view.snowman) {
+            self.watch_attempted = true;
+            self.subscribe(env) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
         }
-    }
+        self.turnPanel(panel, now) catch |err| switch (err) {
+            error.LayerClosed => {
+                panel.close();
+                slot.* = null;
+            },
+            else => return err,
+        };
+    };
     for (0..16) |_| switch (try self.display.flushSome()) {
         .transferred => continue,
         .idle, .blocked, .interrupted => break,
     };
 }
 
+fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
+    const surface = panel.surface;
+    for (0..64) |_| {
+        const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
+        if (event != .input) continue;
+        switch (event.input.value) {
+            .pointer_enter => |ent| panel.movePointer(.{ ent.at.x.toDouble(), ent.at.y.toDouble() }),
+            .motion => |motion| panel.movePointer(.{ motion.at.x.toDouble(), motion.at.y.toDouble() }),
+            .pointer_leave => {
+                panel.pressed = null;
+                panel.movePointer(null);
+            },
+            .button => |button| {
+                if (button.code != 272) continue;
+                const hit = panel.painted.at(button.at.x.toDouble(), button.at.y.toDouble());
+                if (button.pressed) {
+                    panel.pressed = hit;
+                    continue;
+                }
+                const pressed = panel.pressed;
+                panel.pressed = null;
+                if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?) or self.receipt >= 0) continue;
+                const endpoint = self.endpoint orelse continue;
+                if (panel.snapshot) |*snapshot| if (snapshot.contains(hit.?)) {
+                    self.receipt = endpoint.focus(snapshot.incarnation, hit.?) catch |err| {
+                        std.log.warn("layer focus not sent: {t}", .{err});
+                        continue;
+                    };
+                    self.deadline = now + 1000;
+                };
+            },
+            else => {},
+        }
+    }
+    switch (try surface.draw(panel, paint)) {
+        .closed => return error.LayerClosed,
+        .presented => panel.painted = panel.staged,
+        else => {},
+    }
+}
+
 fn rgb(value: u32) render.Rgb {
     return .{ .red = @truncate(value >> 16), .green = @truncate(value >> 8), .blue = @truncate(value) };
 }
 
-fn paint(self: *Self, frame: Window.Frame) !void {
+fn paint(self: *Panel, frame: Window.Frame) !void {
     if (self.scale != frame.scale or self.painter == null) {
         if (self.painter) |painter| painter.deinit();
         self.painter = null;

@@ -19,7 +19,7 @@ local function stack(spec, vertical)
     return node
 end
 
-local input, needs_snowman, focus_allowed
+local input, extent, output_list, needs_snowman, focus_allowed
 
 local function list(name)
     needs_snowman = true
@@ -28,8 +28,17 @@ local function list(name)
 end
 
 local modules = {
+    ["wattle.outputs"] = {
+        list = function()
+            return assert(output_list, "outputs.list() is only available while building layers")
+        end,
+    },
     ["wattle.layer"] = {
         new = function(spec) return spec end,
+        size = function()
+            assert(extent, "layer.size() is only available while rendering a layer")
+            return extent.width, extent.height
+        end,
     },
     ["wattle.layout"] = {
         row = function(spec) return stack(spec, false) end,
@@ -111,20 +120,33 @@ local function environment()
     }
 end
 
+local function wrap(spec)
+    assert(type(spec.view) == "function", "layer.view must be a function")
+    local view = spec.view
+    spec.view = function(frame)
+        input, extent, needs_snowman = frame.desktop, frame, false
+        local tree = view()
+        input, extent = nil, nil
+        local nodes = {}
+        resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
+        return { nodes = nodes, snowman = needs_snowman }
+    end
+    return spec
+end
+
 -- Retained by the host, never installed in either global environment.
 return function(config)
     if config == 0 then return environment() end
-    if type(config.layer) ~= "table" then return config end
-    local spec = config.layer
-    assert(type(spec.view) == "function", "layer.view must be a function")
-    local view, width, height = spec.view, spec.width or 928, spec.height or 52
-    spec.view = function(snapshot)
-        input, needs_snowman = snapshot, false
-        local tree = view()
-        input = nil
-        local nodes = {}
-        resolve(tree, 0, 0, width, height, nodes, 0)
-        return { nodes = nodes, snowman = needs_snowman }
+    if type(config.layer) == "table" then wrap(config.layer) end
+    if type(config.layers) == "function" then
+        local factory = config.layers
+        config.layers = function(outputs)
+            output_list = outputs
+            local layers = factory()
+            output_list = nil
+            for _, spec in ipairs(layers) do wrap(spec) end
+            return layers
+        end
     end
     return config
 end

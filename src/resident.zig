@@ -38,6 +38,7 @@ pub const Config = struct {
     wallpaper: ?[]const u8 = null,
     clipboard: ?Clipboard.Config = null,
     layer: ?Shell.Layer = null,
+    layers: ?Lua.Callback = null,
 };
 
 const LegacyConfig = struct {
@@ -131,8 +132,11 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.clipboard = try parseClipboardConfig(allocator, entry.value);
         } else if (std.mem.eql(u8, key, "layer")) {
             config.layer = try Shell.Layer.parse(allocator, &vm.vm, entry.value);
+        } else if (std.mem.eql(u8, key, "layers")) {
+            config.layers = try vm.vm.retain(entry.value);
         } else return error.UnknownField;
     }
+    if (config.layer != null and config.layers != null) return error.ConflictingLayerConfig;
     return config;
 }
 
@@ -202,7 +206,8 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var clipboard: Clipboard.Resident = .{};
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
-    var layer: ?*LayerSurface = if (config.layer) |panel| LayerSurface.open(init, &vm, panel, now(init.io)) catch |err| blk: {
+    const layer_plan: ?Shell.Plan = if (config.layers) |factory| .{ .outputs = factory } else if (config.layer) |spec| .{ .one = spec } else null;
+    var layer: ?*LayerSurface = if (layer_plan) |panel| LayerSurface.open(init, arena.allocator(), &vm, panel, now(init.io)) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
@@ -274,7 +279,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         .wallpaper_outputs = if (wallpaper) |*service| service.count() else 0,
                         .tray = config.tray,
                         .tray_items = if (tray) |*service| service.count() else 0,
-                        .layer = if (layer) |panel| if (panel.hasPresented()) @as([]const u8, "visible") else "starting" else if (config.layer != null) "failed" else "disabled",
+                        .layer = if (layer) |panel| if (panel.hasPresented()) @as([]const u8, "visible") else "starting" else if (layer_plan != null) "failed" else "disabled",
                     }, .{}, &writer);
                     try writer.writeByte('\n');
                     control.reply(writer.buffered());
@@ -612,4 +617,39 @@ test "importing the catalogue or a source does not open a feed unless a view rea
     const frame = try Shell.renderFrame(&vm, config.layer.?, null);
     try t.expect(!frame.snowman);
     try t.expectEqualStrings("Wattle only", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+}
+
+test "Lua output factory fits two named layers and views see configured logical size" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(arena.allocator(), &vm,
+        \\local layer = require("wattle.layer")
+        \\local outputs = require("wattle.outputs")
+        \\local text = require("wattle.text")
+        \\return { layers = function()
+        \\    local specs = {}
+        \\    for _, output in ipairs(outputs.list()) do
+        \\        specs[#specs + 1] = layer.new {
+        \\            output = output.name, width = "fill", height = 44,
+        \\            view = function()
+        \\                local width, height = layer.size()
+        \\                return text.new {text = output.name .. ":" .. width, width = width, height = height}
+        \\            end,
+        \\        }
+        \\    end
+        \\    return specs
+        \\end }
+    );
+    const layers = try Shell.plan(&vm, arena.allocator(), config.layers.?, &.{ .{ .name = "left" }, .{ .name = "right" } });
+    try t.expectEqual(2, layers.count);
+    try t.expect(layers.items[0].fill_width and layers.items[1].fill_width);
+    const first = try Shell.renderSized(&vm, layers.items[0], 1264, 44, null);
+    const second = try Shell.renderSized(&vm, layers.items[1], 1008, 44, null);
+    try t.expectEqualStrings("left:1264", first.nodes[0].bytes[0..first.nodes[0].len]);
+    try t.expectEqualStrings("right:1008", second.nodes[0].bytes[0..second.nodes[0].len]);
+    try t.expectEqual(1008, second.nodes[0].width);
 }
