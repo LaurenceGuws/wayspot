@@ -81,50 +81,34 @@ receives no automatic desktop argument. Calling a Snowman source in that
 view requests one shared watch. Imports alone don't connect to Snowman.
 Lua decides what to draw while the data is unavailable.
 
-For one bar per output, see [the output-fit example](assets/examples/taskbar-outputs.lua).
-The `layers = function() ... end` factory runs after Wattle discovers the
-startup outputs. Iterate `require("wattle.outputs").list()` and return a
-layer for each output name you want. Each record has `name`, optional
-`logical = { x, y, width, height }`, and optional `pixels = { width, height }`.
-When logical geometry isn't advertised, the example uses a fixed height. `width = "fill"` fits a top/bottom
-bar between the side margins; `height = "fill"` does the same vertically
-for a left/right bar. `layer.size()` inside the view returns its actual
-logical width and height after compositor configure. It doesn't guess
-from the monitor's physical display mode. A new layer configure reruns the view. Restart the resident to
+Run the combined canary from the checkout, with any other resident stopped:
+
+```sh
+./zig-out/bin/wayspot resident assets/examples/taskbar.lua
+```
+
+The `layers` factory creates one bar per startup output using
+`wattle.outputs.list()`. Each output has a name and optional `logical` and
+`pixels` geometry. The configured height uses logical geometry when available;
+`width = "fill"` fits the bar between the side margins. The view uses the actual
+configured `wattle.layer.size()` to decide what fits. Restart the resident to
 enumerate newly attached outputs.
 
-Views run on first configure, size changes and changes to watched data,
-not per paint.
+Right-click a bar to acquire keyboard focus. Left/Right select a workspace,
+Enter focuses it, and Escape or another right-click leaves keyboard mode.
+Selection is per bar, and ordinary left-click still works. Keyboard mode
+expires after 15 seconds of inactivity.
 
-[The keyboard canary](assets/examples/taskbar-keyboard.lua) uses the same layer
-and focus actions. Right-click the bar to enter keyboard mode, Left/Right to
-select, Enter to focus the selected workspace, and Escape or another
-right-click to leave. A layer only opts in by defining `on_key`, and receives
-no keys until the compositor confirms focus. The handler receives the XKB
-name in `key.name` on release. Return `true` to redraw, `keyboard.leave()`
-to leave, or the same focus action a button uses. An activation leaves
-keyboard mode before sending focus. An idle keyboard mode expires after
-15 seconds.
+The Alerts chip reads `wayspot.notifications.active_count()`, which is 0 or 1:
+the active notification, not unread or retained history. `wayspot.tray.items()`
+provides live item IDs and icon handles. Lua places them with `wattle.image`,
+and `tray.activate(id)` targets the current registration on left-click.
+Named-only icons currently get a dot. Importing a module does not start its
+service; unavailable services have explicit fallbacks. Views run on configure
+and watched data changes, not per paint.
 
-The taskbar's alerts chip reads `require("wayspot.notifications").active_count()`
-(or `require("wayspot").notifications.active_count()`). This reports the
-resident's **currently active** notification, not unread or retained history.
-The current service keeps only the newest presentation, so the count is
-zero or one. If the service is disabled or has not claimed its D-Bus name,
-the result is `nil, "unavailable"`. Only views that read the count are rebuilt
-when it changes; importing the module does not activate the service.
-
-The WAYSPOT chip uses `radius = 14, corner_style = "continuous"`.
-Set `corner_style = "circular"` to compare the two shapes at the same radius.
-Existing nodes default to circular.
-
-[The tray canary](assets/examples/taskbar-tray.lua) uses `wayspot.tray.items()`
-for live item IDs, titles, and optional icon handles. Lua places the icons
-with `wattle.image`; pixels stay in Zig and Wattle draws them at the authored
-size. Left-click routes `tray.activate(id)` to the current registered app.
-The canary uses supplied pixmaps, with a fallback chip for named-only icons.
-It does not open menus or popups. Importing the module does not start the tray
-service.
+The WAYSPOT chip uses `radius = 14, corner_style = "continuous"`. Leave the
+field out for circular corners at the same radius.
 
 ## Clipboard history
 
