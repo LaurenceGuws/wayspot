@@ -298,6 +298,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         } else |err| control.reject(err);
                     } else control.reject(error.WallpaperDisabled);
                 },
+                .popup_toggle => {
+                    if (layer) |panel| {
+                        if (panel.togglePopup(tick)) |_| control.reply("ok\n") else |err| control.reject(err);
+                    } else control.reject(error.PopupUnavailable);
+                },
                 .status => {
                     var buffer: [1024]u8 = undefined;
                     var writer: std.Io.Writer = .fixed(&buffer);
@@ -962,4 +967,34 @@ test "Lua popup owns a separate view and key handler without changing its bar" {
     const frame = try Shell.renderFrame(&vm, .{ .width = popup.width, .height = popup.height, .view = popup.view }, null);
     try t.expectEqualStrings("Search apps", frame.nodes[0].bytes[0..frame.nodes[0].len]);
     try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "Escape" })) == .leave);
+}
+
+test "the bundled taskbar mounts through the same restricted Lua profile" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local taskbar = require("wayspot.taskbar")
+        \\assert(load == nil and io == nil and os == nil)
+        \\return { layers = taskbar.layers, tray = false, notifications = false }
+    );
+    const layers = try Shell.plan(&vm, t.allocator, config.layers.?, &.{.{ .name = "local-output" }});
+    try t.expectEqual(1, layers.count);
+    const spec = layers.items[0];
+    defer t.allocator.free(spec.output.?);
+    const frame = try Shell.renderSized(&vm, spec, 1100, 44, null);
+    var anchor = false;
+    for (frame.nodes[0..frame.count]) |node| {
+        if (node.action) |intent| if (intent == .popup_toggle) {
+            anchor = true;
+        };
+    }
+    try t.expect(anchor);
+    const popup = spec.popup.?;
+    try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "space", .pressed = true, .logo = true })) == .none);
+    // Press takes ownership; Space's matching release closes even when
+    // the compositor delivered the Meta release before it.
+    try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "space" })) == .leave);
+    try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "space" })) == .none);
 }

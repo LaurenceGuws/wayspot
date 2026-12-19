@@ -38,9 +38,19 @@ local function taskbar(output)
     -- Each output owns its own keyboard selection. Never derive logical size from mode pixels.
     local selected, visible_workspaces = nil, {}
     local query, app_index, visible_apps = "", 1, {}
+    local shortcut_down = false
     local bar_height = output.logical and math.max(32, math.min(56, output.logical.height // 16)) or 44
 
     local function launcher_key(key)
+        if key.name == "space" then
+            if key.pressed and key.logo and not key.control and not key.alt and not key.shift then
+                shortcut_down = true
+                return
+            elseif not key.pressed and shortcut_down then
+                shortcut_down = false
+                return keyboard.leave()
+            end
+        end
         if key.control or key.alt or key.logo then return end
         if key.text then
             local input = string.gsub(key.text, "%c", "")
@@ -154,7 +164,7 @@ local function taskbar(output)
             end
 
             local opened = popup.visible()
-            if not opened then query, app_index, visible_apps = "", 1, {} end
+            if not opened then query, app_index, visible_apps, shortcut_down = "", 1, {}, false end
             local focused = keyboard.focused() and not opened
             if focused then
                 add(text.new {

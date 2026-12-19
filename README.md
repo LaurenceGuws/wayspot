@@ -26,6 +26,7 @@ wayspot apps terminal           # Search installed applications
 wayspot org.gnome.Nautilus.desktop  # Launch an exact desktop ID, if installed
 wayspot resident                # Start the configured services in the foreground
 wayspot resident status         # Inspect the resident for this Wayland session
+wayspot popup toggle            # Toggle the mounted Lua popup
 wayspot notifications history   # Print retained notifications
 wayspot wallpaper rotate        # Ask the running wallpaper service to rotate
 wayspot help clipboard watch    # Show capture options
@@ -80,6 +81,19 @@ It imports built-in modules by the capability they expose:
 receives no automatic desktop argument. Calling a Snowman source in that
 view requests one shared watch. Imports alone don't connect to Snowman.
 Lua decides what to draw while the data is unavailable.
+
+A resident profile can reuse the same bundled taskbar without loading another
+file:
+
+```lua
+local taskbar = require("wayspot.taskbar")
+return { notifications = true, tray = true, layers = taskbar.layers }
+```
+
+Bind `wayspot popup toggle` as a compositor shortcut to open that popup
+without starting another resident. The bundled Apps popup handles Meta+Space
+itself once it has keyboard focus, closing on Space release. This preserves
+Snowman's existing exclusive-layer behavior and does not bind lone Meta.
 
 Run the combined canary from the checkout, with any other resident stopped:
 

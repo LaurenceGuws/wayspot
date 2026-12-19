@@ -5,7 +5,7 @@ const posix = std.posix;
 const Self = @This();
 
 /// Exact command packet names admitted on the same-UID session socket.
-pub const Command = enum { rotate, status };
+pub const Command = enum { rotate, status, popup_toggle };
 const capacity = 1024;
 const request_timeout_ms = 2000;
 const receipt_timeout_ms = 30_000;

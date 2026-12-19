@@ -39,6 +39,7 @@ const Action = enum {
     tray,
     resident,
     status,
+    popup_toggle,
     clipboard_watch,
     completion,
 };
@@ -71,6 +72,9 @@ const command_tree: G.Command = .{
         .{ .name = "resident", .description = "Run the unified desktop resident", .action = .resident, .literal_arguments = true, .arguments = &.{
             .{ .name = "CONFIG", .description = "Override the default Lua config in the XDG config directory", .min = 0 },
         }, .children = &.{.{ .name = "status", .description = "Query the resident status", .action = .status, .delimiter = .forbidden }} },
+        .{ .name = "popup", .description = "Control the authored resident popup", .require_child = true, .children = &.{
+            .{ .name = "toggle", .description = "Toggle the popup at its painted button", .action = .popup_toggle, .delimiter = .forbidden },
+        } },
         .{ .name = "clipboard", .description = "Capture private clipboard history", .require_child = true, .children = &.{
             .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
                 .{ .name = "PRIVATE_DIRECTORY", .description = "Existing owner-only history directory" },
@@ -238,6 +242,7 @@ noinline fn perform(init: std.process.Init, call: G.Invocation, argv: []const []
         .clipboard_watch => try runClipboard(init, call.argument(0).?.text, if (call.argument(1)) |value| value.text else "{}"),
         .resident => try resident.run(init, if (call.argument(0)) |arg| arg.text else null),
         .status => try resident.request(init, .status),
+        .popup_toggle => try resident.request(init, .popup_toggle),
         .tray => try runTray(init),
         .wallpaper => try runWallpaper(init, call.argument(0).?.text),
         .rotate => {
@@ -555,6 +560,7 @@ test "grammar preserves capability routing and literal argument boundaries" {
         .{ .argv = &.{"tray"}, .action = .tray },
         .{ .argv = &.{"resident"}, .action = .resident },
         .{ .argv = &.{ "resident", "status" }, .action = .status },
+        .{ .argv = &.{ "popup", "toggle" }, .action = .popup_toggle },
         .{ .argv = &.{ "resident", "-config" }, .action = .resident },
         .{ .argv = &.{ "clipboard", "watch", "/private", "{}" }, .action = .clipboard_watch },
         .{ .argv = &.{ "completion", "bash" }, .action = .completion },

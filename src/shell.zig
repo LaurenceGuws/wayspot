@@ -280,7 +280,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + 2 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + 3 }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -288,6 +288,16 @@ pub const Runtime = struct {
         });
         errdefer self.vm.deinit();
         self.bootstrap = try self.vm.retain(try self.vm.run(@embedFile("shell.lua")));
+        const register_taskbar = try self.vm.retain(try self.vm.call(self.bootstrap, 1, 100_000));
+        // zig-audit: acknowledge discard
+        // reason: The embedded recipe uses the same restricted environment as authored Lua.
+        _ = try self.vm.call(self.bootstrap, 0, 100_000);
+        // zig-audit: acknowledge discard
+        // reason: Pass the borrowed table of Lua functions to the private module register.
+        _ = try self.vm.runWithEnvironment(@embedFile("wayspot-taskbar.lua"));
+        // zig-audit: acknowledge discard
+        // reason: Registration has no public return value.
+        _ = try self.vm.callWithResult(register_taskbar, 100_000);
         self.vm.discardResult();
     }
 
@@ -521,6 +531,7 @@ pub const KeyEffect = union(enum) { none, redraw, leave, activate: Action };
 pub const Key = struct {
     name: []const u8,
     text: []const u8 = "",
+    pressed: bool = false,
     shift: bool = false,
     control: bool = false,
     alt: bool = false,
@@ -538,7 +549,7 @@ pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
         try out.writeAll(",text=");
         try literal(&out, key.text);
     }
-    try out.print(",shift={},control={},alt={},logo={}}}", .{ key.shift, key.control, key.alt, key.logo });
+    try out.print(",pressed={},shift={},control={},alt={},logo={}}}", .{ key.pressed, key.shift, key.control, key.alt, key.logo });
     // zig-audit: acknowledge discard
     // reason: The bounded callback consumes this protected chunk's result.
     _ = try vm.run(out.buffered());

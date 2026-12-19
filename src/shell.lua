@@ -288,6 +288,12 @@ end
 -- Retained by the host, never installed in either global environment.
 return function(config)
     if config == 0 then return environment() end
+    if config == 1 then
+        -- Native initialization supplies the already evaluated, bundled recipe.
+        return function(recipe)
+            modules["wayspot.taskbar"] = { layers = assert(recipe.layers) }
+        end
+    end
     if type(config.layer) == "table" then wrap(config.layer) end
     if type(config.layers) == "function" then
         local factory = config.layers

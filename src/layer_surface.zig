@@ -613,6 +613,33 @@ fn leaveKeyboard(panel: *Panel, target: ?Shell.Action, now: u64) !void {
     panel.keyboard_deadline = now + 1000;
 }
 
+/// Toggle the popup from the same-user session command, using the same
+/// painted anchor as a click. Prefer the bar showing the focused window.
+pub fn togglePopup(self: *Self, now: u64) !void {
+    if (self.popup) |*live| return leaveKeyboard(live.parent, null, now);
+    const Anchor = struct { panel: *Panel, bounds: render.Rect };
+    var best: ?Anchor = null;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.config.popup == null or panel.keyboard != .idle or !currentAction(&panel.view, .popup_toggle)) continue;
+        for (panel.painted.items[0..panel.painted.count]) |hit| {
+            if (hit.target != .popup_toggle) continue;
+            const anchor: Anchor = .{ .panel = panel, .bounds = hit.bounds };
+            if (best == null) best = anchor;
+            if (panel.snapshot) |*desktop| if (desktop.focused) |id| {
+                if (desktop.contains(.{ .kind = .window, .id = id })) {
+                    try self.openPopup(anchor.panel, anchor.bounds, now);
+                    if (self.popup == null) return error.PopupKeyboardBusy;
+                    return;
+                }
+            };
+            break;
+        }
+    };
+    const anchor = best orelse return error.PopupUnavailable;
+    try self.openPopup(anchor.panel, anchor.bounds, now);
+    if (self.popup == null) return error.PopupKeyboardBusy;
+}
+
 fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
     if (self.popup != null or parent.keyboard != .idle) return;
     const spec = parent.config.popup orelse return;
@@ -774,7 +801,10 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 if (panel.keyboard != .focused or key.repeated) continue;
                 const view = self.popupPanel(panel) orelse panel;
                 const input = if (key.pressed and (panel.keyboard_mode != null or view != panel)) key.utf8() else "";
-                if ((key.pressed or key.compose_consumed) and input.len == 0) continue;
+                // A popup may recognize a modifier chord on press, but decide
+                // to release its lease only after the chord's key has gone up.
+                const shortcut_press = key.pressed and view != panel and key.modifiers.logo;
+                if ((key.pressed or key.compose_consumed) and input.len == 0 and !shortcut_press) continue;
                 const handler = view.config.on_key orelse continue;
                 var storage: [64]u8 = undefined;
                 const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse if (input.len != 0) "" else continue;
@@ -782,6 +812,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 const effect = Shell.onKey(self.vm, handler, .{
                     .name = name,
                     .text = input,
+                    .pressed = key.pressed,
                     .shift = key.modifiers.shift,
                     .control = key.modifiers.control,
                     .alt = key.modifiers.alt,
