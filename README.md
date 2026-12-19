@@ -57,8 +57,7 @@ one.
 
 The config runs once at startup and returns a table with known keys.
 Lua has a restricted base library plus `string`, `table`, and `math`.
-There is no general filesystem or process API; `require` only loads
-built-in Wayspot modules. Set `wallpaper` to an absolute image directory
+There is no general filesystem or process API. Set `wallpaper` to an absolute image directory
 to enable it; omit it or use `nil` to leave it off. The old JSON-only
 `picker` and `shell` keys do not enable a UI.
 
@@ -101,19 +100,31 @@ return {
 }
 ```
 
-## Clipboard surface canary
+## Example flavors
 
-[clipboard.lua](assets/examples/clipboard.lua) is a separate example profile
-with an anchored clipboard history popup. Point it at an existing, owner-only
-history directory. It lists up to eight recent text/image entries with type,
-age, size and pin state; no payload, search, or preview is exposed to Lua.
-Click an entry or select it with the arrow keys and Enter. The popup closes
-after the watcher confirms the restored selection. Paste manually into the
-application you were using. Escape closes without a restore.
+Each directory is an ordinary profile with one entrypoint, `resident.lua`.
+Use one flavor at a time in a Wayland session. From the checkout:
 
-## Lua shell canary
+```sh
+./zig-out/bin/wayspot resident examples/windows/resident.lua
+```
 
-The [taskbar](assets/examples/taskbar.lua) is an ordinary resident config.
+- [Windows-inspired](examples/windows/resident.lua): bottom taskbar and Apps popup.
+- [GNOME-inspired](examples/gnome/resident.lua): top panel with workspaces and a focused-window title.
+- [myBeautifulDesktop](examples/myBeautifulDesktop/resident.lua): small clipboard popup playground. Set `history_directory` to an existing, owner-only directory to enable capture and restore.
+
+To make your own, copy a flavor directory and edit its entrypoint or its local
+`views/` files. No new build target or directory discovery is involved.
+Only the GNOME and Windows examples use the Snowman workspace/window feed.
+
+The clipboard example lists up to eight retained entries. Click or press Enter
+to restore the selected copy, then paste manually. Escape closes without
+restoring. It does not show clipboard content, search, or previews.
+
+## Taskbar capabilities
+
+The bundled taskbar, used by the Windows example, is still available as
+`require("wayspot.taskbar")`. Its source is separate from the playground.
 It imports built-in modules by the capability they expose:
 
 - `wattle.layer` declares the surface.
@@ -126,7 +137,7 @@ It imports built-in modules by the capability they expose:
   sends the action after a matching click.
 
 `require("wayspot")` is an index of the same built-ins, grouped under
-`wattle` and `snowman`. Nothing is loaded from disk. The layer's `view()`
+`wattle` and `snowman`. The built-ins themselves do not load from disk. The layer's `view()`
 receives no automatic desktop argument. Calling a Snowman source in that
 view requests one shared watch. Imports alone don't connect to Snowman.
 Lua decides what to draw while the data is unavailable.
@@ -143,12 +154,6 @@ Bind `wayspot popup toggle` as a compositor shortcut to open that popup
 without starting another resident. The bundled Apps popup handles Meta+Space
 itself once it has keyboard focus, closing on Space release. This preserves
 Snowman's existing exclusive-layer behavior and does not bind lone Meta.
-
-Run the combined canary from the checkout, with any other resident stopped:
-
-```sh
-./zig-out/bin/wayspot resident assets/examples/taskbar.lua
-```
 
 The `layers` factory creates one bar per startup output using
 `wattle.outputs.list()`. Each output has a name and optional `logical` and

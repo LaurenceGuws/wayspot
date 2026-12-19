@@ -306,7 +306,7 @@ pub const Runtime = struct {
         _ = try self.vm.call(self.bootstrap, 0, 100_000);
         // zig-audit: acknowledge discard
         // reason: Pass the borrowed table of Lua functions to the private module register.
-        _ = try self.vm.runWithEnvironment(@embedFile("wayspot-taskbar.lua"));
+        _ = try self.vm.runWithEnvironment(@embedFile("taskbar.lua"));
         // zig-audit: acknowledge discard
         // reason: Registration has no public return value.
         _ = try self.vm.callWithResult(register_taskbar, 100_000);

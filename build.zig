@@ -94,7 +94,6 @@ fn addDependencies(
     const sound_c = sound_translate.createModule();
     const roots = [_]*Build.Module{ product, tests };
     for (roots) |root| {
-        root.addAnonymousImport("wayspot-taskbar.lua", .{ .root_source_file = b.path("assets/examples/taskbar.lua") });
         root.addImport("wattle_panel_window", wattle.module("wattle_window"));
         root.addImport("wattle_ui", wattle.module("wattle_ui"));
         root.addImport("wattle_render", wattle.module("wattle_render"));
