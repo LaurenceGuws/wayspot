@@ -193,9 +193,16 @@ local modules = {
         window = function(id) focus_allowed = true; return { kind = "window", id = id } end,
     },
 }
+local import_local
 local function import(name)
+    assert(type(name) == "string", "require expects a module name")
     if name ~= "wayspot" then
-        return copy(assert(modules[name], "unknown Wayspot module"))
+        local builtin = modules[name]
+        if builtin then return copy(builtin) end
+        local namespace = string.match(name, "^[^.]+")
+        assert(namespace ~= "wayspot" and namespace ~= "wattle" and namespace ~= "snowman", "unknown Wayspot module: " .. name)
+        assert(import_local, "unknown Wayspot module: " .. name)
+        return import_local(name)
     end
     -- Construct the index without opening services. Calling a source is what
     -- declares a need for live data.
@@ -307,6 +314,22 @@ return function(config)
         -- Native initialization supplies the already evaluated, bundled recipe.
         return function(recipe)
             modules["wayspot.taskbar"] = { layers = assert(recipe.layers) }
+        end
+    end
+    if config == 2 then
+        return function(compile, provider)
+            local cache, loading = {}, {}
+            import_local = function(name)
+                if cache[name] ~= nil then return cache[name] end
+                assert(not loading[name], "cyclic local Lua import: " .. name)
+                loading[name] = true
+                local chunk, diagnostic = compile(provider, name, environment())
+                assert(chunk, diagnostic or "cannot load local Lua module: " .. name)
+                local value = chunk()
+                if value == nil then value = true end
+                cache[name], loading[name] = value, nil
+                return value
+            end
         end
     end
     if type(config.layer) == "table" then wrap(config.layer) end

@@ -62,6 +62,25 @@ built-in Wayspot modules. Set `wallpaper` to an absolute image directory
 to enable it; omit it or use `nil` to leave it off. The old JSON-only
 `picker` and `shell` keys do not enable a UI.
 
+### Split a profile into components
+
+Keep one entrypoint, `resident.lua` or `snowman.lua`. For example:
+
+```text
+~/.config/wayspot/
+├── snowman.lua
+└── myBeautifulComponents/
+    └── clipboard.lua
+```
+
+From that profile, `require("myBeautifulComponents.clipboard")` loads the exact
+relative `myBeautifulComponents/clipboard.lua` file and caches its return
+value. There is no directory scan, `init.lua` convention, or search path.
+Load modules at startup and keep their values in locals for your callbacks.
+Built-in `wayspot.*`, `wattle.*`, and `snowman.*` cannot be shadowed. Local
+modules must be ordinary files inside the profile directory, without
+symlinks in the module path. The resident configures its services once.
+
 ### Wallpaper per output
 
 Use the output names reported by the compositor. An exact match pins a PNG or

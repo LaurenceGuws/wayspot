@@ -1,6 +1,7 @@
 //! Bounded regular-file configuration admission; never wait for a FIFO writer.
 const std = @import("std");
 const posix = std.posix;
+const Lua = @import("lua_mod");
 
 /// Read a stable regular file into caller storage; refuse truncation and nonregular paths.
 pub fn read(io: std.Io, path: []const u8, storage: []u8) ![]const u8 {
@@ -16,6 +17,10 @@ pub fn read(io: std.Io, path: []const u8, storage: []u8) ![]const u8 {
         .NONBLOCK = true,
         .NOCTTY = true,
     }, 0);
+    return readFile(io, fd, storage);
+}
+
+fn readFile(io: std.Io, fd: posix.fd_t, storage: []u8) ![]const u8 {
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
     const stat = try file.stat(io);
@@ -25,4 +30,87 @@ pub fn read(io: std.Io, path: []const u8, storage: []u8) ![]const u8 {
     if (len >= storage.len) return error.StreamTooLong;
     if (len != stat.size) return error.ResidentConfigChanged;
     return storage[0..len];
+}
+
+/// Startup-only Lua module files, rooted at one opened profile directory.
+pub const Modules = struct {
+    provider: Lua.SourceProvider = undefined,
+    storage: [16 * 1024 + 1]u8 = undefined,
+    root: ?std.Io.Dir = null,
+    io: std.Io = undefined,
+    files: usize = 0,
+    bytes: usize = 0,
+
+    /// Bind module admission to the selected profile, not the process cwd.
+    pub fn open(self: *Modules, io: std.Io, profile: []const u8) !void {
+        std.debug.assert(self.root == null);
+        const parent = std.fs.path.dirname(profile) orelse ".";
+        self.root = try std.Io.Dir.cwd().openDir(io, parent, .{});
+        self.io = io;
+        self.files = 0;
+        self.bytes = 0;
+        self.provider = .{ .storage = &self.storage, .read = provide };
+    }
+
+    /// Close imports after startup. A cached Lua result needs no native reads.
+    pub fn close(self: *Modules) void {
+        if (self.root) |dir| dir.close(self.io);
+        self.root = null;
+    }
+
+    fn provide(provider: *Lua.SourceProvider, name: []const u8) ?usize {
+        const self: *Modules = @fieldParentPtr("provider", provider);
+        const root = self.root orelse return null;
+        if (!validName(name) or self.files >= 32) return null;
+        const source = readModule(self.io, root.handle, name, provider.storage) catch return null;
+        if (self.bytes + source.len > 128 * 1024) return null;
+        self.files += 1;
+        self.bytes += source.len;
+        return source.len;
+    }
+};
+
+fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 160) return false;
+    var parts = std.mem.splitScalar(u8, name, '.');
+    var depth: usize = 0;
+    while (parts.next()) |part| {
+        depth += 1;
+        if (depth > 8 or part.len == 0 or !(std.ascii.isAlphabetic(part[0]) or part[0] == '_')) return false;
+        for (part[1..]) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn readModule(io: std.Io, root: posix.fd_t, name: []const u8, storage: []u8) ![]const u8 {
+    var dir = root;
+    defer if (dir != root) (std.Io.Dir{ .handle = dir }).close(io);
+    var parts = std.mem.splitScalar(u8, name, '.');
+    while (parts.next()) |part| {
+        if (parts.peek() != null) {
+            const next = try posix.openat(dir, part, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+            if (dir != root) (std.Io.Dir{ .handle = dir }).close(io);
+            dir = next;
+        } else {
+            var buffer: [165]u8 = undefined;
+            const filename = try std.fmt.bufPrint(&buffer, "{s}.lua", .{part});
+            const known = try (std.Io.Dir{ .handle = dir }).statFile(io, filename, .{ .follow_symlinks = false });
+            if (known.kind != .file) return error.ResidentConfigNotRegularFile;
+            const fd = try posix.openat(dir, filename, .{
+                .ACCMODE = .RDONLY,
+                .CLOEXEC = true,
+                .NOFOLLOW = true,
+                .NONBLOCK = true,
+                .NOCTTY = true,
+            }, 0);
+            return readFile(io, fd, storage);
+        }
+    }
+    return error.ModuleNameInvalid;
+}
+
+test "local Lua names are identifiers, not paths" {
+    try std.testing.expect(validName("myBeautifulComponents.clipboard"));
+    for ([_][]const u8{ "", "a..b", "../b", "/a", "a/b", "a\\b", "a.2b", "a.b.c.d.e.f.g.h.i", "a\x00b" }) |name|
+        try std.testing.expect(!validName(name));
 }

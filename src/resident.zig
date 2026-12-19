@@ -116,7 +116,15 @@ fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Shell.R
 fn readProfile(io: std.Io, allocator: std.mem.Allocator, vm: *Shell.Runtime, path: []const u8) !Config {
     var storage: [config_capacity]u8 = undefined;
     const bytes = try config_file.read(io, path, &storage);
-    if (std.mem.endsWith(u8, path, ".lua")) return parseLuaConfig(allocator, vm, bytes);
+    if (std.mem.endsWith(u8, path, ".lua")) {
+        try vm.modules.open(io, path);
+        defer vm.modules.close();
+        return parseLuaConfig(allocator, vm, bytes) catch |err| {
+            const diagnostic = vm.vm.lastDiagnostic();
+            if (diagnostic.len != 0) std.log.err("Wayspot profile {s}: {s}", .{ path, diagnostic });
+            return err;
+        };
+    }
     const raw = try std.json.parseFromSliceLeaky(LegacyConfig, allocator, bytes, .{ .allocate = .alloc_always });
     return .{ .shell = raw.shell, .picker = raw.picker, .notifications = raw.notifications, .tray = raw.tray, .wallpaper = if (raw.wallpaper) |directory| .{ .directory = try wallpaperPath(allocator, directory) } else null, .clipboard = raw.clipboard };
 }
@@ -573,6 +581,59 @@ test "resident config admits only bounded regular file bytes" {
     try std.testing.expectEqualSlices(u8, padded[0 .. padded.len - 1], try @import("config_file.zig").read(io, below, &bytes));
     const limit = try std.fmt.bufPrint(&path_buf, "{s}/limit", .{root});
     try std.testing.expectError(error.StreamTooLong, @import("config_file.zig").read(io, limit, &bytes));
+}
+
+test "profile requires local modules explicitly, caches exports, and refuses escaped files" {
+    const t = std.testing;
+    const io = t.io;
+    var fixture = t.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDir(io, "myBeautifulComponents", .default_dir);
+    try fixture.dir.createDir(io, "wayspot", .default_dir);
+    try fixture.dir.writeFile(io, .{ .sub_path = "wayspot/clipboard.lua", .data = "error('cannot shadow builtin')" });
+    try fixture.dir.writeFile(io, .{ .sub_path = "wayspot/typo.lua", .data = "return true" });
+    try fixture.dir.writeFile(io, .{ .sub_path = "myBeautifulComponents/options.lua", .data =
+        \\assert(io == nil and os == nil and package == nil and load == nil and _G == nil)
+        \\return { notifications = false }
+    });
+    try fixture.dir.writeFile(io, .{ .sub_path = "myBeautifulComponents/clipboard.lua", .data =
+        \\local options = require("myBeautifulComponents.options")
+        \\return { notifications = options.notifications, tray = false }
+    });
+    try fixture.dir.writeFile(io, .{ .sub_path = "myBeautifulComponents/cycle.lua", .data = "return require('myBeautifulComponents.cycle')" });
+    try fixture.dir.writeFile(io, .{ .sub_path = "myBeautifulComponents/loop.lua", .data = "while true do end" });
+    try fixture.dir.symLink(io, "clipboard.lua", "myBeautifulComponents/alias.lua", .{});
+    try fixture.dir.symLink(io, "myBeautifulComponents", "link", .{ .is_directory = true });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try fixture.dir.realPath(io, &root_buf)];
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/snowman.lua", .{root});
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    try fixture.dir.writeFile(io, .{ .sub_path = "snowman.lua", .data =
+        \\local component = require("myBeautifulComponents.clipboard")
+        \\assert(component == require("myBeautifulComponents.clipboard"))
+        \\assert(type(require("wayspot.clipboard").list) == "function")
+        \\return component
+    });
+    const config = try readProfile(io, arena.allocator(), &vm, path);
+    try t.expect(!config.notifications and !config.tray);
+    try t.expect(vm.modules.root == null);
+    try t.expectEqual(2, vm.modules.files);
+    for ([_][]const u8{ "require('link.clipboard')", "require('myBeautifulComponents.alias')", "require('../clipboard')", "require('wayspot.typo')", "require('myBeautifulComponents.cycle')" }) |bad| {
+        try t.expectError(error.ScriptRejected, profileSource(io, fixture.dir, path, arena.allocator(), &vm, bad));
+    }
+    try t.expectError(error.InstructionLimit, profileSource(io, fixture.dir, path, arena.allocator(), &vm, "require('myBeautifulComponents.loop')"));
+}
+
+fn profileSource(io: std.Io, fixture: std.Io.Dir, path: []const u8, allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []const u8) !Config {
+    try fixture.writeFile(io, .{ .sub_path = "snowman.lua", .data = source });
+    try vm.modules.open(io, path);
+    defer vm.modules.close();
+    return parseLuaConfig(allocator, vm, source);
 }
 
 test "resident poll distinguishes timeout from actual descriptor readiness" {
