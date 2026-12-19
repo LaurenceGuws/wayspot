@@ -294,6 +294,10 @@ The bar uses three resident modules:
   one submenu, while selecting a leaf closes the whole tray menu.
   Lua supplies the menu view and optional `height_for_rows(count)`, bounded by
   the popup's configured height.
+  A menu view supplies each actionable row as `row.action` and its optional
+  parent action as `menu.back`. Use them on buttons or return them from key
+  handlers. `tray.same_menu` and `tray.corresponding_row` let Lua preserve its
+  selection without handling D-Bus IDs or generations.
 - Click **Apps** to open the keyboard-first picker above its button. Type to
   rank installed applications using the same catalogue as the CLI. The
   launcher projects at most 16 labels at a time, not just the first 16 apps. Arrows or

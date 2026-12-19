@@ -9,6 +9,7 @@ const dbus_menu = @import("menu.zig");
 pub const MenuSnapshot = struct {
     item_id: u32,
     generation: u64,
+    depth: u8 = 0,
     layout: dbus_menu.Menu,
 };
 
@@ -31,6 +32,9 @@ const MenuTarget = struct {
 
 /// Maximum simultaneously visible tray menu levels, including the root.
 pub const menu_levels = 8;
+
+/// A menu navigation request; Back is not an application-supplied row ID.
+pub const Direction = union(enum) { child: i32, back };
 
 const OpenMenu = struct {
     target: MenuTarget,
@@ -248,7 +252,7 @@ pub const Feed = struct {
 
     /// Resolve a submenu or its parent without emitting a clicked event.
     /// The worker rechecks the painted layout before querying the new parent.
-    pub fn navigateMenu(self: *Feed, service: *const watcher.Watcher, item: u32, generation: u64, row_id: i32) !void {
+    pub fn navigateMenu(self: *Feed, service: *const watcher.Watcher, item: u32, generation: u64, direction: Direction) !void {
         self.observeMenu();
         if (!self.current or self.seen_revision != service.revision or self.worker != null) return error.TrayMenuStale;
         const open = if (self.open_menu) |*value| value else return error.TrayMenuUnavailable;
@@ -256,19 +260,22 @@ pub const Feed = struct {
         const shown = if (open.snapshot) |*value| value else return error.TrayMenuStale;
         if (shown.item_id != item or shown.generation != generation) return error.TrayMenuStale;
         var depth = open.depth;
-        const parent = if (row_id == -1) back: {
-            if (depth == 0) return error.TrayMenuSelectionInvalid;
-            depth -= 1;
-            break :back open.parents[depth];
-        } else child: {
-            if (row_id <= 0 or depth + 1 >= menu_levels or std.mem.indexOfScalar(i32, open.parents[0 .. depth + 1], row_id) != null)
+        const parent = switch (direction) {
+            .back => back: {
+                if (depth == 0) return error.TrayMenuSelectionInvalid;
+                depth -= 1;
+                break :back open.parents[depth];
+            },
+            .child => |row_id| child: {
+                if (row_id <= 0 or depth + 1 >= menu_levels or std.mem.indexOfScalar(i32, open.parents[0 .. depth + 1], row_id) != null)
+                    return error.TrayMenuSelectionInvalid;
+                for (shown.layout.rows[0..shown.layout.count]) |row| {
+                    if (row.id != row_id or !row.enabled or !row.visible or row.separator or !row.submenu) continue;
+                    depth += 1;
+                    break :child row_id;
+                }
                 return error.TrayMenuSelectionInvalid;
-            for (shown.layout.rows[0..shown.layout.count]) |row| {
-                if (row.id != row_id or !row.enabled or !row.visible or row.separator or !row.submenu) continue;
-                depth += 1;
-                break :child row_id;
-            }
-            return error.TrayMenuSelectionInvalid;
+            },
         };
         if (self.menu_generation == std.math.maxInt(i64)) return error.TrayMenuGenerationExhausted;
         const next = self.menu_generation + 1;
@@ -375,7 +382,7 @@ pub const Feed = struct {
             open.watch = watch;
             result.watch = null;
         }
-        open.snapshot = .{ .item_id = job.target.item.id, .generation = job.generation, .layout = result.layout };
+        open.snapshot = .{ .item_id = job.target.item.id, .generation = job.generation, .depth = @intCast(open.depth), .layout = result.layout };
         self.revision +%= 1;
         // Signals may already have arrived during the bounded fetch's round trips.
         self.observeMenu();

@@ -58,6 +58,44 @@ local function clipboard_action(kind, entry)
     return { kind = kind, id = entry.handle }
 end
 
+-- One authored view holds only its current actions and two snapshots for
+-- visual selection continuity. A row token never exposes its routing fields.
+local tray_context
+
+local function tray_action(token)
+    return tray_context and tray_context.actions and tray_context.actions[token]
+end
+
+local function tray_model(view)
+    if not view or not tray_context then return nil end
+    if view == tray_context.view then return tray_context.raw end
+    if view == tray_context.previous_view then return tray_context.previous_raw end
+end
+
+local function menu_action(kind, raw, row)
+    local token = {}
+    tray_context.actions[token] = { kind = kind, id = raw.item, generation = raw.generation, row = row }
+    return token
+end
+
+local function menu_view(raw)
+    if tray_context.view then return tray_context.view end
+    local view = { title = raw.title, rows = {} }
+    tray_context.view, tray_context.raw, tray_context.actions = view, raw, {}
+    if raw.depth > 0 then view.back = menu_action("tray_back", raw) end
+    for i, row in ipairs(raw.rows) do
+        local presented = {
+            label = row.label, checked = row.checked, submenu = row.submenu,
+            enabled = row.enabled, separator = row.separator,
+        }
+        if row.enabled and not row.separator then
+            presented.action = menu_action(row.submenu and "tray_navigate" or "tray_invoke", raw, row.id)
+        end
+        view.rows[i] = presented
+    end
+    return view
+end
+
 local modules = {
     ["wattle.field"] = {
         new = function(spec)
@@ -138,19 +176,31 @@ local modules = {
             assert(extent, "tray.menu() is only available while rendering a layer")
             needs_tray = true
             if extent.tray_items == nil then return nil, "unavailable" end
-            return extent.tray_menu
+            return extent.tray_menu and menu_view(extent.tray_menu)
         end,
         open_menu = function(id)
             tray_allowed = true
             return { kind = "tray_menu", id = id }
         end,
-        navigate_menu = function(item, generation, row)
-            tray_allowed = true
-            return { kind = "tray_navigate", id = item, generation = generation, row = row }
+        same_menu = function(a, b)
+            local left, right = tray_model(a), tray_model(b)
+            return left ~= nil and right ~= nil and left.item == right.item
+                and left.generation == right.generation and left.parent == right.parent
         end,
-        invoke_menu = function(item, generation, row)
-            tray_allowed = true
-            return { kind = "tray_invoke", id = item, generation = generation, row = row }
+        corresponding_row = function(previous, current, index)
+            local before, after = tray_model(previous), tray_model(current)
+            if not before or not after or before.item ~= after.item then return nil end
+            local id
+            if before.parent == after.parent then
+                local row = before.rows[index]
+                id = row and row.id
+            elseif before.depth == after.depth + 1 then
+                id = before.parent
+            end
+            if not id then return nil end
+            for i, row in ipairs(after.rows) do
+                if row.id == id and row.enabled and not row.separator then return i end
+            end
         end,
     },
     ["wattle.image"] = {
@@ -350,7 +400,9 @@ end
 
 local function action_available(action)
     if not action then return true end
-    if action.kind == "tray_activate" or action.kind == "tray_menu" or action.kind == "tray_invoke" or action.kind == "tray_navigate" then return tray_allowed end
+    if tray_action(action) then return true end
+    if action.kind == "tray_activate" or action.kind == "tray_menu" then return tray_allowed end
+    if action.kind == "tray_invoke" or action.kind == "tray_navigate" or action.kind == "tray_back" then return false end
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
     if action.kind == "clipboard_restore" or action.kind == "clipboard_pin"
@@ -407,7 +459,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset,
             text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
-            hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
+            hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }
     end
     if node.child then
@@ -500,6 +552,7 @@ local function wrap(spec)
         wrap(spec.popup)
     end
     assert(type(spec.view) == "function", "layer.view must be a function")
+    local context = {}
     if spec.on_key ~= nil then
         local on_key = spec.on_key
         assert(type(on_key) == "function", "layer.on_key must be a function")
@@ -509,12 +562,19 @@ local function wrap(spec)
             if result == clear_field then return { clear_field = true } end
             if result == true then return { redraw = true } end
             if not result then return {} end
-            assert(type(result) == "table" and action_available(result), "invalid keyboard action")
-            return { action = result }
+            tray_context = context
+            local valid = type(result) == "table" and action_available(result)
+            local packed = valid and (tray_action(result) or result)
+            tray_context = nil
+            assert(valid, "invalid keyboard action")
+            return { action = packed }
         end
     end
     local view = spec.view
     spec.view = function(frame)
+        context.previous_view, context.previous_raw = context.view, context.raw
+        context.view, context.raw, context.actions = nil, nil, nil
+        tray_context = context
         input, extent, needs_snowman, needs_notifications, needs_tray = frame.desktop, frame, false, false, false
         frame.icon_set, frame.icon_requests = {}, {}
         app_image_allowed, clipboard_image_allowed = false, nil
@@ -522,6 +582,7 @@ local function wrap(spec)
         input, extent = nil, nil
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
+        tray_context = nil
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, notification_icon_requested = frame.needs_notification_icon or false,
                  apps = frame.needs_apps or false,

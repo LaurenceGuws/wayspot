@@ -15,7 +15,7 @@ local function menu_height(rows)
 end
 
 return function()
-    local menu, generation, selected
+    local menu, selected
     local first, slots, wheel_remainder = 1, 0, 0
 
     local function last_start()
@@ -31,12 +31,6 @@ return function()
         first = start
         return visible
     end
-    local function action(row)
-        if not row or row.separator or not row.enabled then return end
-        local activate = row.submenu and tray.navigate_menu or tray.invoke_menu
-        return activate(menu.item, menu.generation, row.id)
-    end
-
     local function move(delta)
         if not menu then return end
         local rows = menu.rows
@@ -58,20 +52,9 @@ return function()
         view = function()
             local previous = menu
             menu = tray.menu()
-            if menu and menu.generation ~= generation then
-                local wanted
-                if previous and previous.item == menu.item then
-                    if previous.parent == menu.parent then
-                        wanted = selected and previous.rows[selected].id
-                    else
-                        wanted = previous.parent -- Return to the row that opened the child.
-                    end
-                end
-                generation, selected = menu.generation, nil
+            if menu and not tray.same_menu(previous, menu) then
+                selected = tray.corresponding_row(previous, menu, selected)
                 first, wheel_remainder = 1, 0
-                for i, row in ipairs(menu.rows) do
-                    if row.id == wanted and row.enabled and not row.separator then selected = i; break end
-                end
                 if not selected then move(1) end
             end
             local width, height = layer.size()
@@ -83,17 +66,13 @@ return function()
             local heading
             if not menu then
                 heading = text.new { height = header, text = "Loading menu…", text_align = "left", padding = side }
-            elseif menu.parent ~= 0 then
+            elseif menu.back then
                 heading = button.new { height = header, radius = 5, fill = 0x263651,
                     text = "‹ Back", text_align = "left", padding = side,
-                    action = tray.navigate_menu(menu.item, menu.generation, -1),
+                    action = menu.back,
                 }
             else
-                local items = tray.items()
-                local title
-                for _, item in ipairs(items or {}) do
-                    if item.id == menu.item then title = item.title; break end
-                end
+                local title = menu.title
                 title = title and string.gsub(title, "%c", " "):match("^%s*(.-)%s*$")
                 heading = text.new { height = header, text = title and title ~= "" and title or "Tray menu",
                     text_align = "left", padding = side, overflow = "ellipsis", color = 0xc8d7f2,
@@ -119,7 +98,7 @@ return function()
                             else
                                 local prefix = row.checked == nil and "" or row.checked and "✓ " or "○ "
                                 local label = prefix .. string.gsub(row.label, "%c", " ") .. (row.submenu and "  ›" or "")
-                                local invoke = action(row)
+                                local invoke = row.action
                                 local box = {
                                     height = row_height, text = label, text_align = "left", overflow = "ellipsis", padding = side,
                                     radius = 5, fill = i == selected and 0x344d72 or 0x1b263a,
@@ -160,14 +139,14 @@ return function()
                 if key.name == "Down" then return move(1) end
                 return
             end
-            if key.name == "Escape" and (not menu or menu.parent == 0) then return keyboard.leave() end
+            if key.name == "Escape" and (not menu or not menu.back) then return keyboard.leave() end
             if not menu then return end
             local row = selected and menu.rows[selected]
-            if (key.name == "Left" or key.name == "Escape") and menu.parent ~= 0 then
-                return tray.navigate_menu(menu.item, menu.generation, -1)
+            if (key.name == "Left" or key.name == "Escape") and menu.back then
+                return menu.back
             end
             if key.name == "Return" or (key.name == "Right" and row and row.submenu) then
-                return action(row)
+                return row and row.action
             end
         end,
     }

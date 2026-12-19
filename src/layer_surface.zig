@@ -1709,7 +1709,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             const live = if (self.popup) |*value| value else return;
             if (live.tray_item != target.item or live.active() != panel) return;
             var anchor: ?render.Rect = null;
-            if (target.row >= 0) {
+            if (target.direction == .child) {
                 for (panel.painted.items[0..panel.painted.count]) |hit| {
                     if (std.meta.eql(hit.target, intent)) {
                         anchor = hit.bounds;
@@ -1718,11 +1718,11 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
                 }
                 if (anchor == null or live.depth == live.children.len) return;
             }
-            feed.navigateMenu(watcher, target.item, target.generation, target.row) catch |err| {
+            feed.navigateMenu(watcher, target.item, target.generation, target.direction) catch |err| {
                 std.log.info("tray menu level unchanged: {t}", .{err});
                 return;
             };
-            live.pending = if (anchor) |row| .{ .level = target.row, .generation = target.generation, .row = row } else null;
+            live.pending = if (anchor) |row| .{ .level = target.direction.child, .generation = target.generation, .row = row } else null;
             self.display.input.cancelActiveRepeat();
         },
         .tray_invoke => |target| {

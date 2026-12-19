@@ -56,6 +56,7 @@ pub const AppQuery = struct {
 
 const SurfaceName = @import("surface_name.zig");
 const MenuTarget = struct { item: u32, generation: u64, row: i32 };
+const MenuNavigation = struct { item: u32, generation: u64, direction: @import("tray/feed.zig").Direction };
 
 /// Opt-in repeat policy for authored navigation and text fields.
 pub const Repeat = enum {
@@ -255,7 +256,7 @@ pub const Action = union(enum) {
     tray_activate: u32,
     tray_menu: u32,
     tray_invoke: MenuTarget,
-    tray_navigate: MenuTarget,
+    tray_navigate: MenuNavigation,
     notification_dismiss: u64,
     app_launch: AppId,
     keyboard_capture: Capture,
@@ -810,7 +811,9 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try out.writeByte('}');
     }
     if (state.tray_feed) |feed| if (feed.menu()) |menu| {
-        try out.print(",tray_menu={{item={d},generation={d},parent={d},rows={{", .{ menu.item_id, menu.generation, menu.layout.parent });
+        try out.print(",tray_menu={{item={d},generation={d},parent={d},depth={d},title=", .{ menu.item_id, menu.generation, menu.layout.parent, menu.depth });
+        try literal(&out, if (feed.snapshot.find(menu.item_id)) |entry| entry.titleText() else "");
+        try out.writeAll(",rows={");
         for (menu.layout.rows[0..menu.layout.count]) |*row| {
             try out.print("{{id={d},enabled={},separator={},submenu={},label=", .{ row.id, row.enabled, row.separator, row.submenu });
             try literal(&out, row.text());
@@ -941,10 +944,16 @@ fn appId(value: Lua.Value) !AppId {
     return result;
 }
 
+fn menuRow(value: ?i32) !i32 {
+    const row = value orelse return error.ViewAction;
+    if (row <= 0) return error.ViewAction;
+    return row;
+}
+
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -990,14 +999,16 @@ fn action(value: Lua.Value) !Action {
         .window => .{ .focus = .{ .kind = .window, .id = target } },
         .tray_activate => .{ .tray_activate = std.math.cast(u32, target) orelse return error.ViewAction },
         .tray_menu => .{ .tray_menu = std.math.cast(u32, target) orelse return error.ViewAction },
-        .tray_invoke, .tray_navigate => blk: {
-            const selection: MenuTarget = .{
-                .item = std.math.cast(u32, target) orelse return error.ViewAction,
-                .generation = generation orelse return error.ViewAction,
-                .row = row orelse return error.ViewAction,
-            };
-            break :blk if (tag == .tray_invoke) .{ .tray_invoke = selection } else .{ .tray_navigate = selection };
-        },
+        .tray_invoke => .{ .tray_invoke = .{
+            .item = std.math.cast(u32, target) orelse return error.ViewAction,
+            .generation = generation orelse return error.ViewAction,
+            .row = try menuRow(row),
+        } },
+        .tray_navigate, .tray_back => .{ .tray_navigate = .{
+            .item = std.math.cast(u32, target) orelse return error.ViewAction,
+            .generation = generation orelse return error.ViewAction,
+            .direction = if (tag == .tray_navigate) .{ .child = try menuRow(row) } else .back,
+        } },
         .notification_dismiss => .{ .notification_dismiss = target },
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },

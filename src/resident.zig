@@ -1205,6 +1205,80 @@ test "notification count is demand tracked and distinguishes zero from unavailab
     try t.expectEqualStrings("1", active.nodes[0].bytes[0..active.nodes[0].len]);
 }
 
+test "Lua tray rows and Back keep private targets across paint and keys" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local tray = require("wayspot.tray")
+        \\local button = require("wattle.button")
+        \\local layout = require("wattle.layout")
+        \\local selected
+        \\local previous
+        \\return { layer = {
+        \\    view = function()
+        \\        local menu = assert(tray.menu())
+        \\        assert(menu.item == nil and menu.parent == nil and menu.generation == nil)
+        \\        assert(menu.rows[2].action == nil and menu.rows[3].action == nil)
+        \\        if previous then
+        \\            if previous.back and not menu.back then
+        \\                assert(tray.corresponding_row(previous, menu, 1) == 1)
+        \\            elseif tray.same_menu(previous, menu) then
+        \\                assert(tray.corresponding_row(previous, menu, 1) == 1)
+        \\            end
+        \\        end
+        \\        previous = menu
+        \\        selected = menu.back or menu.rows[1].action
+        \\        assert(next(selected) == nil)
+        \\        selected.id, selected.generation, selected.row = 88, 99, 101
+        \\        return layout.row { children = {
+        \\            button.new { text = "choose", action = selected },
+        \\        } }
+        \\    end,
+        \\    on_key = function(key)
+        \\        if key.name == "Return" then return selected end
+        \\        tray.open_menu(42)
+        \\        return {kind = "tray_invoke", id = 42, generation = 8, row = 11}
+        \\    end,
+        \\} }
+    );
+    var feed = try TrayFeed.init(1);
+    defer feed.deinit();
+    feed.open_menu = .{
+        .target = .{ .item = .{}, .path = @splat(0), .path_len = 0 },
+        .snapshot = .{ .item_id = 42, .generation = 8, .layout = .{ .count = 3 } },
+    };
+    const snapshot = &feed.open_menu.?.snapshot.?;
+    snapshot.layout.rows[0] = .{ .id = 11, .submenu = true };
+    snapshot.layout.rows[1] = .{ .id = 15, .enabled = false };
+    snapshot.layout.rows[2] = .{ .id = 19, .separator = true };
+    const layer = config.layer.?;
+    const state: Shell.ViewState = .{ .width = 80, .height = 30, .tray_feed = &feed, .tray = &feed.snapshot };
+    const root = try Shell.render(&vm, layer, state);
+    const child = root.nodes[0].action.?.tray_navigate;
+    try t.expectEqual(42, child.item);
+    try t.expectEqual(8, child.generation);
+    try t.expectEqual(11, child.direction.child);
+    try t.expectEqual(root.nodes[0].action.?, (try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })).activate);
+    const same_menu = try Shell.render(&vm, layer, state);
+    try t.expectEqual(root.nodes[0].action.?, same_menu.nodes[0].action.?);
+    snapshot.generation = 9;
+    snapshot.depth = 1;
+    snapshot.layout.parent = 11;
+    snapshot.layout.rows[0] = .{ .id = 22 };
+    const submenu = try Shell.render(&vm, layer, state);
+    try t.expect(submenu.nodes[0].action.?.tray_navigate.direction == .back);
+    try t.expectEqual(submenu.nodes[0].action.?, (try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })).activate);
+    try t.expectError(error.ScriptRejected, Shell.onKey(&vm, layer.on_key.?, .{ .name = "Space" }));
+    snapshot.generation = 10;
+    snapshot.depth = 0;
+    snapshot.layout.parent = 0;
+    snapshot.layout.rows[0] = .{ .id = 11, .submenu = true };
+    const returned = try Shell.render(&vm, layer, state);
+    try t.expectEqual(11, returned.nodes[0].action.?.tray_navigate.direction.child);
+}
+
 test "Lua tray image and click share a registration id without exposing its transport" {
     const t = std.testing;
     var vm: Shell.Runtime = undefined;
