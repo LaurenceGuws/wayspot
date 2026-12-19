@@ -39,6 +39,9 @@ same session.
 
 ## Resident configuration
 
+The startup log measures resident initialization through entry into its event
+loop. It does not wait for a bar or any other optional surface to draw.
+
 Create `${XDG_CONFIG_HOME:-$HOME/.config}/wayspot/resident.lua`:
 
 ```lua

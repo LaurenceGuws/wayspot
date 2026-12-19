@@ -350,6 +350,7 @@ fn reportReload(control: *Control, cli: bool, result: anyerror!void, last_error:
 
 /// Owns the configured capability lifetimes and their sequential readiness loop.
 pub fn run(init: std.process.Init, path: ?[]const u8) !void {
+    const started = std.Io.Clock.awake.now(init.io);
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
     var vm: Shell.Runtime = undefined;
@@ -424,7 +425,9 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var wallpaper_ready = wallpaper != null;
     var control_ready = true;
     var wallpaper_deadline: ?u64 = null;
-    std.log.info("wayspot resident ready", .{});
+    // Startup ends at the resident loop, not at the first frame of an optional view.
+    const startup_us = started.durationTo(std.Io.Clock.awake.now(init.io)).toMicroseconds();
+    std.log.info("WAYSPOT | powered by Zig | Startup: {d} µs (resident entry -> event loop)", .{startup_us});
     while (true) {
         const tick = now(init.io);
         if (notifications) |*service| {
