@@ -57,6 +57,7 @@ const Panel = struct {
     extent: ?Window.Extent = null,
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
+    notification_count: ?u8 = null,
     staged: Hits = .{},
     painted: Hits = .{},
     pressed: ?Snowman.Target = null,
@@ -69,7 +70,13 @@ const Panel = struct {
     fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
         const extent = panel.extent orelse return;
         const snapshot = if (panel.snapshot) |*value| value else null;
-        panel.view = Shell.renderFocused(vm, panel.config, extent.width, extent.height, snapshot, panel.keyboard == .focused) catch |err| {
+        panel.view = Shell.render(vm, panel.config, .{
+            .width = extent.width,
+            .height = extent.height,
+            .desktop = snapshot,
+            .keyboard_focused = panel.keyboard == .focused,
+            .notification_count = panel.notification_count,
+        }) catch |err| {
             std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
             return;
         };
@@ -98,6 +105,7 @@ display: *Window.Display = undefined,
 renderer: *render.Renderer,
 panels: [Shell.max_layers]?Panel = @splat(null),
 mounted: bool = false,
+notification_count: ?u8 = null,
 endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 watch_attempted: bool = false,
@@ -178,6 +186,16 @@ pub fn observe(self: *Self) !void {
         }
         panel.snapshot = current;
         if (panel.view.snowman) panel.refresh(self.vm);
+    };
+}
+
+/// Apply the resident's latest count. Only views that read it are rebuilt.
+pub fn setNotificationCount(self: *Self, count: ?u8) void {
+    if (self.notification_count == count) return;
+    self.notification_count = count;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.notification_count = count;
+        if (panel.view.notifications) panel.refresh(self.vm);
     };
 }
 
@@ -294,6 +312,7 @@ fn mount(self: *Self) !bool {
             .surface = surface,
             .renderer = self.renderer,
             .output_len = name.len,
+            .notification_count = self.notification_count,
         };
         @memcpy(panel.output[0..name.len], name);
         self.panels[i] = panel;

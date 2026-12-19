@@ -3,6 +3,7 @@ local layout = require("wattle.layout")
 local text = require("wattle.text")
 local button = require("wattle.button")
 local focus = require("snowman.focus")
+local notifications = require("wayspot.notifications")
 local workspaces = require("snowman.workspaces")
 local windows = require("snowman.windows")
 
@@ -47,6 +48,11 @@ return {
                 }
             end
 
+            local active_count = notifications.active_count()
+            local notification_label = active_count == nil and "Alerts —" or "Alerts " .. active_count
+            local notification_fill = active_count == nil and 0x262d3c
+                or active_count > 0 and 0x685b9b or 0x232d3f
+
             -- Box sizes and composition belong to this config, not the host.
             return layout.column {
                 fill = 0x121623,
@@ -60,7 +66,7 @@ return {
                             text.new { width = 102, radius = 8, text = "WAYSPOT", fill = 0x273151, color = 0xd3deff },
                             layout.row { width = 252, gap = 6, children = workspace_buttons },
                             layout.row { width = 445, gap = 5, children = window_buttons },
-                            text.new { width = 70, radius = 8, text = "SNOW", fill = 0x232d3f, color = 0x9db7cc },
+                            text.new { width = 70, radius = 8, text = notification_label, fill = notification_fill, color = 0x9db7cc },
                         },
                     },
                 },

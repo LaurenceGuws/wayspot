@@ -106,6 +106,14 @@ to leave, or the same focus action a button uses. An activation leaves
 keyboard mode before sending focus. An idle keyboard mode expires after
 15 seconds.
 
+The taskbar's alerts chip reads `require("wayspot.notifications").active_count()`
+(or `require("wayspot").notifications.active_count()`). This reports the
+resident's **currently active** notification, not unread or retained history.
+The current service keeps only the newest presentation, so the count is
+zero or one. If the service is disabled or has not claimed its D-Bus name,
+the result is `nil, "unavailable"`. Only views that read the count are rebuilt
+when it changes; importing the module does not activate the service.
+
 ## Clipboard history
 
 Capture is off by default. In a trusted Snowman session with clipboard data

@@ -19,7 +19,7 @@ local function stack(spec, vertical)
     return node
 end
 
-local input, extent, output_list, needs_snowman, focus_allowed
+local input, extent, output_list, needs_snowman, needs_notifications, focus_allowed
 
 local function list(name)
     needs_snowman = true
@@ -29,6 +29,14 @@ end
 
 local leave_keyboard = {}
 local modules = {
+    ["wayspot.notifications"] = {
+        active_count = function()
+            assert(extent, "notifications.active_count() is only available while rendering a layer")
+            needs_notifications = true
+            if extent.notification_count == nil then return nil, "unavailable" end
+            return extent.notification_count
+        end,
+    },
     ["wattle.keyboard"] = {
         focused = function() return extent ~= nil and extent.keyboard_focused end,
         leave = function() return leave_keyboard end,
@@ -82,7 +90,7 @@ local function import(name)
     local root = { wattle = {}, snowman = {} }
     for path, mod in pairs(modules) do
         local ns, key = string.match(path, "^([^.]+)%.(.+)$")
-        root[ns][key] = copy(mod)
+        if ns == "wayspot" then root[key] = copy(mod) else root[ns][key] = copy(mod) end
     end
     return root
 end
@@ -141,12 +149,12 @@ local function wrap(spec)
     end
     local view = spec.view
     spec.view = function(frame)
-        input, extent, needs_snowman = frame.desktop, frame, false
+        input, extent, needs_snowman, needs_notifications = frame.desktop, frame, false, false
         local tree = view()
         input, extent = nil, nil
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
-        return { nodes = nodes, snowman = needs_snowman }
+        return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications }
     end
     return spec
 end

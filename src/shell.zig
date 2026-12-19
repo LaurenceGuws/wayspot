@@ -77,6 +77,7 @@ pub const Frame = struct {
     nodes: [64]Node = undefined,
     count: usize = 0,
     snowman: bool = false,
+    notifications: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
         var frame: Frame = .{};
@@ -84,6 +85,11 @@ pub const Frame = struct {
             var use = try value.field("snowman");
             defer use.deinit();
             frame.snowman = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
+        }
+        {
+            var use = try value.field("notifications");
+            defer use.deinit();
+            frame.notifications = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
         }
         var nodes = try value.field("nodes");
         defer nodes.deinit();
@@ -232,16 +238,26 @@ pub fn renderFrame(runtime: *Runtime, layer: Layer, snapshot: ?*const Snowman.Sn
 
 /// Pass the actual logical dimensions from Wattle's layer configure.
 pub fn renderSized(runtime: *Runtime, layer: Layer, width: u32, height: u32, snapshot: ?*const Snowman.Snapshot) !Frame {
-    return renderFocused(runtime, layer, width, height, snapshot, false);
+    return render(runtime, layer, .{ .width = width, .height = height, .desktop = snapshot });
 }
 
-/// Render with the compositor-confirmed keyboard focus flag.
-pub fn renderFocused(runtime: *Runtime, layer: Layer, width: u32, height: u32, snapshot: ?*const Snowman.Snapshot, focused: bool) !Frame {
+/// Host inputs for one render. Lua reads capabilities through their imports.
+pub const ViewState = struct {
+    width: u32,
+    height: u32,
+    desktop: ?*const Snowman.Snapshot = null,
+    keyboard_focused: bool = false,
+    notification_count: ?u8 = null,
+};
+
+/// Render from the current Wayland and resident-owned facts.
+pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     const vm = &runtime.vm;
     var storage: [24 * 1024]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try out.print("return {{width={d},height={d},keyboard_focused={}", .{ width, height, focused });
-    if (snapshot) |data| {
+    try out.print("return {{width={d},height={d},keyboard_focused={}", .{ state.width, state.height, state.keyboard_focused });
+    if (state.notification_count) |count| try out.print(",notification_count={d}", .{count});
+    if (state.desktop) |data| {
         try out.writeAll(",desktop={ workspaces = {");
         for (data.workspaces[0..data.workspace_count]) |workspace| try out.print(
             "{{id={d},active={},occupied={}}},",
@@ -261,7 +277,7 @@ pub fn renderFocused(runtime: *Runtime, layer: Layer, width: u32, height: u32, s
     _ = try vm.run(out.buffered());
     defer vm.discardResult();
     const value = try vm.callWithResult(layer.view, 100_000);
-    return Frame.read(value, width, height);
+    return Frame.read(value, state.width, state.height);
 }
 
 /// The authored key callback can redraw, leave, or return a normal focus action.

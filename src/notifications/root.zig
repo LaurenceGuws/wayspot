@@ -259,6 +259,13 @@ pub const Service = struct {
         try self.flush();
     }
 
+    /// Read the live count from the existing newest-only service owner.
+    /// A disconnected or unclaimed service differs from a live empty one.
+    pub fn activeCount(self: *const Service) ?u8 {
+        if (!self.owns_history) return null;
+        return @intFromBool(self.owner.history.active != null);
+    }
+
     /// Borrows the bus poll descriptor, or -1 while disconnected.
     pub fn fd(self: *const Service) !std.posix.fd_t {
         return self.dbus_owner.fd();

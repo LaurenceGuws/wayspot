@@ -306,7 +306,10 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
             }
         }
-        if (layer) |panel| panel.turn(init.environ_map, now(init.io)) catch |err| retireLayer(&layer, err);
+        if (layer) |panel| {
+            panel.setNotificationCount(if (notifications) |*service| service.activeCount() else null);
+            panel.turn(init.environ_map, now(init.io)) catch |err| retireLayer(&layer, err);
+        }
         const time = now(init.io);
         var timeout: ?u64 = if (notification_ready or tray_ready) 0 else null;
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
@@ -679,7 +682,7 @@ test "Lua key can return the same focus target as a painted button" {
         \\} }
     );
     const layer = config.layer.?;
-    const view = try Shell.renderFocused(&vm, layer, 600, 44, null, true);
+    const view = try Shell.render(&vm, layer, .{ .width = 600, .height = 44, .keyboard_focused = true });
     try t.expectEqualStrings("focused", view.nodes[0].bytes[0..view.nodes[0].len]);
     const on_key = layer.on_key.?;
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Right" })) == .none);
@@ -687,4 +690,32 @@ test "Lua key can return the same focus target as a painted button" {
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Escape" })) == .leave);
     const intent = try Shell.onKey(&vm, on_key, .{ .name = "Return" });
     try t.expectEqual(view.nodes[0].action.?, intent.activate);
+}
+
+test "notification count is demand tracked and distinguishes zero from unavailable" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local builtins = require("wayspot")
+        \\local notifications = builtins.notifications
+        \\return { layer = builtins.wattle.layer.new {
+        \\    view = function()
+        \\        local count, status = notifications.active_count()
+        \\        return builtins.wattle.text.new { text = count == nil and status or tostring(count) }
+        \\    end,
+        \\} }
+    );
+    const spec = config.layer.?;
+    var state: Shell.ViewState = .{ .width = 80, .height = 30 };
+    const offline = try Shell.render(&vm, spec, state);
+    try t.expect(offline.notifications and !offline.snowman);
+    try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
+    state.notification_count = 0;
+    const empty = try Shell.render(&vm, spec, state);
+    try t.expectEqualStrings("0", empty.nodes[0].bytes[0..empty.nodes[0].len]);
+    state.notification_count = 1;
+    const active = try Shell.render(&vm, spec, state);
+    try t.expectEqualStrings("1", active.nodes[0].bytes[0..active.nodes[0].len]);
 }
