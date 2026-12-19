@@ -118,6 +118,7 @@ fn insert(history: *const History, bytes: []const u8, now: i64) !i64 {
     try History.check(sql.sqlite3_bind_int64(chunk, 1, id));
     try History.check(sql.sqlite3_bind_blob(chunk, 2, bytes.ptr, @intCast(bytes.len), sql.SQLITE_TRANSIENT));
     if (sql.sqlite3_step(chunk) != sql.SQLITE_DONE) return error.ClipboardDraftWrite;
+    try history.indexPrefix(id);
     return id;
 }
 

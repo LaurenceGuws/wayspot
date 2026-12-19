@@ -186,10 +186,11 @@ end
 
 return function()
     local selected, entries, page_handle, capacity = 1, {}, nil, 0
+    local searching, query = false, ""
     return layer.new {
-        width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "navigation",
+        width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "text",
         view = function()
-            local page, status, preferred = clipboard.list()
+            local page, status, preferred = clipboard.list(query)
             entries = page or {}
             local handle = entries[1] and entries[1].handle
             if handle ~= page_handle then
@@ -206,7 +207,7 @@ return function()
             end
             local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
             local header = ({
-                loading = "Loading clipboard history…",
+                loading = query ~= "" and "Searching…" or "Loading clipboard history…",
                 unavailable = "Clipboard history unavailable",
                 restoring = "Restoring to clipboard…",
                 refused = "Restore refused · Esc to reopen",
@@ -217,15 +218,22 @@ return function()
                 draft_unavailable = "This copy cannot be edited",
 
             })[status]
-            if #entries == 0 and not header then header = "Clipboard history is empty" end
+            if #entries == 0 and not header then
+                header = query ~= "" and "No matching clips" or "Clipboard history is empty"
+            end
             local refused = status == "edit_refused" or status == "refused"
             local heading = text.new {
-                height = title_height, style = style.title, text = header or "Clipboard history",
+                height = title_height, style = style.title, text = header or "Clipboard history  ·  / Search",
                 fill = refused and palette.warning or nil, color = refused and palette.warning_text or nil,
+                overflow = "ellipsis",
             }
+            local search_field = searching and text.new {
+                height = title_height, style = style.title, fill = palette.selected,
+                text = query ~= "" and query or "Search copied text…", overflow = "ellipsis",
+            } or nil
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
                 or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"
-            local list_height = inner_h - title_height - space.rows
+            local list_height = inner_h - (title_height + space.rows) * (search_field and 2 or 1)
             capacity = 0
             local rows = list_height > 0 and layout.rows {
                 height = list_height,
@@ -248,13 +256,43 @@ return function()
             if actions then right[2] = history_actions(entry, right_width) end
             return layout.row {
                 width = width, height = height, style = style.surface, gap = space.pane_gap, children = {
-                    layout.column { width = list_width, gap = space.rows, children = { heading, rows } },
+                    layout.column { width = list_width, gap = space.rows, children = search_field and { search_field, heading, rows } or { heading, rows } },
                     layout.column { grow = 1, gap = space.gap, children = right },
                 },
             }
         end,
         on_key = function(key)
-            if key.control or key.alt or key.logo then return end
+            if key.alt or key.logo then return end
+            if key.control then
+                if not key.pressed and (key.name == "f" or key.name == "F") then
+                    searching = true
+                    return true
+                end
+                return
+            end
+            if not searching and key.pressed and key.name == "slash" then
+                searching = true
+                return true
+            end
+            if searching and key.name == "Escape" and not key.pressed then
+                searching, query, selected = false, "", 1
+                return true
+            end
+            if searching and key.pressed then
+                if key.name == "BackSpace" then
+                    if #query == 0 then return end
+                    local cut = #query
+                    while cut > 1 and string.byte(query, cut) & 0xc0 == 0x80 do cut = cut - 1 end
+                    query, selected = string.sub(query, 1, cut - 1), 1
+                    return true
+                elseif key.text then
+                    local input = string.gsub(key.text, "%c", "")
+                    if input ~= "" and #query + #input <= 128 then
+                        query, selected = query .. input, 1
+                        return true
+                    end
+                end
+            end
             if key.name == "Up" or key.name == "Down" then
                 if not key.pressed or capacity == 0 then return end
                 local next_row = selected + (key.name == "Down" and 1 or -1)
@@ -267,6 +305,8 @@ return function()
             if capacity == 0 then return end
             if key.name == "Return" then
                 return clipboard.restore(entries[selected])
+            elseif searching then
+                return
             elseif key.name == "p" or key.name == "P" then
                 return pin_action(entries[selected])
             elseif key.name == "Delete" then

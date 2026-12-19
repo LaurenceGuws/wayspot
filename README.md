@@ -142,6 +142,12 @@ limits; it does not bypass the age limit.
 **Edit** (E) opens the exact retained UTF-8 text up to 4 KiB, not the
 shortened preview. **Save as new** (Ctrl+S) adds a separate history entry;
 it never replaces the original or copies the draft to the live clipboard.
+
+Press `/` or Ctrl+F to search retained text, including copies outside the
+recent list. Search matches literal substrings in the first 4 KiB of each
+text copy (ASCII letters ignore case); images are not searched. Arrow keys
+choose a match and Enter copies it. Esc clears search, then closes the
+surface on a second press.
 An unchanged draft adds nothing. A full history refuses the save instead
 of evicting another entry. **Cancel** (Esc) discards only the draft. Use
 arrows, Home/End, or Ctrl+Home/End to navigate; Tab and Enter edit the

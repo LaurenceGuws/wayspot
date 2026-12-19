@@ -6,6 +6,29 @@ const Preview = @import("preview.zig");
 
 /// Fixed request to the existing authenticated watcher endpoint.
 pub const request = "history-list-v2";
+/// Search extends the watcher protocol without changing the page receipt.
+pub const search_tag = "history-search-v1:";
+/// Bounded literal needle carried by the watcher and Lua view.
+pub const Query = struct {
+    bytes: [128]u8 = @splat(0),
+    len: u8 = 0,
+
+    /// Admit UTF-8 text without control characters.
+    pub fn parse(raw: []const u8) !Query {
+        var query: Query = .{};
+        if (raw.len > query.bytes.len or !std.unicode.utf8ValidateSlice(raw)) return error.InvalidClipboardQuery;
+        for (raw) |byte| if (byte < 32 or byte == 127) return error.InvalidClipboardQuery;
+        @memcpy(query.bytes[0..raw.len], raw);
+        query.len = @intCast(raw.len);
+        return query;
+    }
+
+    /// Borrow only the admitted query bytes.
+    pub fn text(self: *const Query) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// The first browser asks for only one small page.
 pub const capacity = 8;
 const excerpt_capacity = 96;
@@ -43,11 +66,19 @@ pub const Page = struct {
 
 /// Project one retained page and a short text prefix per row in the same SQLite snapshot.
 pub fn list(history: *const History, now: i64, buffer: *[receipt_capacity]u8) ![]const u8 {
+    return search(history, now, .{}, buffer);
+}
+
+/// Return the newest matches within pinned and recent groups, not just the current page.
+pub fn search(history: *const History, now: i64, query: Query, buffer: *[receipt_capacity]u8) ![]const u8 {
     const stmt = try History.prepare(history.db,
         \\WITH page AS MATERIALIZED (
         \\  SELECT id,token,pinned,created,bytes,mime,coalesce(recency,id) AS recent
         \\  FROM copies CROSS JOIN retention
         \\  WHERE singleton=1 AND created > ?1-seconds AND bytes > 0
+        \\    AND (?4 IS NULL OR EXISTS (
+        \\      SELECT 1 FROM search_prefix p WHERE p.copy=copies.id AND instr(p.data,lower(?4))>0
+        \\    ))
         \\  ORDER BY pinned DESC,recent DESC,id DESC LIMIT ?2
         \\)
         \\SELECT id,token,pinned,created,bytes,mime='image/png',substr(chunks.data,1,?3)
@@ -59,6 +90,7 @@ pub fn list(history: *const History, now: i64, buffer: *[receipt_capacity]u8) ![
     try History.check(sql.sqlite3_bind_int64(stmt, 1, now));
     try History.check(sql.sqlite3_bind_int(stmt, 2, capacity));
     try History.check(sql.sqlite3_bind_int(stmt, 3, excerpt_capacity - "…".len));
+    if (query.len != 0) try History.check(sql.sqlite3_bind_text(stmt, 4, query.text().ptr, query.len, sql.SQLITE_TRANSIENT));
     var count: u8 = 0;
     while (true) switch (sql.sqlite3_step(stmt)) {
         sql.SQLITE_DONE => break,
@@ -229,4 +261,63 @@ test "use order is exact, stable across pins, and independent of retention age" 
     try t.expectEqualStrings("fresh", page.items[1].excerpt());
     try t.expectEqualStrings("first", page.items[2].excerpt());
     try t.expectEqual(4, page.len);
+}
+
+test "search crosses the recent page, matches literal text, and respects retention" {
+    const t = std.testing;
+    var history = try History.open(":memory:", .{ .entries = 30 }, 100);
+    defer history.deinit();
+    const before_match: [300]u8 = @splat('a');
+    const beyond_prefix: [4096]u8 = @splat('b');
+    try history.begin("text/plain", 100);
+    try t.expect(try history.append(&before_match));
+    try t.expect(try history.append(" Payload[7] 100%_ café with 'quotes'"));
+    try history.finish(100);
+    try history.begin("UTF8_STRING", 101);
+    try t.expect(try history.append("pinned payload[7]"));
+    try history.finish(101);
+    try History.exec(history.db, "UPDATE copies SET pinned=1 WHERE id=2");
+    try history.begin("text/plain", 102);
+    try t.expect(try history.append(&beyond_prefix));
+    try t.expect(try history.append("past search limit payload[7]"));
+    try history.finish(102);
+    try history.begin("image/png", 103);
+    try t.expect(try history.append("no search of png bytes payload[7]"));
+    try history.finish(103);
+    for (104..114) |clock| {
+        var label: [32]u8 = undefined;
+        try history.begin("text/plain", @intCast(clock));
+        try t.expect(try history.append(try std.fmt.bufPrint(&label, "newer filler {d}", .{clock})));
+        try history.finish(@intCast(clock));
+    }
+
+    var buffer: [receipt_capacity]u8 = undefined;
+    const recent = try decode(try list(&history, 114, &buffer));
+    for (recent.slice()) |entry| try t.expect(entry.key.id != 1);
+    const by_token = try decode(try search(&history, 114, try Query.parse("PAYLOAD[7]"), &buffer));
+    try t.expectEqual(2, by_token.len);
+    try t.expect(by_token.items[0].key.pinned);
+    try t.expectEqual(1, by_token.items[1].key.id);
+    try t.expect(std.mem.indexOf(u8, by_token.items[1].excerpt(), "Payload") == null);
+
+    for ([_][]const u8{ "100%_", "café", "'quotes'" }) |query| {
+        const match = try decode(try search(&history, 114, try Query.parse(query), &buffer));
+        try t.expectEqual(1, match.len);
+        try t.expectEqual(1, match.items[0].key.id);
+    }
+    try t.expectEqual(0, (try decode(try search(&history, 100 + 31 * 86400, try Query.parse("payload"), &buffer))).len);
+
+    // Legacy history and rollback writers may leave an unprojected copy.
+    try History.exec(history.db, "DELETE FROM search_prefix WHERE copy=1");
+    try t.expectEqual(1, (try decode(try search(&history, 114, try Query.parse("payload"), &buffer))).len);
+    try history.indexPrefix(null);
+    try t.expectEqual(2, (try decode(try search(&history, 114, try Query.parse("payload"), &buffer))).len);
+    try History.exec(history.db, "DELETE FROM copies WHERE id=1");
+    const orphan = try History.prepare(history.db, "SELECT 1 FROM search_prefix WHERE copy=1");
+    defer History.finalize(orphan);
+    try t.expectEqual(sql.SQLITE_DONE, sql.sqlite3_step(orphan));
+    try t.expectError(error.InvalidClipboardQuery, Query.parse("a\x00b"));
+    try t.expectError(error.InvalidClipboardQuery, Query.parse("\xff"));
+    const long: [129]u8 = @splat('a');
+    try t.expectError(error.InvalidClipboardQuery, Query.parse(&long));
 }

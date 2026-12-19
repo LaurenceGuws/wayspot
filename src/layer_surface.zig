@@ -107,6 +107,7 @@ const Panel = struct {
         base: u64,
         time_seconds: i64 = 0,
         requested: bool = false,
+        listed_query: ClipboardList.Query = .{},
         preview: ?Preview.Result = null,
         preferred: usize = 0,
         after_preview: ?union(enum) { restore: [32]u8, edit: ClipboardEdit, draft: History.Key } = null,
@@ -159,6 +160,7 @@ const Panel = struct {
                     .time_seconds = clip.time_seconds,
                     .entries = clip.page.slice(),
                     .preferred = clip.preferred,
+                    .listed_query = clip.listed_query.text(),
                     .preview = if (clip.preview) |*preview| preview else null,
                     .draft = if (draft_view) |*draft| draft else null,
                     .draft_notice = clip.draft_notice,
@@ -180,6 +182,10 @@ const Panel = struct {
             // A new selection is an intent, not an incomplete frame. Keep
             // the previous highlight and its preview together until this
             // generation's payload (or failure) arrives.
+            if (panel.clipboard) |*clip| if (frame.clipboard_query) |query| {
+                if (!same(query.text(), clip.listed_query.text()) and clipboardReady(clip.status))
+                    clip.status = .loading;
+            };
             panel.desired_preview = frame.clipboard_preview;
             if (panel.desired_preview) |handle| {
                 if (!panel.previewReady(handle) and panel.surface.presents != 0 and
@@ -771,7 +777,7 @@ fn refreshTransient(self: *Self, panel: *Panel) void {
 }
 
 const ClipboardEdit = struct { kind: Edit.Kind, key: History.Key, index: usize };
-const ClipboardRequest = union(enum) { list, preview: u64, restore, edit: ClipboardEdit, draft_read: History.Key, draft_save: History.Key };
+const ClipboardRequest = union(enum) { list: ClipboardList.Query, preview: u64, restore, edit: ClipboardEdit, draft_read: History.Key, draft_save: History.Key };
 const draft_idle_ms = 300_000;
 
 fn closeClipboardRequest(self: *Self) void {
@@ -792,9 +798,23 @@ fn beginClipboardRequest(self: *Self, request: ClipboardRequest, bytes: []const 
 
 fn requestClipboardList(self: *Self, panel: *Panel, now: u64) void {
     const clip = if (panel.clipboard) |*value| value else return;
-    if (!panel.view.clipboard or clip.requested) return;
+    if (!panel.view.clipboard or self.clipboard_fd >= 0) return;
+    const query = panel.view.clipboard_query orelse ClipboardList.Query{};
+    if (clip.requested and same(query.text(), clip.listed_query.text())) return;
     clip.requested = true;
-    if (!self.beginClipboardRequest(.list, ClipboardList.request, now + 2000)) {
+    clip.listed_query = query;
+    clip.status = .loading;
+    clip.page = .{};
+    clip.preview = null;
+    clip.preferred = 0;
+    var packet: [ClipboardList.search_tag.len + query.bytes.len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &packet);
+    const bytes = if (query.len == 0) ClipboardList.request else payload: {
+        @memcpy(packet[0..ClipboardList.search_tag.len], ClipboardList.search_tag);
+        @memcpy(packet[ClipboardList.search_tag.len..][0..query.len], query.text());
+        break :payload packet[0 .. ClipboardList.search_tag.len + query.len];
+    };
+    if (!self.beginClipboardRequest(.{ .list = query }, bytes, now + 2000)) {
         clip.status = .unavailable;
         self.refreshTransient(panel);
     }
@@ -1018,12 +1038,21 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
             clip.status = .refused;
             live.keyboard.keyboard_deadline = now + 15_000;
         },
-        .list => if (ClipboardList.decode(packet)) |page| {
-            clip.page = page;
-            clip.time_seconds = wall_time;
-            clip.status = .ready;
-        } else |_| {
-            clip.status = .unavailable;
+        .list => |query| {
+            const wanted = live.view.view.clipboard_query orelse ClipboardList.Query{};
+            if (!same(query.text(), wanted.text())) {
+                clip.requested = false;
+                return;
+            }
+            if (ClipboardList.decode(packet)) |page| {
+                clip.page = page;
+                clip.time_seconds = wall_time;
+                clip.status = .ready;
+                // Requests can finish between two input events. A previous
+                // painted result must never alias a row in the new page.
+                clip.base = self.clipboard_base;
+                self.clipboard_base += ClipboardList.capacity;
+            } else |_| clip.status = .unavailable;
         },
         .edit => |edit| if (ClipboardList.decode(packet)) |page| {
             clip.page = page;
@@ -1107,6 +1136,15 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
                 }
             } else if (live.view.desired_preview != handle) return;
         },
+    }
+    if (clip.listed_query.len != 0 and (request == .edit and clip.status == .ready or
+        request == .draft_save and (clip.status == .draft_saved or clip.status == .draft_unchanged)))
+    {
+        // Mutation receipts contain the ordinary page. Never publish it in
+        // place of filtered matches, even for one paint.
+        clip.requested = false;
+        clip.page = .{};
+        clip.status = .loading;
     }
     self.refreshTransient(live.view);
 }

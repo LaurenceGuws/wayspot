@@ -262,6 +262,7 @@ pub const Frame = struct {
     tray: bool = false,
     clipboard: bool = false,
     clipboard_preview: ?u64 = null,
+    clipboard_query: ?ClipboardList.Query = null,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
         var frame: Frame = .{};
@@ -289,6 +290,11 @@ pub const Frame = struct {
             var use = try value.field("clipboard");
             defer use.deinit();
             if (use.value) |field| frame.clipboard = field.boolean() orelse return error.ExpectedBoolean;
+        }
+        {
+            var field = try value.field("clipboard_query");
+            defer field.deinit();
+            if (field.value) |raw| frame.clipboard_query = try ClipboardList.Query.parse(raw.string() orelse return error.ExpectedString);
         }
         {
             var field = try value.field("clipboard_preview");
@@ -576,6 +582,7 @@ pub const ClipboardView = struct {
     time_seconds: i64,
     entries: []const ClipboardList.Entry,
     preferred: usize = 0,
+    listed_query: []const u8 = "",
     preview: ?*const Preview.Result = null,
     draft: ?*const ClipboardEditor.View = null,
     draft_notice: ?DraftNotice = null,
@@ -609,6 +616,8 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try out.writeByte('}');
     }
     if (state.clipboard) |clip| {
+        try out.writeAll(",clipboard_listed_query=");
+        try literal(&out, clip.listed_query);
         try out.print(",clipboard_status='{s}',clipboard_preferred={d},clipboard_entries={{", .{ @tagName(clip.status), clip.preferred + 1 });
         for (clip.entries, 0..) |*entry, index| {
             try out.print(

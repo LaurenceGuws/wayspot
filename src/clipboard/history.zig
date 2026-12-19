@@ -127,6 +127,7 @@ pub fn open(path: [:0]const u8, limits: Limits, now: i64) !Self {
             else => return error.ClipboardSchemaFailed,
         }
     }
+    try exec(db, "CREATE TABLE IF NOT EXISTS search_prefix(copy INTEGER PRIMARY KEY REFERENCES copies(id) ON DELETE CASCADE, data TEXT NOT NULL)");
     const policy = try prepare(db, "INSERT OR REPLACE INTO retention VALUES(1,?1)");
     defer finalize(policy);
     try check(sql.sqlite3_bind_int64(policy, 1, @as(i64, limits.days) * 86400));
@@ -135,8 +136,26 @@ pub fn open(path: [:0]const u8, limits: Limits, now: i64) !Self {
     errdefer finalize(insert);
     var self: Self = .{ .db = db, .limits = limits, .insert = insert };
     try self.prune(now);
+    // Also fill gaps left by a rollback writer; never reread projected payloads.
+    try self.indexPrefix(null);
     try exec(db, "COMMIT");
     return self;
+}
+
+/// Index a bounded text prefix in the same transaction as the copy.
+/// A null ID fills only missing prefixes for retained history on startup.
+pub fn indexPrefix(self: *const Self, id: ?i64) !void {
+    const stmt = try prepare(self.db,
+        \\INSERT INTO search_prefix(copy,data)
+        \\SELECT c.id,lower(CAST(substr(k.data,1,4096) AS TEXT))
+        \\FROM copies c JOIN chunks k ON k.copy=c.id AND k.part=0
+        \\WHERE c.id BETWEEN coalesce(?1,1) AND coalesce(?1,9223372036854775807) AND c.bytes>0
+        \\  AND c.mime IN ('text/plain','text/plain;charset=utf-8','text/plain;charset=UTF-8','UTF8_STRING')
+        \\  AND NOT EXISTS (SELECT 1 FROM search_prefix p WHERE p.copy=c.id)
+    );
+    defer finalize(stmt);
+    if (id) |copy| try check(sql.sqlite3_bind_int64(stmt, 1, copy));
+    if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardUpdateFailed;
 }
 
 /// Rolls back incomplete transfers even on disconnect.
@@ -292,6 +311,7 @@ pub fn finish(self: *Self, now: i64) !void {
     try check(sql.sqlite3_bind_int64(stmt, 4, fingerprint));
     try check(sql.sqlite3_bind_int(stmt, 5, @intFromBool(pinned)));
     if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardUpdateFailed;
+    try self.indexPrefix(self.id);
     try self.prune(now);
     try exec(self.db, "COMMIT");
 }

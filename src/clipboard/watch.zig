@@ -314,6 +314,13 @@ fn command(self: *Self, directory: i32) !void {
             const receipt = List.list(self.history, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);
             return self.control.reply(receipt);
         }
+        if (std.mem.startsWith(u8, packet, List.search_tag)) {
+            defer std.crypto.secureZero(u8, &request);
+            const query = List.Query.parse(packet[List.search_tag.len..]) catch |err| return self.control.reject(err);
+            var buffer: [List.receipt_capacity]u8 = undefined;
+            const receipt = List.search(self.history, std.Io.Clock.real.now(self.io).toSeconds(), query, &buffer) catch |err| return self.control.reject(err);
+            return self.control.reply(receipt);
+        }
         if (Edit.kindOf(packet[0])) |kind| {
             var buffer: [List.receipt_capacity]u8 = undefined;
             const receipt = Edit.apply(self.history, kind, packet, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);

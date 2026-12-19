@@ -51,9 +51,13 @@ end
 
 local modules = {
     ["wayspot.clipboard"] = {
-        list = function()
+        list = function(query)
             assert(extent and extent.transient, "clipboard.list() requires an open transient surface")
-            extent.needs_clipboard = true
+            if query == nil then query = "" end
+            assert(type(query) == "string" and #query <= 128 and not string.find(query, "%c"), "invalid clipboard query")
+            assert(extent.clipboard_query == nil or extent.clipboard_query == query, "one clipboard query per view")
+            extent.needs_clipboard, extent.clipboard_query = true, query
+            if extent.clipboard_listed_query ~= query then return nil, "loading" end
             return extent.clipboard_entries, extent.clipboard_status, extent.clipboard_preferred
         end,
         preview = function(entry)
@@ -432,7 +436,8 @@ local function wrap(spec)
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, apps = frame.needs_apps or false,
                  apps_query = frame.requested_query, icon_requests = frame.icon_requests, tray = needs_tray,
-                 clipboard = frame.needs_clipboard or false, clipboard_preview = frame.requested_preview }
+                 clipboard = frame.needs_clipboard or false, clipboard_query = frame.clipboard_query,
+                 clipboard_preview = frame.requested_preview }
     end
     return spec
 end
