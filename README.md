@@ -1,5 +1,15 @@
 # Wayspot
 
+
+> **Current baseline: service-only.** Build with `zig build check install`
+> and run `./zig-out/bin/wayspot --help`. A bare `wayspot` shows help.
+> The resident, app discovery and exact launch, clipboard capture,
+> notification history and sound, tray registration, and wallpaper service
+> remain. The old picker, notification banners, clipboard overlay, and Lua
+> panel runtime have been removed. Lua remains a build dependency; there is
+> no public Lua window command yet. The older UI sections below describe the
+> previous release, not the current CLI.
+
 Wayspot is a fast application picker and a small set of desktop tools
 written in Zig. Snowman is its intended long-term desktop; Hyprland remains
 supported during the transition.

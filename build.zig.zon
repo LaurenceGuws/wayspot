@@ -16,6 +16,5 @@
         "build.zig.zon",
         "assets",
         "src",
-        "tools",
     },
 }

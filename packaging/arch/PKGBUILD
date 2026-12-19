@@ -3,7 +3,7 @@
 pkgname=wayspot-git
 pkgver=0.1.2.r606.g6a30549
 pkgrel=1
-pkgdesc='Fast application picker and small Hyprland desktop tools'
+pkgdesc='Desktop services and exact application launch'
 arch=('x86_64')
 url='https://github.com/LaurenceGuws/wayspot'
 license=('MIT')
@@ -14,18 +14,15 @@ conflicts=('wayspot')
 
 _wattle_commit='bdced4948bb94a0da38c853c9fb9ab3917bcc699'
 _cli_mod_commit='aa465aa8f46e57d63370ed067b3a753a7a3994e0'
-_lua_commit='7579fc9d7ed90240487251dfb69168f8e64e9294'
 _zig_version='0.17.0'
 
 source=(
   'wayspot::git+https://github.com/LaurenceGuws/wayspot.git'
   "wattle::git+https://github.com/LaurenceGuws/wattle.git#commit=${_wattle_commit}"
   "cli-mod::git+https://github.com/LaurenceGuws/cli-mod.git#commit=${_cli_mod_commit}"
-  "lua::git+https://github.com/lua/lua.git#commit=${_lua_commit}"
   "zig-x86_64-linux-${_zig_version}.tar.xz::https://ziglang.org/download/${_zig_version}/zig-x86_64-linux-${_zig_version}.tar.xz"
 )
 sha256sums=(
-  'SKIP'
   'SKIP'
   'SKIP'
   'SKIP'
@@ -44,15 +41,11 @@ prepare() {
   # committed manifest remains a remote, content-hashed Zig dependency.
   test "$(git -C "$srcdir/wattle" rev-parse HEAD)" = "$_wattle_commit" || return 1
   test "$(git -C "$srcdir/cli-mod" rev-parse HEAD)" = "$_cli_mod_commit" || return 1
-  test "$(git -C "$srcdir/lua" rev-parse HEAD)" = "$_lua_commit" || return 1
-  grep -Fq "git+https://github.com/lua/lua.git#${_lua_commit}" build.zig.zon || return 1
   grep -Fq "git+https://github.com/LaurenceGuws/wattle.git#${_wattle_commit}" build.zig.zon || return 1
   grep -Fq "git+https://github.com/LaurenceGuws/cli-mod.git#${_cli_mod_commit}" build.zig.zon || return 1
   sed -i \
-    -e '/^        \.lua = \.{.*},$/c\        .lua = .{ .path = "../lua" },' \
     -e '/^        \.wattle = \.{.*},$/c\        .wattle = .{ .path = "../wattle" },' \
     -e '/^        \.cli_mod = \.{.*},$/c\        .cli_mod = .{ .path = "../cli-mod" },' build.zig.zon
-  grep -Fq '        .lua = .{ .path = "../lua" },' build.zig.zon || return 1
   grep -Fq '        .wattle = .{ .path = "../wattle" },' build.zig.zon || return 1
   grep -Fq '        .cli_mod = .{ .path = "../cli-mod" },' build.zig.zon || return 1
 }
@@ -71,24 +64,16 @@ check() {
 package() {
   cd wayspot
   install -Dm755 zig-out/bin/wayspot "$pkgdir/usr/bin/wayspot"
-  install -Dm644 assets/examples/shell.lua "$pkgdir/usr/share/wayspot/examples/shell.lua"
-  install -Dm644 packaging/desktop/wayspot.desktop \
-    "$pkgdir/usr/share/applications/wayspot.desktop"
   install -Dm644 assets/icons/wayspot.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/wayspot.svg"
   install -Dm644 "$srcdir/wayspot.bash" \
     "$pkgdir/usr/share/bash-completion/completions/wayspot"
-  install -Dm644 "$srcdir/lua/lua.h" "$pkgdir/usr/share/licenses/wayspot/Lua-LICENSE"
+  install -Dm644 zig-out/share/licenses/lua/lua.h "$pkgdir/usr/share/licenses/wayspot/Lua-LICENSE"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/wayspot/LICENSE"
   install -Dm644 "$srcdir/cli-mod/LICENSE" "$pkgdir/usr/share/licenses/wayspot/cli-mod-LICENSE"
   install -Dm644 "$srcdir/cli-mod/LICENSES/unicode.txt" "$pkgdir/usr/share/licenses/wayspot/cli-mod-Unicode-LICENSE"
   install -Dm644 "$srcdir/wattle/LICENSE" "$pkgdir/usr/share/licenses/wayspot/Wattle-LICENSE"
-  install -Dm644 "$srcdir/wattle/wattle-ui/assets/fonts/LICENSE" "$pkgdir/usr/share/licenses/wayspot/NotoSans-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-image/vendor/stb/LICENSE" "$pkgdir/usr/share/licenses/wayspot/STB-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-window/vendor/zig-wayland-native/LICENSES/MIT.txt" "$pkgdir/usr/share/licenses/wayspot/zig-wayland-native-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-window/protocols/NOTICE.txt" "$pkgdir/usr/share/licenses/wayspot/wayland-protocols-NOTICE"
-  install -Dm644 "$srcdir/wattle/wattle-unicode/LICENSES/unicode.txt" "$pkgdir/usr/share/licenses/wayspot/Wattle-Unicode-LICENSE"
-  for notice in "$srcdir/wattle/wattle-text/LICENSES/"*.txt; do
-    install -Dm644 "$notice" "$pkgdir/usr/share/licenses/wayspot/wattle-text/$(basename "$notice")"
-  done
 }

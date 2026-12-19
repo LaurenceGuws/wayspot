@@ -1,3 +1,5 @@
+# Historical pre-reset UI contract. This tree currently builds services only;
+# the public source-of-truth command grammar is in src/main.zig.
 product:
   name: wayspot
   mission: >

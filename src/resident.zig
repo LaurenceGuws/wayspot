@@ -4,15 +4,9 @@ const posix = std.posix;
 const Control = @import("control.zig");
 const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
-const ShellSurfaces = @import("shell/surfaces.zig");
-const Picker = @import("picker/session.zig");
-const picker = @import("picker/root.zig");
 const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/service.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
-const ClipboardView = @import("shell/clipboard.zig");
-const Shell = @import("shell/generation.zig");
-const PanelHost = @import("shell/panels.zig").Host;
 const Watcher = @import("tray/watcher.zig").Watcher;
 
 const config_capacity = 16 * 1024;
@@ -26,19 +20,11 @@ const PollSet = std.enums.EnumArray(enum {
     notifications,
     tray,
     wallpaper,
-    display,
-    panel_clock,
-    panel_desktop,
-    panel_tray,
-    panel_menu,
-    tray_worker,
-    menu_watch,
-    clipboard_worker,
-    clipboard_view,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
 pub const Config = struct {
+    // Accept existing profiles without claiming a graphical capability.
     shell: ?[]const u8 = null,
     picker: bool = true,
     notifications: bool = true,
@@ -110,39 +96,19 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     const parsed = try std.json.parseFromSlice(Config, init.gpa, bytes, .{});
     defer parsed.deinit();
     const config = parsed.value;
+    if (config.shell != null) std.log.warn("shell configuration is inactive in this service-only build", .{});
     if (config.wallpaper) |root| if (!std.fs.path.isAbsolute(root)) return error.WallpaperRootInvalid;
     if (config.clipboard) |capture| {
         try capture.validate();
         // An inherited single connection cannot be consumed by two owners.
         if (init.environ_map.get("WAYLAND_SOCKET") != null) return error.ClipboardNeedsDedicatedConnection;
     }
-    var generation: ?Shell.Generation = if (config.shell) |shell_path| blk: {
-        if (!std.fs.path.isAbsolute(shell_path)) return error.ShellConfigNotAbsolute;
-        if (init.environ_map.get("WAYLAND_SOCKET") != null) return error.ShellNeedsDedicatedConnection;
-        break :blk try Shell.Generation.load(init, shell_path);
-    } else null;
-    defer if (generation) |*g| g.close();
-    if (generation) |*g| {
-        if ((g.picker_plan != null and !config.picker) or (g.notification_plan != null and !config.notifications) or (g.tray_limit != 0 and !config.tray) or (g.clipboard_plan != null and config.clipboard == null)) return error.ShellRoleDisabled;
-        std.log.info("shell generation admitted panels={d} picker={} notification={} lua_bytes={d}", .{ g.panels.len, g.picker_plan != null, g.notification_plan != null, g.liveBytes() });
-    }
-    const picker_layout = if (generation) |*g| g.picker_plan orelse @import("picker/geometry.zig").Layout{} else @import("picker/geometry.zig").Layout{};
     const stop = try Stop.open();
     defer stop.close();
     const identity = try signature(init);
     var control = try Control.open(&identity);
     defer control.deinit();
-    var surfaces: ShellSurfaces = .{ .env = init.environ_map };
-    const panels_configured = if (generation) |g| g.panels.len != 0 else false;
-    var panel_host: ?PanelHost = if (panels_configured) PanelHost.init(&surfaces, init, &generation.?, now(init.io)) catch |err| blk: {
-        std.log.err("shell panels unavailable until resident restart: {t}", .{err});
-        break :blk null;
-    } else null;
-    defer if (panel_host) |*host| host.deinit();
-    if (panels_configured and panel_host == null) generation.?.retireCallbacks();
-    // libdbus can also be used by the existing bounded picker tray worker.
-    if ((config.notifications or config.tray) and @import("dbus_c").dbus_threads_init_default() == 0) return error.DbusThreadsUnavailable;
-    var notifications: ?Notification = if (!config.notifications) null else try Notification.init(init.gpa, init.io, init.environ_map.get("XDG_STATE_HOME"), init.environ_map.get("HOME"), &surfaces, if (generation) |g| g.notification_plan else null);
+    var notifications: ?Notification = if (!config.notifications) null else try Notification.init(init.gpa, init.io, init.environ_map.get("XDG_STATE_HOME"), init.environ_map.get("HOME"));
     defer if (notifications) |*service| {
         service.flush() catch |err| std.log.err("notification final flush failed: {s}", .{@errorName(err)});
         service.deinit();
@@ -150,17 +116,12 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var wallpaper: ?Wallpaper = if (config.wallpaper) |root| try Wallpaper.init(init, root) else null;
     defer if (wallpaper) |*service| service.deinit();
     if (wallpaper) |*service| try service.reserveStandalone(&identity);
-    var tray: ?Watcher = if (config.tray) .{ .observe_items = if (panel_host) |*host| host.trayFd() >= 0 else false } else null;
+    var tray: ?Watcher = if (config.tray) .{} else null;
     defer if (tray) |*service| service.close();
     if (tray) |*service| try service.open();
     var clipboard: Clipboard.Resident = .{};
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
-    const picker_directory = if (config.clipboard) |capture| capture.directory else init.environ_map.get("WAYSPOT_CLIPBOARD_DIR");
-    var current: ?*Picker = null;
-    defer closePicker(&current, .dismiss);
-    var history_view: ?*ClipboardView = null;
-    defer closeClipboard(&history_view);
     var rotating = false;
     var tray_retry: ?u64 = null;
     var notification_ready = notifications != null;
@@ -172,7 +133,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     while (true) {
         const tick = now(init.io);
         if (notifications) |*service| {
-            const signaled = try service.bannerTurn(tick);
+            const signaled = try service.expire(tick);
             if (notification_ready or signaled or due(service.wake(), tick)) {
                 notification_ready = try service.tick(tick);
             }
@@ -200,51 +161,12 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 };
             }
         }
-        if (tray) |*service| if (panel_host) |*host| {
-            host.syncTray(service) catch |err| {
-                std.log.err("shell tray reconciliation failed until resident restart: {t}", .{err});
-                retirePanels(&panel_host, &generation);
-            };
-        };
         const command = if (control_ready or due(control.deadline, tick)) try control.advance(tick) else null;
         control_ready = false;
         if (command) |action| {
             if (rotating) {
                 control.reject(error.RotationBusy);
             } else switch (action) {
-                .summon => {
-                    if (!config.picker) {
-                        control.reject(error.PickerDisabled);
-                    } else if (history_view != null) {
-                        control.reject(error.ClipboardViewActive);
-                    } else if (current != null) {
-                        control.reply("ok\n");
-                    } else if (Picker.open(init, &surfaces, config.tray, picker_directory, picker_layout)) |session| {
-                        current = session;
-                        control.reply("ok\n");
-                    } else |err| control.reject(err);
-                },
-                .dismiss => {
-                    if (!config.picker) {
-                        control.reject(error.PickerDisabled);
-                    } else {
-                        if (finishPicker(&current, .dismiss)) |_| control.reply("ok\n") else |err| control.reject(err);
-                    }
-                },
-                .clipboard => {
-                    const plan = if (generation) |g| g.clipboard_plan else null;
-                    if (plan == null or config.clipboard == null) {
-                        control.reject(error.ClipboardViewDisabled);
-                    } else if (history_view != null) {
-                        control.reply("ok\n");
-                    } else {
-                        closePicker(&current, .dismiss);
-                        if (ClipboardView.open(init, &surfaces, plan.?, config.clipboard.?.directory)) |view| {
-                            history_view = view;
-                            control.reply("ok\n");
-                        } else |err| control.reject(err);
-                    }
-                },
                 .rotate => {
                     if (wallpaper) |*service| {
                         if (service.request()) |_| {
@@ -259,30 +181,14 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     try std.json.Stringify.value(.{
                         .schema = "wayspot-resident/v1",
                         .pid = std.os.linux.getpid(),
-                        .picker = config.picker,
-                        .picker_visible = current != null,
+                        .picker = false,
                         .clipboard = config.clipboard != null,
                         .clipboard_state = clipboard.status(),
-                        .clipboard_visible = history_view != null,
                         .notifications = config.notifications,
-                        .notification_visible = if (notifications) |*service| service.visible() else false,
                         .wallpaper = wallpaper != null,
                         .wallpaper_outputs = if (wallpaper) |*service| service.count() else 0,
                         .tray = config.tray,
                         .tray_items = if (tray) |*service| service.count() else 0,
-                        .video_users = 0, // Retained for resident/v1 clients.
-                        .native_ui_users = surfaces.transientCount(),
-                        .panel_registry = surfaces.panel_registry,
-                        .shell_panels = if (panel_host) |*host| host.count() else 0,
-                        .shell_presentations = if (panel_host) |*host| host.presentations() else 0,
-                        .shell_panel_state = if (!panels_configured) "disabled" else if (panel_host != null) "active" else "failed",
-                        .shell_window_state = if (panel_host) |*host| if (host.window_enabled) host.desktop_state else "disabled" else "disabled",
-                        .shell_window_count = if (panel_host) |*host| host.windowCount() else 0,
-                        .shell_workspace_state = if (panel_host) |*host| if (host.workspace_enabled) host.desktop_state else "disabled" else "disabled",
-                        .shell_workspace_count = if (panel_host) |*host| host.workspaceCount() else 0,
-                        .shell_tray_state = if (panel_host) |*host| host.trayState() else "disabled",
-                        .shell_tray_count = if (panel_host) |*host| host.trayCount() else 0,
-                        .shell_lua_bytes = if (generation) |*g| g.liveBytes() else 0,
                     }, .{}, &writer);
                     try writer.writeByte('\n');
                     control.reply(writer.buffered());
@@ -309,53 +215,12 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
             }
         }
-        const picker_more = pump(&current);
-        if (history_view) |view| {
-            const alive = view.turn() catch |err| blk: {
-                std.log.warn("clipboard view stopped: {t}", .{err});
-                break :blk false;
-            };
-            if (!alive) closeClipboard(&history_view);
-        }
-        if (notifications) |*service| {
-            // Picker startup and focus fences can dispatch events for the banner.
-            if (try service.bannerTurn(now(init.io))) notification_ready = true;
-        }
-        var panel_summon = false;
-        if (panel_host) |*host| {
-            panel_summon = host.tick(&generation.?, current != null, now(init.io)) catch |err| blk: {
-                std.log.err("shell panels failed until resident restart: {t}", .{err});
-                retirePanels(&panel_host, &generation);
-                break :blk false;
-            };
-            if (panel_summon) {
-                if (config.picker and current == null and history_view == null) {
-                    current = Picker.open(init, &surfaces, config.tray, picker_directory, picker_layout) catch |err| blk: {
-                        std.log.warn("panel picker request failed: {s}", .{@errorName(err)});
-                        break :blk null;
-                    };
-                }
-                host.completePicker(current != null, config.picker) catch |err| {
-                    std.log.err("shell panel receipt failed until resident restart: {t}", .{err});
-                    retirePanels(&panel_host, &generation);
-                };
-            }
-        }
-        if (surfaces.connection) |display| if (display.failed) {
-            closePicker(&current, .dismiss);
-            closeClipboard(&history_view);
-            if (notifications) |*service| service.displayLost();
-            retirePanels(&panel_host, &generation);
-        };
         const time = now(init.io);
-        var timeout: ?u64 = if (notification_ready or tray_ready or picker_more or panel_summon) 0 else null;
+        var timeout: ?u64 = if (notification_ready or tray_ready) 0 else null;
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
         if (control.deadline) |end| shorten(&timeout, end -| time);
-        if (current) |session| shorten(&timeout, session.view.waitTimeout());
-        if (history_view) |view| if (view.waitTimeout(time)) |ms| shorten(&timeout, ms);
-        if (panel_host) |*host| if (host.desktopDeadline()) |end| shorten(&timeout, end -| time);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
@@ -363,15 +228,6 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
-            .display = surfaces.displayPollFd(),
-            .panel_clock = pollFd(if (panel_host) |*host| host.clockFd() else -1),
-            .panel_desktop = pollFd(if (panel_host) |*host| host.desktopFd() else -1),
-            .panel_menu = pollFd(if (panel_host) |*host| host.menuFd() else -1),
-            .panel_tray = pollFd(if (panel_host) |*host| host.trayFd() else -1),
-            .clipboard_worker = pollFd(if (current) |session| session.state.clipboardFd() else -1),
-            .clipboard_view = pollFd(if (history_view) |view| view.fd() else -1),
-            .tray_worker = pollFd(if (current) |session| session.view.tray_wake_fd else -1),
-            .menu_watch = pollFd(if (current) |session| session.view.menuFd() else -1),
         });
         const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;
         if (ready == 0) continue;
@@ -384,42 +240,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         notification_ready = notification_ready or fds.get(.notifications).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
-        surfaces.readDisplay(fds.get(.display).revents) catch |err| {
-            std.log.warn("Wayland display failed: {s}", .{@errorName(err)});
-            closePicker(&current, .dismiss);
-            closeClipboard(&history_view);
-            if (notifications) |*service| service.displayLost();
-            retirePanels(&panel_host, &generation);
-        };
-        if (panel_host) |*host| if (fds.get(.panel_desktop).revents != 0) {
-            host.desktopReady(fds.get(.panel_desktop).revents) catch |err| {
-                std.log.err("shell desktop reconciliation failed until resident restart: {t}", .{err});
-                retirePanels(&panel_host, &generation);
-            };
-        };
-        if (panel_host) |*host| if (fds.get(.panel_clock).revents != 0) {
-            host.clockReady() catch |err| {
-                std.log.err("shell panel clock failed until resident restart: {t}", .{err});
-                retirePanels(&panel_host, &generation);
-            };
-        };
-        if (fds.get(.panel_tray).revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
-            std.log.warn("panel tray completion descriptor failed", .{});
-            retirePanels(&panel_host, &generation);
-        }
-        if (fds.get(.tray_worker).revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0) {
-            std.log.warn("picker tray wake descriptor failed", .{});
-            closePicker(&current, .dismiss);
-        }
     }
-}
-
-// A failed panel owner cannot execute callbacks again in this generation.
-// The picker and notification plans are independent values.
-fn retirePanels(host: *?PanelHost, generation: *?Shell.Generation) void {
-    if (host.*) |*active| active.deinit();
-    host.* = null;
-    if (generation.*) |*g| g.retireCallbacks();
 }
 
 // An interrupted wait belongs to the deadline owner, not a relative-timeout
@@ -437,47 +258,6 @@ fn pollTurn(io: std.Io, fds: []posix.pollfd, timeout: ?u64) !?usize {
         .NOMEM => return error.SystemResources,
         else => return error.ResidentPollFailed,
     }
-}
-
-fn pump(current: *?*Picker) bool {
-    const session = current.* orelse return false;
-    var batch: picker.Events = .{};
-    session.view.waylandEvents(&batch) catch |err| {
-        std.log.warn("picker input failed: {s}", .{@errorName(err)});
-        closePicker(current, .dismiss);
-        return false;
-    };
-    if (batch.count == 0) return false;
-    const action = session.advance(&batch) catch |err| {
-        std.log.warn("picker transition failed: {s}", .{@errorName(err)});
-        closePicker(current, .dismiss);
-        return false;
-    };
-    switch (action) {
-        .wait, .draw => return batch.more,
-        .dismiss, .launch, .focus => {
-            closePicker(current, action);
-            return false;
-        },
-    }
-}
-
-fn closeClipboard(view: *?*ClipboardView) void {
-    if (view.*) |active| active.close();
-    view.* = null;
-}
-
-fn finishPicker(current: *?*Picker, selected: picker.Action) !void {
-    const session = current.* orelse return;
-    current.* = null;
-    try session.finish(selected);
-}
-
-fn closePicker(current: *?*Picker, selected: picker.Action) void {
-    const init = if (current.*) |session| session.process else return;
-    finishPicker(current, selected) catch |err| {
-        if (selected == .focus) @import("picker/navigator.zig").reportFailure(init, err) else std.log.err("picker finish failed: {s}", .{@errorName(err)});
-    };
 }
 
 fn due(deadline: ?u64, tick: u64) bool {

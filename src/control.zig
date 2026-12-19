@@ -5,7 +5,7 @@ const posix = std.posix;
 const Self = @This();
 
 /// Exact command packet names admitted on the same-UID session socket.
-pub const Command = enum { summon, dismiss, rotate, status, clipboard };
+pub const Command = enum { rotate, status };
 const capacity = 1024;
 const request_timeout_ms = 2000;
 const receipt_timeout_ms = 30_000;
@@ -303,7 +303,7 @@ test "control rejects invalid and oversized packets without losing its listener"
     var owner = try open(identity);
     defer owner.deinit();
     const addr = try address(identity);
-    for ([_][]const u8{ "not-a-command", &(@as([64]u8, @splat('x'))), "status" }) |packet| {
+    for ([_][]const u8{ "not-a-command", "summon", "clipboard", &(@as([64]u8, @splat('x'))), "status" }) |packet| {
         const fd = try socket();
         defer closeFd(fd);
         try std.testing.expectEqual(
