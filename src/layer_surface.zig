@@ -59,6 +59,8 @@ const Hits = struct {
     }
 };
 
+const PaintedAction = struct { action: Shell.Action, at: u64 };
+
 const Panel = struct {
     allocator: std.mem.Allocator,
     config: Shell.Layer,
@@ -99,7 +101,10 @@ const Panel = struct {
     keyboard_deadline: ?u64 = null,
     keyboard_mode: ?Shell.Capture = null,
     after_leave: ?Shell.Action = null,
-    after_paint: ?Shell.Action = null,
+    after_paint: ?PaintedAction = null,
+    desired_preview: ?u64 = null,
+    painted_preview: ?u64 = null,
+    view_extent: ?Window.Extent = null,
     pointer: ?[2]f64 = null,
 
     fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
@@ -146,6 +151,15 @@ const Panel = struct {
                     continue;
                 }
             };
+            // A new selection is an intent, not an incomplete frame. Keep
+            // the previous highlight and its preview together until this
+            // generation's payload (or failure) arrives.
+            panel.desired_preview = frame.clipboard_preview;
+            if (panel.desired_preview) |handle| {
+                if (!panel.previewReady(handle) and panel.surface.presents != 0 and
+                    std.meta.eql(panel.view_extent, @as(?Window.Extent, extent))) return;
+            }
+            panel.view_extent = extent;
             panel.view = frame;
             if (panel.app_icons) |icons| if (panel.catalogue) |catalogue| {
                 for (frame.icon_requests[0..frame.icon_count]) |*desktop_id| {
@@ -160,6 +174,17 @@ const Panel = struct {
             return;
         }
         std.log.warn("application query changed again during one view render", .{});
+    }
+
+    fn previewReady(panel: *const Panel, handle: u64) bool {
+        const clip = if (panel.clipboard) |*value| value else return false;
+        const preview = if (clip.preview) |*result| result else return false;
+        return preview.handle == handle;
+    }
+
+    fn awaitsPaintedPreview(panel: *const Panel, action: Shell.Action) bool {
+        if (action != .clipboard_restore or panel.desired_preview != action.clipboard_restore) return false;
+        return panel.painted_preview != action.clipboard_restore or !panel.previewReady(action.clipboard_restore);
     }
 
     fn movePointer(panel: *Panel, point: ?[2]f64) void {
@@ -712,7 +737,7 @@ fn requestClipboardPreview(self: *Self, now: u64) void {
     const panel = live.view;
     const clip = if (panel.clipboard) |*value| value else return;
     if (clip.status != .ready and clip.status != .refused) return;
-    const handle = panel.view.clipboard_preview orelse return;
+    const handle = panel.desired_preview orelse return;
     if (handle < clip.base or handle - clip.base >= clip.page.len) return;
     if (clip.preview) |preview| if (preview.handle == handle) return;
     const entry = clip.page.items[handle - clip.base];
@@ -723,12 +748,12 @@ fn requestClipboardPreview(self: *Self, now: u64) void {
     }
 }
 
-fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, now: u64) void {
+fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at: u64, now: u64) void {
     const clip = if (panel.clipboard) |*value| value else return;
     if (handle < clip.base) return;
     const index = handle - clip.base;
     if (index >= clip.page.len or (clip.status != .ready and clip.status != .refused)) return;
-    const packet = Restore.packet(clip.page.items[index].key, now);
+    const packet = Restore.packet(clip.page.items[index].key, at);
     if (self.clipboard_request) |request| {
         if (request != .preview) return;
         // Preserve the selected key and the original action time. Do not
@@ -782,7 +807,7 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
                 if (self.beginClipboardRequest(.restore, &restore, now + 30_000)) return;
                 clip.status = .refused;
                 live.keyboard.keyboard_deadline = now + 15_000;
-            } else if (live.view.view.clipboard_preview == handle) {
+            } else if (live.view.desired_preview == handle) {
                 clip.preview = .{ .handle = handle, .text = Preview.decode(packet) catch null };
             } else return;
         },
@@ -1126,7 +1151,7 @@ fn turnPopup(self: *Self, now: u64) !void {
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target) or target == .keyboard_capture) continue;
                 if (target == .clipboard_restore) {
-                    self.restoreClipboard(panel, parent, target.clipboard_restore, now);
+                    self.restoreClipboard(panel, parent, target.clipboard_restore, now, now);
                 } else try leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
             },
             else => {},
@@ -1139,17 +1164,23 @@ fn turnPopup(self: *Self, now: u64) !void {
             try leaveKeyboard(parent, null, now);
         },
         .presented => {
-            panel.painted = panel.staged;
-            if (parent.after_paint) |target| {
-                parent.after_paint = null;
-                if (parent.keyboard == .focused and panel.painted.contains(target) and currentAction(&panel.view, target))
-                    if (target == .clipboard_restore) {
-                        self.restoreClipboard(panel, parent, target.clipboard_restore, now);
-                    } else try leaveKeyboard(parent, target, now);
-            }
+            try self.afterPresent(panel, parent, now);
         },
         else => {},
     }
+}
+
+fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
+    view.painted = view.staged;
+    view.painted_preview = view.view.clipboard_preview;
+    const pending = keyboard.after_paint orelse return;
+    if (view.awaitsPaintedPreview(pending.action)) return;
+    keyboard.after_paint = null;
+    if (keyboard.keyboard != .focused or !view.painted.contains(pending.action) or
+        !currentAction(&view.view, pending.action)) return;
+    if (pending.action == .clipboard_restore) {
+        self.restoreClipboard(view, keyboard, pending.action.clipboard_restore, pending.at, now);
+    } else try leaveKeyboard(keyboard, pending.action, now);
 }
 
 fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
@@ -1240,17 +1271,22 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 };
                 switch (effect) {
                     .none => {},
-                    .redraw => view.refresh(self.vm),
+                    .redraw => {
+                        if (panel.after_paint) |pending| if (pending.action == .clipboard_restore) {
+                            panel.after_paint = null;
+                        };
+                        view.refresh(self.vm);
+                    },
                     .leave => try leaveKeyboard(panel, null, now),
                     .activate => |target| {
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
-                        if (view.painted.contains(target)) {
+                        if (view.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
                             if (target == .clipboard_restore) {
-                                self.restoreClipboard(view, panel, target.clipboard_restore, now);
+                                self.restoreClipboard(view, panel, target.clipboard_restore, now, now);
                             } else try leaveKeyboard(panel, target, now);
                         } else if (target == .app_launch or target == .clipboard_restore) {
                             // Fast Enter waits for the matching result to actually be presented.
-                            panel.after_paint = target;
+                            panel.after_paint = .{ .action = target, .at = now };
                         }
                     },
                 }
@@ -1299,7 +1335,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         .launcher = self.fromLauncher(panel, hit.?),
                     }, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
                 } else if (target == .clipboard_restore and panel.standalone and panel.keyboard == .focused) {
-                    self.restoreClipboard(panel, panel, target.clipboard_restore, now);
+                    self.restoreClipboard(panel, panel, target.clipboard_restore, now, now);
                 } else if (target == .popup_toggle) {
                     if (self.popupPanel(panel) != null) {
                         try leaveKeyboard(panel, null, now);
@@ -1322,15 +1358,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
     switch (try surface.draw(panel, paint)) {
         .closed => return error.LayerClosed,
         .presented => {
-            panel.painted = panel.staged;
-            if (self.popupPanel(panel) == null) if (panel.after_paint) |target| {
-                panel.after_paint = null;
-                if (panel.keyboard == .focused and panel.painted.contains(target) and currentAction(&panel.view, target)) {
-                    if (target == .clipboard_restore and panel.standalone) {
-                        self.restoreClipboard(panel, panel, target.clipboard_restore, now);
-                    } else try leaveKeyboard(panel, target, now);
-                }
-            };
+            if (self.popupPanel(panel) == null) {
+                try self.afterPresent(panel, panel, now);
+            } else panel.painted = panel.staged;
         },
         else => {},
     }

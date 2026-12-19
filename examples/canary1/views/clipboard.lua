@@ -124,11 +124,11 @@ return function()
             if key.pressed or key.control or key.alt or key.logo then return end
             if key.name == "Escape" then return keyboard.leave() end
             if #visible == 0 then return end
-            if key.name == "Down" then
-                selected = math.min(selected + 1, #visible)
+            if key.name == "Down" and selected < #visible then
+                selected = selected + 1
                 return true
-            elseif key.name == "Up" then
-                selected = math.max(selected - 1, 1)
+            elseif key.name == "Up" and selected > 1 then
+                selected = selected - 1
                 return true
             elseif key.name == "Return" and visible[selected] then
                 return clipboard.restore(visible[selected])
