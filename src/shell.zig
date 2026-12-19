@@ -14,6 +14,7 @@ pub const Layer = struct {
     margin: u32 = 0,
     reserve: bool = true,
     view: Lua.Callback,
+    on_key: ?Lua.Callback = null,
 
     /// Copy the layer options while the startup result is borrowed.
     pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
@@ -26,6 +27,8 @@ pub const Layer = struct {
             if (eq(key, "view")) {
                 config.view = try vm.retain(entry.value);
                 has_render = true;
+            } else if (eq(key, "on_key")) {
+                config.on_key = try vm.retain(entry.value);
             } else if (eq(key, "output")) {
                 config.output = try allocator.dupe(u8, try checkedText(entry.value, 96));
             } else if (eq(key, "edge")) {
@@ -127,7 +130,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = 32 * 1024, .callbacks = max_layers + 2 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = 32 * 1024, .callbacks = max_layers * 2 + 2 }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -229,10 +232,15 @@ pub fn renderFrame(runtime: *Runtime, layer: Layer, snapshot: ?*const Snowman.Sn
 
 /// Pass the actual logical dimensions from Wattle's layer configure.
 pub fn renderSized(runtime: *Runtime, layer: Layer, width: u32, height: u32, snapshot: ?*const Snowman.Snapshot) !Frame {
+    return renderFocused(runtime, layer, width, height, snapshot, false);
+}
+
+/// Render with the compositor-confirmed keyboard focus flag.
+pub fn renderFocused(runtime: *Runtime, layer: Layer, width: u32, height: u32, snapshot: ?*const Snowman.Snapshot, focused: bool) !Frame {
     const vm = &runtime.vm;
     var storage: [24 * 1024]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try out.print("return {{width={d},height={d}", .{ width, height });
+    try out.print("return {{width={d},height={d},keyboard_focused={}", .{ width, height, focused });
     if (snapshot) |data| {
         try out.writeAll(",desktop={ workspaces = {");
         for (data.workspaces[0..data.workspace_count]) |workspace| try out.print(
@@ -254,6 +262,46 @@ pub fn renderSized(runtime: *Runtime, layer: Layer, width: u32, height: u32, sna
     defer vm.discardResult();
     const value = try vm.callWithResult(layer.view, 100_000);
     return Frame.read(value, width, height);
+}
+
+/// The authored key callback can redraw, leave, or return a normal focus action.
+pub const KeyEffect = union(enum) { none, redraw, leave, activate: Snowman.Target };
+
+/// Stable Lua key data for one real key release on an entered layer.
+pub const Key = struct {
+    name: []const u8,
+    shift: bool = false,
+    control: bool = false,
+    alt: bool = false,
+    logo: bool = false,
+};
+
+/// Dispatch a key to the private callback, without lending out host state.
+pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
+    const vm = &runtime.vm;
+    var storage: [384]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&storage);
+    try out.writeAll("return {name=");
+    try literal(&out, key.name);
+    try out.print(",shift={},control={},alt={},logo={}}}", .{ key.shift, key.control, key.alt, key.logo });
+    // zig-audit: acknowledge discard
+    // reason: The bounded callback consumes this protected chunk's result.
+    _ = try vm.run(out.buffered());
+    defer vm.discardResult();
+    const value = try vm.callWithResult(callback, 100_000);
+    var fields = try value.table();
+    defer fields.deinit();
+    var effect: KeyEffect = .none;
+    while (fields.next()) |entry| {
+        if (effect != .none) return error.InvalidKeyEffect;
+        const name = entry.key.string() orelse return error.ExpectedConfigKey;
+        if (eq(name, "action")) {
+            effect = .{ .activate = try action(entry.value) };
+        } else if (entry.value.boolean() == true) {
+            effect = if (eq(name, "redraw")) .redraw else if (eq(name, "leave")) .leave else return error.UnknownField;
+        } else return error.InvalidKeyEffect;
+    }
+    return effect;
 }
 
 fn eq(a: []const u8, b: []const u8) bool {

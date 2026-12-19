@@ -653,3 +653,38 @@ test "Lua output factory fits two named layers and views see configured logical 
     try t.expectEqualStrings("right:1008", second.nodes[0].bytes[0..second.nodes[0].len]);
     try t.expectEqual(1008, second.nodes[0].width);
 }
+
+test "Lua key can return the same focus target as a painted button" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layer = require("wattle.layer")
+        \\local button = require("wattle.button")
+        \\local keyboard = require("wattle.keyboard")
+        \\local focus = require("snowman.focus")
+        \\return { layer = layer.new {
+        \\    view = function()
+        \\        return button.new {
+        \\            text = keyboard.focused() and "focused" or "idle",
+        \\            action = focus.workspace(4),
+        \\        }
+        \\    end,
+        \\    on_key = function(key)
+        \\        if key.name == "Tab" then return true end
+        \\        if key.name == "Escape" then return keyboard.leave() end
+        \\        if key.name == "Return" then return focus.workspace(4) end
+        \\    end,
+        \\} }
+    );
+    const layer = config.layer.?;
+    const view = try Shell.renderFocused(&vm, layer, 600, 44, null, true);
+    try t.expectEqualStrings("focused", view.nodes[0].bytes[0..view.nodes[0].len]);
+    const on_key = layer.on_key.?;
+    try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Right" })) == .none);
+    try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Tab" })) == .redraw);
+    try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Escape" })) == .leave);
+    const intent = try Shell.onKey(&vm, on_key, .{ .name = "Return" });
+    try t.expectEqual(view.nodes[0].action.?, intent.activate);
+}

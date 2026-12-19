@@ -32,6 +32,11 @@ const Hits = struct {
         return null;
     }
 
+    fn contains(self: *const Hits, target: Snowman.Target) bool {
+        for (self.items[0..self.count]) |hit| if (std.meta.eql(target, hit.target)) return true;
+        return false;
+    }
+
     fn add(self: *Hits, bounds: render.Rect, target: ?Snowman.Target) void {
         const id = target orelse return;
         if (self.count == self.items.len) return;
@@ -55,12 +60,16 @@ const Panel = struct {
     staged: Hits = .{},
     painted: Hits = .{},
     pressed: ?Snowman.Target = null,
+    right_pressed: bool = false,
+    keyboard: enum { idle, requesting, focused, releasing } = .idle,
+    keyboard_deadline: ?u64 = null,
+    after_leave: ?Snowman.Target = null,
     pointer: ?[2]f64 = null,
 
     fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
         const extent = panel.extent orelse return;
         const snapshot = if (panel.snapshot) |*value| value else null;
-        panel.view = Shell.renderSized(vm, panel.config, extent.width, extent.height, snapshot) catch |err| {
+        panel.view = Shell.renderFocused(vm, panel.config, extent.width, extent.height, snapshot, panel.keyboard == .focused) catch |err| {
             std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
             return;
         };
@@ -214,11 +223,12 @@ pub fn receiveFocus(self: *Self) !void {
 
 /// Next bounded startup or action wait, or immediate queued input.
 pub fn wait(self: *const Self, now: u64) ?u64 {
+    var timeout: ?u64 = self.startup_deadline orelse self.deadline;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (self.display.input.hasFor(panel.surface.surface)) return 0;
+        if (panel.keyboard_deadline) |end| timeout = @min(timeout orelse end, end);
     };
-    const end = self.startup_deadline orelse self.deadline orelse return null;
-    return end -| now;
+    return if (timeout) |end| end -| now else null;
 }
 
 fn mount(self: *Self) !bool {
@@ -268,6 +278,7 @@ fn mount(self: *Self) !bool {
                 .left, .right => spec.width,
             }),
             .keyboard = .none,
+            .keyboard_mutable = spec.on_key != null,
             .margin = .{
                 if (spec.edge == .top or spec.fill_height) margin else 0,
                 if (spec.edge == .right or spec.fill_width) margin else 0,
@@ -327,19 +338,124 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     };
 }
 
+fn eligibleFocus(painted: *const Hits, snapshot: *const Snowman.Snapshot, target: Snowman.Target) bool {
+    return painted.contains(target) and snapshot.contains(target);
+}
+
+fn sendFocus(self: *Self, panel: *const Panel, target: Snowman.Target, now: u64) void {
+    if (self.receipt >= 0) return;
+    const endpoint = self.endpoint orelse return;
+    const snapshot = if (panel.snapshot) |*value| value else return;
+    if (!eligibleFocus(&panel.painted, snapshot, target)) return;
+    self.receipt = endpoint.focus(snapshot.incarnation, target) catch |err| {
+        std.log.warn("layer focus not sent: {t}", .{err});
+        return;
+    };
+    self.deadline = now + 1000;
+}
+
+fn requestKeyboard(self: *Self, panel: *Panel, now: u64) !void {
+    for (&self.panels) |*slot| if (slot.*) |*other| {
+        if (other.keyboard != .idle) return;
+    };
+    if (panel.surface.presents == 0 or self.receipt >= 0) return;
+    try panel.surface.setLayerKeyboard(true);
+    panel.keyboard = .requesting;
+    panel.keyboard_deadline = now + 1000;
+}
+
+fn leaveKeyboard(self: *Self, panel: *Panel, target: ?Snowman.Target, now: u64) !void {
+    if (panel.keyboard == .idle or panel.keyboard == .releasing) return;
+    try panel.surface.setLayerKeyboard(false);
+    panel.after_leave = if (panel.keyboard == .focused) target else null;
+    panel.keyboard = .releasing;
+    panel.keyboard_deadline = now + 1000;
+    panel.refresh(self.vm);
+}
+
+fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
+    const target = if (panel.keyboard == .releasing) panel.after_leave else null;
+    if (panel.keyboard == .focused or panel.keyboard == .requesting) try panel.surface.setLayerKeyboard(false);
+    panel.keyboard = .idle;
+    panel.after_leave = null;
+    panel.keyboard_deadline = null;
+    panel.refresh(self.vm);
+    // Delivery after the compositor's actual leave keeps focus IPC out of
+    // the exclusive-layer interval, and checks the latest desktop snapshot.
+    if (target) |action| self.sendFocus(panel, action, now);
+}
+
 fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
     const surface = panel.surface;
+    if (surface.closed) return error.LayerClosed;
+    if (panel.keyboard_deadline) |end| if (now >= end) {
+        if (panel.keyboard == .releasing) {
+            panel.keyboard = .idle;
+            panel.after_leave = null;
+            panel.keyboard_deadline = null;
+        } else try self.leaveKeyboard(panel, null, now);
+    };
     for (0..64) |_| {
         const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
         if (event != .input) continue;
         switch (event.input.value) {
+            .keyboard_enter => if (panel.keyboard == .requesting) {
+                panel.keyboard = .focused;
+                panel.keyboard_deadline = now + 15000;
+                panel.refresh(self.vm);
+            },
+            .keyboard_leave => if (panel.keyboard != .idle) try self.keyboardLeft(panel, now),
+            .key => |key| {
+                if (panel.keyboard != .focused or key.pressed or key.repeated or key.compose_consumed) continue;
+                const handler = panel.config.on_key orelse continue;
+                var storage: [64]u8 = undefined;
+                const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse continue;
+                panel.keyboard_deadline = now + 15000;
+                const effect = Shell.onKey(self.vm, handler, .{
+                    .name = name,
+                    .shift = key.modifiers.shift,
+                    .control = key.modifiers.control,
+                    .alt = key.modifiers.alt,
+                    .logo = key.modifiers.logo,
+                }) catch |err| {
+                    std.log.warn("Lua layer key rejected: {t} {s}", .{ err, self.vm.vm.lastDiagnostic() });
+                    try self.leaveKeyboard(panel, null, now);
+                    continue;
+                };
+                switch (effect) {
+                    .none => {},
+                    .redraw => panel.refresh(self.vm),
+                    .leave => try self.leaveKeyboard(panel, null, now),
+                    .activate => |target| {
+                        if (panel.painted.contains(target)) try self.leaveKeyboard(panel, target, now);
+                    },
+                }
+            },
             .pointer_enter => |ent| panel.movePointer(.{ ent.at.x.toDouble(), ent.at.y.toDouble() }),
             .motion => |motion| panel.movePointer(.{ motion.at.x.toDouble(), motion.at.y.toDouble() }),
             .pointer_leave => {
                 panel.pressed = null;
+                panel.right_pressed = false;
                 panel.movePointer(null);
             },
             .button => |button| {
+                if (button.code == 273 and panel.config.on_key != null) {
+                    const inside = if (panel.extent) |extent| hitContains(
+                        .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height },
+                        button.at.x.toDouble(),
+                        button.at.y.toDouble(),
+                    ) else false;
+                    if (button.pressed) {
+                        panel.right_pressed = inside;
+                    } else {
+                        const pressed_inside = panel.right_pressed;
+                        panel.right_pressed = false;
+                        if (inside and pressed_inside) {
+                            if (panel.keyboard == .idle) try self.requestKeyboard(panel, now) else try self.leaveKeyboard(panel, null, now);
+                        }
+                    }
+                    continue;
+                }
                 if (button.code != 272) continue;
                 const hit = panel.painted.at(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
@@ -348,15 +464,8 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 }
                 const pressed = panel.pressed;
                 panel.pressed = null;
-                if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?) or self.receipt >= 0) continue;
-                const endpoint = self.endpoint orelse continue;
-                if (panel.snapshot) |*snapshot| if (snapshot.contains(hit.?)) {
-                    self.receipt = endpoint.focus(snapshot.incarnation, hit.?) catch |err| {
-                        std.log.warn("layer focus not sent: {t}", .{err});
-                        continue;
-                    };
-                    self.deadline = now + 1000;
-                };
+                if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
+                if (panel.keyboard == .focused) try self.leaveKeyboard(panel, hit.?, now) else if (panel.keyboard == .idle) self.sendFocus(panel, hit.?, now);
             },
             else => {},
         }
@@ -414,4 +523,17 @@ test "painted task targets include only their actual logical geometry" {
     hits.add(.{ .x = 10, .y = 4, .width = 16, .height = 10 }, .{ .kind = .workspace, .id = 4 });
     try std.testing.expectEqual(@as(?Snowman.Target, .{ .kind = .workspace, .id = 4 }), hits.at(10, 4));
     try std.testing.expect(hits.at(26, 4) == null and hits.at(12, 14) == null);
+}
+
+test "a target removed before keyboard leave acknowledgement cannot be dispatched" {
+    const t = std.testing;
+    const selected: Snowman.Target = .{ .kind = .workspace, .id = 4 };
+    var painted: Hits = .{};
+    painted.add(.{ .x = 0, .y = 0, .width = 44, .height = 40 }, selected);
+    var desktop: Snowman.Snapshot = .{ .workspace_count = 1 };
+    desktop.workspaces[0] = .{ .id = 4, .occupied = true };
+    try t.expect(eligibleFocus(&painted, &desktop, selected));
+    desktop.workspaces[0] = .{ .id = 5, .occupied = false };
+    try t.expect(!eligibleFocus(&painted, &desktop, selected));
+    try t.expect(!eligibleFocus(&painted, &desktop, .{ .kind = .workspace, .id = 5 }));
 }

@@ -96,6 +96,16 @@ enumerate newly attached outputs.
 Views run on first configure, size changes and changes to watched data,
 not per paint.
 
+[The keyboard canary](assets/examples/taskbar-keyboard.lua) uses the same layer
+and focus actions. Right-click the bar to enter keyboard mode, Left/Right to
+select, Enter to focus the selected workspace, and Escape or another
+right-click to leave. A layer only opts in by defining `on_key`, and receives
+no keys until the compositor confirms focus. The handler receives the XKB
+name in `key.name` on release. Return `true` to redraw, `keyboard.leave()`
+to leave, or the same focus action a button uses. An activation leaves
+keyboard mode before sending focus. An idle keyboard mode expires after
+15 seconds.
+
 ## Clipboard history
 
 Capture is off by default. In a trusted Snowman session with clipboard data

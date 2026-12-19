@@ -27,7 +27,12 @@ local function list(name)
     return input[name]
 end
 
+local leave_keyboard = {}
 local modules = {
+    ["wattle.keyboard"] = {
+        focused = function() return extent ~= nil and extent.keyboard_focused end,
+        leave = function() return leave_keyboard end,
+    },
     ["wattle.outputs"] = {
         list = function()
             return assert(output_list, "outputs.list() is only available while building layers")
@@ -122,6 +127,18 @@ end
 
 local function wrap(spec)
     assert(type(spec.view) == "function", "layer.view must be a function")
+    if spec.on_key ~= nil then
+        local on_key = spec.on_key
+        assert(type(on_key) == "function", "layer.on_key must be a function")
+        spec.on_key = function(key)
+            local result = on_key(key)
+            if result == leave_keyboard then return { leave = true } end
+            if result == true then return { redraw = true } end
+            if not result then return {} end
+            assert(focus_allowed and type(result) == "table", "invalid keyboard action")
+            return { action = result }
+        end
+    end
     local view = spec.view
     spec.view = function(frame)
         input, extent, needs_snowman = frame.desktop, frame, false
