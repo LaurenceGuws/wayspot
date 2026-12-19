@@ -164,9 +164,13 @@ pub const Plan = union(enum) {
     outputs: Lua.Callback,
 };
 
-/// Output identity offered by Wattle discovery. Width is obtained separately
-/// from the compositor's actual layer configure, not guessed from mode pixels.
-pub const Output = struct { name: []const u8 };
+/// Output metadata offered by Wattle discovery. Logical geometry is absent
+/// when the compositor does not advertise it, never inferred from mode pixels.
+pub const Output = struct {
+    name: []const u8,
+    logical: ?struct { x: i32, y: i32, width: u32, height: u32 } = null,
+    pixels: ?struct { width: u32, height: u32 } = null,
+};
 
 /// Owned layer declarations for one startup topology.
 pub const Layers = struct {
@@ -182,6 +186,10 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
     for (outputs) |output| {
         try out.writeAll("{name=");
         try literal(&out, output.name);
+        if (output.logical) |logical| try out.print(",logical={{x={d},y={d},width={d},height={d}}}", .{
+            logical.x, logical.y, logical.width, logical.height,
+        });
+        if (output.pixels) |pixels| try out.print(",pixels={{width={d},height={d}}}", .{ pixels.width, pixels.height });
         try out.writeAll("},");
     }
     try out.writeAll("}");

@@ -227,7 +227,16 @@ fn mount(self: *Self) !bool {
     for (self.display.outputSnapshot()) |slot| {
         const output = slot orelse continue;
         if (output.name.len == 0 or output.name.len > 96) continue;
-        outputs[count] = .{ .name = output.name };
+        outputs[count] = .{
+            .name = output.name,
+            .logical = if (output.logical) |logical| .{
+                .x = logical.x,
+                .y = logical.y,
+                .width = logical.width,
+                .height = logical.height,
+            } else null,
+            .pixels = if (output.pixels) |pixels| .{ .width = pixels.width, .height = pixels.height } else null,
+        };
         count += 1;
     }
     if (count == 0) return false;

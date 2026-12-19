@@ -84,7 +84,9 @@ Lua decides what to draw while the data is unavailable.
 For one bar per output, see [the output-fit example](assets/examples/taskbar-outputs.lua).
 The `layers = function() ... end` factory runs after Wattle discovers the
 startup outputs. Iterate `require("wattle.outputs").list()` and return a
-layer for each output name you want. `width = "fill"` fits a top/bottom
+layer for each output name you want. Each record has `name`, optional
+`logical = { x, y, width, height }`, and optional `pixels = { width, height }`.
+When logical geometry isn't advertised, the example uses a fixed height. `width = "fill"` fits a top/bottom
 bar between the side margins; `height = "fill"` does the same vertically
 for a left/right bar. `layer.size()` inside the view returns its actual
 logical width and height after compositor configure. It doesn't guess
