@@ -54,8 +54,10 @@ file for the same profile. Use `wayspot resident /path/to/config.lua` to
 override discovery. A broken config is an error, not a reason to try another
 one.
 
-Lua runs once at startup with no standard libraries or host I/O. It must
-return a table with known keys. Set `wallpaper` to an absolute image directory
+The config runs once at startup and returns a table with known keys.
+Lua has a restricted base library plus `string`, `table`, and `math`.
+There is no general filesystem or process API; `require` only loads
+built-in Wayspot modules. Set `wallpaper` to an absolute image directory
 to enable it; omit it or use `nil` to leave it off. The old JSON-only
 `picker` and `shell` keys do not enable a UI.
 
