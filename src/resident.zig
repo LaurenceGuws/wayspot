@@ -1403,4 +1403,19 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     const preview: Preview.Result = .{ .handle = 110, .text = null };
     state.clipboard.?.preview = &preview;
     try t.expectEqual(@as(?u64, 110), (try Shell.render(&vm, layer, state)).clipboard_preview);
+
+    var edit: @import("clipboard/editor.zig") = undefined;
+    try edit.init(entries[0].key, "a\r\n\r\nb");
+    const draft = edit.view(state.width, state.height);
+    state.clipboard.?.status = .draft_ready;
+    state.clipboard.?.draft = &draft;
+    const editing = try Shell.render(&vm, layer, state);
+    for (editing.nodes[0..editing.count]) |node| {
+        const action = node.action orelse continue;
+        if (action == .clipboard_caret and action.clipboard_caret == 2) {
+            try t.expectEqual(@as(usize, 0), node.len);
+            try t.expectEqual(@as(?u32, 0x344d72), node.selection_fill);
+            break;
+        }
+    } else return error.BlankDraftRowNotPainted;
 }

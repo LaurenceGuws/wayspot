@@ -145,8 +145,9 @@ it never replaces the original or copies the draft to the live clipboard.
 An unchanged draft adds nothing. A full history refuses the save instead
 of evicting another entry. **Cancel** (Esc) discards only the draft. Use
 arrows, Home/End, or Ctrl+Home/End to navigate; Tab and Enter edit the
-text. Click a shaped row to place the caret without shifting the letters.
-Existing tabs and line endings remain intact. Image, binary-control
+text. Click a shaped row to place the caret. **Ctrl+A** highlights the whole
+draft; Delete or Backspace clears the selection, and typing replaces it.
+Existing tabs and line endings remain intact unless selected and replaced. Image, binary-control
 and oversized entries aren’t editable. Search and image previews are not enabled.
 
 ## Canaries exercise capabilities, not built-in views

@@ -237,6 +237,7 @@ pub const Node = struct {
     corner_style: Render.CornerStyle = .circular,
     fill: ?u32 = null,
     hover: ?u32 = null,
+    selection_fill: ?u32 = null,
     color: u32 = 0xffffff,
     text_align: enum { left, center, right } = .center,
     overflow: enum { clip, ellipsis } = .clip,
@@ -356,9 +357,9 @@ pub const Frame = struct {
                     node.corner_style = std.meta.stringToEnum(Render.CornerStyle, style) orelse return error.CornerStyle;
                 } else {
                     matched: {
-                        inline for (.{ "x", "y", "width", "height", "radius", "fill", "hover", "color" }) |field| {
+                        inline for (.{ "x", "y", "width", "height", "radius", "fill", "hover", "color", "selection_fill" }) |field| {
                             if (eq(key, field)) {
-                                const color_field = eq(field, "fill") or eq(field, "hover") or eq(field, "color");
+                                const color_field = eq(field, "fill") or eq(field, "hover") or eq(field, "color") or eq(field, "selection_fill");
                                 @field(node, field) = try number(entry.value, if (color_field) 0xffffff else 8192);
                                 break :matched;
                             }

@@ -14,6 +14,8 @@ pub const View = struct {
         storage: [112]u8 = undefined,
         source_offsets: [113]u16 = undefined,
         caret_byte: ?u32 = null,
+        selection: ?[2]u32 = null,
+        selected_break: bool = false,
         len: usize = 0,
         number: usize,
         active: bool,
@@ -145,6 +147,12 @@ pub fn input(self: *Self, name: []const u8, utf8: []const u8, control: bool) !bo
     return true;
 }
 
+/// Select the complete draft without touching its bytes or the live clipboard.
+pub fn selectAll(self: *Self) !void {
+    try self.caret.selectAll(self.slice());
+    self.revision +%= 1;
+}
+
 /// Place the caret at a checked original grapheme boundary.
 pub fn click(self: *Self, byte: usize) !void {
     if (!try grapheme.isBoundary(self.slice(), byte)) return error.InteriorGrapheme;
@@ -180,6 +188,9 @@ fn boundCaretPrefix(text: []const u8, first: usize) usize {
 pub fn view(self: *Self, width: u32, height: u32) View {
     var result: View = .{ .empty = self.len == 0 };
     const text = self.slice();
+    // zig-audit: acknowledge catch_unreachable
+    // reason: Draft admission, checked edits and checked clicks preserve UTF-8 and both endpoints.
+    const selected = if (self.caret.anchor != null) self.caret.selected(text) catch unreachable else null;
     const active_start = lineStart(text, self.caret.cursor);
     const rows = std.math.clamp((height -| 112) / 21, 1, result.lines.len);
     const columns = std.math.clamp((width -| 96) / 10, 6, 60);
@@ -213,10 +224,15 @@ pub fn view(self: *Self, width: u32, height: u32) View {
                 break;
             }
             if (line.active and from == self.caret.cursor) line.caret_byte = @intCast(line.len);
-            const bytes = text[from..to];
-            line.append(displayCluster(bytes), from, to);
+            const displayed_start: u32 = @intCast(line.len);
+            line.append(displayCluster(text[from..to]), from, to);
+            if (selected) |range| if (range.start <= from and to <= range.end) {
+                if (line.selection) |*span| span[1] = @intCast(line.len) else line.selection = .{ displayed_start, @intCast(line.len) };
+            };
         }
         if (line.active and end == self.caret.cursor) line.caret_byte = @intCast(line.len);
+        if (selected) |range|
+            line.selected_break = end < text.len and line.source(line.len).? == end and range.start <= end and end < range.end;
         result.lines[result.len] = line;
         result.len += 1;
         if (end == text.len) break;
@@ -246,4 +262,52 @@ test "editor preserves original CRLF, tabs, trailing-newline state and complete 
     try t.expectEqual(@as(?usize, 2), display.lines[0].source("a⇥".len));
     try draft.click(display.lines[0].source(1).?);
     try t.expectEqual(@as(usize, 1), draft.caret.cursor);
+}
+
+test "select all projects exact graphemes and blank CRLF rows, and replaces the draft only" {
+    const t = std.testing;
+    const key: History.Key = .{ .id = 1, .token = @splat(0), .pinned = false };
+    const original = "a\t\r\n\r\né👩🏽‍💻";
+    var draft: Self = undefined;
+    try draft.init(key, original);
+    try draft.selectAll();
+    try t.expectEqualStrings(original, draft.slice());
+    const view_all = draft.view(680, 420);
+    try t.expectEqual(@as(usize, 3), view_all.len);
+    try t.expectEqual(@as(?[2]u32, .{ 0, "a⇥".len }), view_all.lines[0].selection);
+    try t.expect(view_all.lines[0].selected_break);
+    try t.expect(view_all.lines[1].selection == null and view_all.lines[1].selected_break);
+    try t.expectEqual(@as(?[2]u32, .{ 0, "é…".len }), view_all.lines[2].selection);
+    try t.expect(!view_all.lines[2].selected_break);
+
+    try t.expect(try draft.input("Delete", "", false));
+    try t.expectEqualStrings("", draft.slice());
+    try t.expect(draft.view(680, 420).lines[0].selection == null);
+    try draft.init(key, original);
+    try draft.selectAll();
+    try t.expect(try draft.input("z", "z", false));
+    try t.expectEqualStrings("z", draft.slice());
+    try t.expect(draft.caret.anchor == null);
+    try draft.init(key, original);
+    try draft.selectAll();
+    try draft.click(1);
+    try t.expect(draft.caret.anchor == null);
+    try t.expectEqualStrings(original, draft.slice());
+}
+
+test "select all clips to displayed clusters; navigation and failed edits do not delete extra text" {
+    const t = std.testing;
+    const key: History.Key = .{ .id = 1, .token = @splat(0), .pinned = false };
+    var draft: Self = undefined;
+    try draft.init(key, "abcdefghijABCDEFGHIJ");
+    try draft.selectAll();
+    const narrow = draft.view(150, 420).lines[0];
+    try t.expect(std.mem.startsWith(u8, narrow.slice(), "‹"));
+    try t.expectEqual(@as(?[2]u32, .{ "‹".len, @intCast(narrow.len) }), narrow.selection);
+    const oversized: [Draft.capacity + 1]u8 = @splat('x');
+    try t.expect(!try draft.input("x", &oversized, false));
+    try t.expectEqualStrings("abcdefghijABCDEFGHIJ", draft.slice());
+    try t.expectEqual(@as(?ui.editor.Range, .{ .start = 0, .end = 20 }), try draft.caret.selected(draft.slice()));
+    try t.expect(try draft.input("Left", "", false));
+    try t.expect(draft.caret.anchor == null and draft.caret.cursor == 0);
 }

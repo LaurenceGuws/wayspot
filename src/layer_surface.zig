@@ -4,6 +4,7 @@ const wattle = @import("wattle_panel_window");
 const Window = wattle.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
+const visual = @import("wattle_text_visual");
 const grapheme = @import("wattle_unicode");
 const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
 const Control = @import("control.zig");
@@ -920,6 +921,12 @@ fn draftKey(self: *Self, view: *Panel, panel: *Panel, key: Shell.Key, now: u64) 
         return;
     }
     if (!key.pressed) return;
+    if (key.control and (same(key.name, "a") or same(key.name, "A"))) {
+        draft.selectAll() catch return;
+        clip.draft_notice = null;
+        self.refreshTransient(view);
+        return;
+    }
     if (draft.input(key.name, key.text, key.control)) |changed| {
         if (!changed) return;
         clip.draft_notice = null;
@@ -1829,9 +1836,25 @@ fn paintDraftLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, lin
         origin = -panel.field_scroll;
         caret_x = @min(@max(0, width - 1), caret + origin);
     }
+    const line_height = @min(height - y, painter.lineHeight());
+    const selection_fill = rgb(node.selection_fill orelse 0x344d72);
+    if (line.selection) |span| {
+        // Wattle resolves potentially disjoint visual spans from the shaped
+        // line, not from logical byte widths or the click target.
+        var intervals: [Shell.text_capacity]visual.Interval = undefined;
+        for (try prepared.selection(try cache.displayOffset(span[0]), try cache.displayOffset(span[1]), &intervals)) |piece| {
+            const left = painter.logicalPosition(piece.left);
+            const right = painter.logicalPosition(piece.right);
+            try inner.fillFractionalRect(.{ .x = origin + left, .y = y, .width = right - left, .height = line_height }, selection_fill);
+        }
+    }
+    if (line.selected_break) {
+        const advance = painter.logicalPosition(try prepared.width());
+        try inner.fillFractionalRect(.{ .x = origin + advance, .y = y, .width = try painter.width(" "), .height = line_height }, selection_fill);
+    }
     try painter.drawVisualPixelAligned(inner, prepared, rgb(node.color), origin, y);
     if (caret_x) |x| {
-        try inner.fillFractionalRect(.{ .x = x, .y = y, .width = 1, .height = @min(height - y, painter.lineHeight()) }, rgb(0x82beff));
+        try inner.fillFractionalRect(.{ .x = x, .y = y, .width = 1, .height = line_height }, rgb(0x82beff));
     }
     panel.staged.append(.{
         .bounds = inner.bounds,

@@ -100,6 +100,7 @@ fn addDependencies(
     for (roots) |root| {
         root.addImport("wattle_panel_window", wattle.module("wattle_window"));
         root.addImport("wattle_ui", wattle.module("wattle_ui"));
+        root.addImport("wattle_text_visual", wattle.module("wattle_text_visual"));
         root.addImport("wattle_unicode", wattle.module("wattle_unicode"));
         root.addImport("wattle_ui_grapheme_editor", wattle.module("wattle_ui_grapheme_editor"));
         root.addAnonymousImport("JetBrainsMonoNL-Regular.ttf", .{ .root_source_file = b.path("assets/fonts/JetBrainsMonoNL-Regular.ttf") });

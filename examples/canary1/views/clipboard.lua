@@ -105,7 +105,10 @@ local function draft_pane(width, height, status)
                 children = {
                     text.new { width = 32, style = style.gutter, text = tostring(line.number) },
                     button.new {
-                        style = style.code_line, text = line.text,
+                        -- A blank row still has a caret target, not a caption.
+                        style = style.code_line,
+                        text = line.text ~= "" and line.text or nil,
+                        selection_fill = palette.selected,
                         action = clipboard.place_caret(line),
                     },
                 },
