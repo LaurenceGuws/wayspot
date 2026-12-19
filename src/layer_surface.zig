@@ -6,6 +6,7 @@ const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
+const Notification = @import("notifications/root.zig").Service;
 const TrayFeed = @import("tray/feed.zig").Feed;
 const TrayWatcher = @import("tray/watcher.zig").Watcher;
 const posix = std.posix;
@@ -60,7 +61,9 @@ const Panel = struct {
     extent: ?Window.Extent = null,
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
-    notification_count: ?u8 = null,
+    notifications: ?*const Notification = null,
+    apps: ?[]const Shell.App = null,
+    tray_feed: ?*const TrayFeed = null,
     tray_snapshot: ?*const Tray.Snapshot = null,
     staged: Hits = .{},
     painted: Hits = .{},
@@ -79,8 +82,11 @@ const Panel = struct {
             .height = extent.height,
             .desktop = snapshot,
             .keyboard_focused = panel.keyboard == .focused,
-            .notification_count = panel.notification_count,
+            .notification_count = if (panel.notifications) |service| service.activeCount() else null,
+            .active_notification = if (panel.notifications) |service| service.active() else null,
+            .apps = panel.apps,
             .tray = panel.tray_snapshot,
+            .tray_feed = panel.tray_feed,
         }) catch |err| {
             std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
             return;
@@ -110,7 +116,12 @@ display: *Window.Display = undefined,
 renderer: *render.Renderer,
 panels: [Shell.max_layers]?Panel = @splat(null),
 mounted: bool = false,
+notifications: ?*const Notification = null,
 notification_count: ?u8 = null,
+notification_generation: ?u64 = null,
+dismiss_generation: ?u64 = null,
+launch_app: ?Shell.AppId = null,
+apps: ?[]const Shell.App = null,
 tray_snapshot: ?*const Tray.Snapshot = null,
 tray_revision: ?u64 = null,
 tray_feed: ?*TrayFeed = null,
@@ -198,13 +209,37 @@ pub fn observe(self: *Self) !void {
     };
 }
 
-/// Apply the resident's latest count. Only views that read it are rebuilt.
-pub fn setNotificationCount(self: *Self, count: ?u8) void {
-    if (self.notification_count == count) return;
+/// Refresh count consumers on count changes and detail consumers on replacements.
+pub fn setNotifications(self: *Self, service: ?*const Notification) void {
+    self.notifications = service;
+    const count = if (service) |owner| owner.activeCount() else null;
+    const active = if (service) |owner| owner.active() else null;
+    const generation = if (active) |item| item.generation else null;
+    const count_changed = self.notification_count != count;
+    const active_changed = self.notification_generation != generation or count_changed;
     self.notification_count = count;
+    self.notification_generation = generation;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
-        panel.notification_count = count;
-        if (panel.view.notifications) panel.refresh(self.vm);
+        panel.notifications = service;
+        if ((count_changed and panel.view.notifications) or (active_changed and panel.view.active_notification))
+            panel.refresh(self.vm);
+    };
+}
+
+/// Whether a mounted view has asked for the catalogue.
+pub fn wantsApps(self: *const Self) bool {
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.view.apps) return true;
+    };
+    return false;
+}
+
+/// Publish stable borrowed catalogue rows and refresh its consumers.
+pub fn setApps(self: *Self, apps: []const Shell.App) void {
+    self.apps = apps;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.apps = apps;
+        if (panel.view.apps) panel.refresh(self.vm);
     };
 }
 
@@ -230,6 +265,7 @@ pub fn setTray(self: *Self, watcher: ?*TrayWatcher, feed: ?*TrayFeed) void {
     self.tray_revision = revision;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         panel.tray_snapshot = snapshot;
+        panel.tray_feed = if (snapshot != null) feed else null;
         if (panel.view.tray) panel.refresh(self.vm);
     };
 }
@@ -347,8 +383,10 @@ fn mount(self: *Self) !bool {
             .surface = surface,
             .renderer = self.renderer,
             .output_len = name.len,
-            .notification_count = self.notification_count,
+            .notifications = self.notifications,
+            .apps = self.apps,
             .tray_snapshot = self.tray_snapshot,
+            .tray_feed = if (self.tray_snapshot != null) self.tray_feed else null,
         };
         @memcpy(panel.output[0..name.len], name);
         self.panels[i] = panel;
@@ -417,6 +455,22 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             const feed = self.tray_feed orelse return;
             const watcher = self.tray_watcher orelse return;
             feed.activate(watcher, id) catch |err| std.log.info("tray activation not sent: {t}", .{err});
+        },
+        .tray_menu => |id| {
+            const feed = self.tray_feed orelse return;
+            const watcher = self.tray_watcher orelse return;
+            feed.openMenu(watcher, id) catch |err| std.log.info("tray menu not opened: {t}", .{err});
+        },
+        .tray_invoke => |target| {
+            const feed = self.tray_feed orelse return;
+            const watcher = self.tray_watcher orelse return;
+            feed.invokeMenu(watcher, target.item, target.generation, target.row) catch |err| std.log.info("tray menu action not sent: {t}", .{err});
+        },
+        .notification_dismiss => |generation| {
+            if (self.dismiss_generation == null) self.dismiss_generation = generation;
+        },
+        .app_launch => |id| {
+            if (self.launch_app == null) self.launch_app = id;
         },
     }
 }

@@ -12,6 +12,7 @@ const TrayFeed = @import("tray/feed.zig").Feed;
 const LayerSurface = @import("layer_surface.zig");
 const Shell = @import("shell.zig");
 const Lua = @import("lua_mod");
+const Applications = @import("apps/desktop_files.zig");
 
 const config_capacity = 16 * 1024;
 
@@ -24,6 +25,7 @@ const PollSet = std.enums.EnumArray(enum {
     notifications,
     tray,
     tray_feed,
+    tray_menu,
     wallpaper,
     layer_display,
     layer_desktop,
@@ -211,6 +213,10 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
     const layer_plan: ?Shell.Plan = if (config.layers) |factory| .{ .outputs = factory } else if (config.layer) |spec| .{ .one = spec } else null;
+    var apps: ?Applications.Discovery = null;
+    defer if (apps) |*catalogue| catalogue.list.deinit();
+    var app_rows: Applications.SearchResults = .{};
+    var apps_attempted = false;
     var layer: ?*LayerSurface = if (layer_plan) |panel| LayerSurface.open(init, arena.allocator(), &vm, panel, now(init.io)) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
@@ -232,6 +238,12 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 notification_ready = try service.tick(tick);
             }
         }
+        if (layer) |panel| if (panel.dismiss_generation) |generation| {
+            panel.dismiss_generation = null;
+            if (notifications) |*service| {
+                if (try service.dismiss(generation)) notification_ready = true;
+            }
+        };
         if (tray) |*service| {
             if (tray_retry) |end| {
                 if (tick >= end) {
@@ -316,9 +328,31 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             _ = feed.advance(service);
         };
         if (layer) |panel| {
-            panel.setTray(if (tray) |*service| service else null, if (tray_feed) |*feed| feed else null);
-            panel.setNotificationCount(if (notifications) |*service| service.activeCount() else null);
+            const watcher = if (tray) |*service| service else null;
+            const feed = if (tray_feed) |*owner| owner else null;
+            panel.setNotifications(if (notifications) |*service| service else null);
+            panel.setTray(watcher, feed);
             panel.turn(init.environ_map, now(init.io)) catch |err| retireLayer(&layer, err);
+            if (layer) |mounted| {
+                mounted.setTray(watcher, feed);
+                if (!apps_attempted and mounted.wantsApps()) {
+                    apps_attempted = true;
+                    apps = Applications.discover(init.gpa, init.io, init.environ_map) catch |err| blk: {
+                        std.log.warn("application catalogue unavailable: {t}", .{err});
+                        break :blk null;
+                    };
+                    if (apps) |*catalogue| {
+                        app_rows = try catalogue.search("", Applications.SearchResults.capacity);
+                        mounted.setApps(app_rows.slice());
+                    }
+                }
+                if (mounted.launch_app) |id| {
+                    mounted.launch_app = null;
+                    if (apps) |*catalogue| catalogue.launchExact(init.io, init.environ_map, id.text()) catch |err| {
+                        std.log.warn("application not launched: {t}", .{err});
+                    };
+                }
+            }
         }
         var tray_started = false;
         if (layer) |panel| if (tray) |*service| {
@@ -326,6 +360,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 if (service.observeItems()) |_| {
                     if (TrayFeed.init(@import("tray/watcher.zig").max_items)) |feed| {
                         tray_feed = feed;
+                        tray_feed.?.icons = .{ .io = init.io, .env = init.environ_map };
                         tray_started = true;
                     } else |err| std.log.warn("tray feed unavailable: {t}", .{err});
                 } else |err| std.log.warn("tray observation unavailable: {t}", .{err});
@@ -333,6 +368,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         };
         const time = now(init.io);
         var timeout: ?u64 = if (notification_ready or tray_ready or tray_started) 0 else null;
+        if (layer) |panel| if (panel.dismiss_generation != null) shorten(&timeout, 0);
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
@@ -349,6 +385,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .tray_feed = pollFd(if (tray_feed) |*feed| feed.fd else -1),
+            .tray_menu = pollFd(if (tray_feed) |*feed| feed.menuFd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
             .layer_display = layer_display,
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
@@ -775,4 +812,55 @@ test "Lua tray image and click share a registration id without exposing its tran
     try t.expectEqual(42, live.nodes[1].image.?);
     try t.expectEqual(8, live.nodes[1].x);
     try t.expectEqual(6, live.nodes[1].y);
+}
+
+test "active notification and application reads copy data, not authority" {
+    const t = std.testing;
+    const History = @import("notifications/history.zig");
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layer = require("wattle.layer")
+        \\local layout = require("wattle.layout")
+        \\local button = require("wattle.button")
+        \\local text = require("wattle.text")
+        \\local notifications = require("wayspot.notifications")
+        \\local apps = require("wayspot.apps")
+        \\return { layer = layer.new {
+        \\    view = function()
+        \\        local item, status = notifications.active()
+        \\        local list, app_status = apps.list()
+        \\        if not list then assert(app_status == "unavailable") end
+        \\        if not item then return text.new { text = status or "empty" } end
+        \\        assert(item.received_at == 42 and item.summary == "First\nTitle" and item.body == "Body")
+        \\        assert(list[1].id == "test.desktop" and list[1].exec == nil)
+        \\        return layout.row { children = {
+        \\            button.new { width = 150, text = item.label, action = notifications.dismiss(item.generation) },
+        \\            button.new { width = 150, text = list[1].name, action = apps.launch(list[1].id) },
+        \\        } }
+        \\    end,
+        \\} }
+    );
+    const spec = config.layer.?;
+    var state: Shell.ViewState = .{ .width = 320, .height = 40 };
+    const offline = try Shell.render(&vm, spec, state);
+    try t.expect(offline.active_notification and offline.apps and !offline.notifications);
+    try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
+    state.notification_count = 0;
+    state.apps = &.{};
+    const empty = try Shell.render(&vm, spec, state);
+    try t.expectEqualStrings("empty", empty.nodes[0].bytes[0..empty.nodes[0].len]);
+    var fixture = History.testRequest(0, "First\nTitle");
+    fixture.body = "Body";
+    var notice = try History.Presentation.init(t.allocator, .{ .id = 4, .generation = 12 }, fixture);
+    defer notice.deinit(t.allocator);
+    notice.received_at = 42;
+    state.active_notification = &notice;
+    state.notification_count = 1;
+    state.apps = &.{.{ .id = "test.desktop", .name = "Test app" }};
+    const frame = try Shell.render(&vm, spec, state);
+    try t.expectEqualStrings("First Title", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectEqual(12, frame.nodes[0].action.?.notification_dismiss);
+    try t.expectEqualStrings("test.desktop", frame.nodes[1].action.?.app_launch.text());
 }

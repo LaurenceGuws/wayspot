@@ -39,6 +39,7 @@ pub const Presentation = struct {
     summary: []const u8,
     body: []const u8,
     timeout_ms: u32,
+    received_at: i64 = 0,
     sound: audio.Choice = .silent,
 
     /// Copy the visible fields of a validated request for independent display.
@@ -920,6 +921,7 @@ pub const Owner = struct {
         if (generation == std.math.maxInt(Generation)) return error.GenerationExhausted;
         const key: Key = .{ .id = id, .generation = generation };
         var presentation = try Presentation.init(owner.allocator, key, request);
+        presentation.received_at = now;
         errdefer presentation.deinit(owner.allocator);
         try owner.history.accepted(owner.allocator, now, key, request, replaces);
         owner.durability.mark();

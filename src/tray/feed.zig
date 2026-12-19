@@ -3,11 +3,62 @@ const std = @import("std");
 const linux = std.os.linux;
 const watcher = @import("watcher.zig");
 const host = @import("host.zig");
+const dbus_menu = @import("menu.zig");
+
+/// One deliberately opened menu; the generation is local, not a D-Bus revision.
+pub const MenuSnapshot = struct {
+    item_id: u32,
+    generation: u64,
+    layout: dbus_menu.Menu,
+};
+
+const MenuTarget = struct {
+    item: watcher.Item,
+    path: [160:0]u8,
+    path_len: usize,
+
+    fn menuPath(self: *const MenuTarget) [:0]const u8 {
+        return self.path[0..self.path_len :0];
+    }
+
+    fn registered(self: *const MenuTarget, service: *const watcher.Watcher) bool {
+        for (service.registrations()) |*item| {
+            if (std.meta.eql(item.*, self.item)) return true;
+        }
+        return false;
+    }
+};
+
+const OpenMenu = struct {
+    target: MenuTarget,
+    watch: ?dbus_menu.Watch = null,
+    snapshot: ?MenuSnapshot = null,
+};
+
+const MenuJob = struct {
+    target: MenuTarget,
+    generation: u64,
+    operation: union(enum) {
+        open,
+        refresh,
+        click: struct { layout: dbus_menu.Menu, id: i32 },
+    },
+};
+
+const MenuResult = struct {
+    watch: ?dbus_menu.Watch = null,
+    layout: dbus_menu.Menu,
+
+    fn deinit(self: *MenuResult) void {
+        if (self.watch) |*watch| watch.deinit();
+    }
+};
 
 /// One stable heap owner, one bounded worker at a time, no periodic wake.
 pub const Feed = struct {
     fd: i32,
     limit: usize,
+    icons: ?host.IconSource = null,
     snapshot: host.Snapshot = .{},
     revision: u64 = 0,
     current: bool = false,
@@ -21,6 +72,10 @@ pub const Feed = struct {
     canceled: std.atomic.Value(bool) = .init(false),
     ready: std.atomic.Value(bool) = .init(false),
     result: ?host.Snapshot = null,
+    open_menu: ?OpenMenu = null,
+    menu_generation: u64 = 0,
+    menu_job: ?MenuJob = null,
+    menu_result: ?MenuResult = null,
 
     /// Own the completion descriptor only for a declared tray collection.
     pub fn init(limit: usize) !Feed {
@@ -34,6 +89,8 @@ pub const Feed = struct {
         self.canceled.store(true, .release);
         if (self.worker) |worker| worker.join();
         if (self.result) |*result| result.deinit(std.heap.page_allocator);
+        if (self.menu_result) |*result| result.deinit();
+        self.closeMenu();
         self.snapshot.deinit(std.heap.page_allocator);
         if (linux.errno(linux.close(self.fd)) != .SUCCESS) std.log.warn("panel tray completion close failed", .{});
     }
@@ -42,6 +99,10 @@ pub const Feed = struct {
     /// metadata changes keep the last pixels but disarm input until a fresh result.
     pub fn advance(self: *Feed, service: *const watcher.Watcher) bool {
         const before = self.revision;
+        if (self.open_menu) |*open| {
+            if (!open.target.registered(service)) self.closeMenu();
+        }
+        self.observeMenu();
         if (self.seen_revision != service.revision) {
             self.seen_revision = service.revision;
             self.current = false;
@@ -62,7 +123,10 @@ pub const Feed = struct {
             var counter: u64 = 0;
             const read = linux.read(self.fd, std.mem.asBytes(&counter).ptr, @sizeOf(u64));
             if (linux.errno(read) != .SUCCESS or read != @sizeOf(u64)) std.log.warn("panel tray completion read failed", .{});
-            if (self.result) |*next| {
+            if (self.menu_job) |*job| {
+                self.completeMenu(service, job);
+                self.menu_job = null;
+            } else if (self.result) |*next| {
                 if (self.job_revision == service.revision) {
                     var changed = self.snapshot.count != next.count;
                     for (0..next.count) |i| if (!self.snapshot.sameAt(next, i)) {
@@ -100,6 +164,7 @@ pub const Feed = struct {
                 };
             }
         }
+        if (self.current) self.scheduleOpenMenu();
         return self.revision != before;
     }
 
@@ -112,8 +177,185 @@ pub const Feed = struct {
         try service.activate(id, item.freedesktop());
     }
 
+    /// Borrow only the ready menu. Layout signals withdraw the prior generation immediately.
+    pub fn menu(self: *const Feed) ?*const MenuSnapshot {
+        const open = if (self.open_menu) |*value| value else return null;
+        return if (open.snapshot) |*snapshot| snapshot else null;
+    }
+
+    /// Poll the selected application's exact signals while its inline menu is open.
+    pub fn menuFd(self: *const Feed) i32 {
+        const open = if (self.open_menu) |*value| value else return -1;
+        return if (open.watch) |watch| watch.fd else -1;
+    }
+
+    /// Toggle a top-level menu by exact current tray registration.
+    pub fn openMenu(self: *Feed, service: *const watcher.Watcher, id: u32) !void {
+        if (!self.current or self.seen_revision != service.revision) return error.TraySnapshotStale;
+        const entry = self.snapshot.find(id) orelse return error.TrayItemRetired;
+        if (entry.menuPath().len == 0) return error.TrayMenuUnavailable;
+        for (service.registrations()) |item| {
+            if (item.id != id) continue;
+            if (self.open_menu) |*open| {
+                const same_item = open.target.item.id == id;
+                self.closeMenu();
+                if (same_item) return;
+            }
+            if (self.menu_generation == std.math.maxInt(i64)) return error.TrayMenuGenerationExhausted;
+            self.menu_generation += 1;
+            self.open_menu = .{ .target = .{ .item = item, .path = entry.menu_path, .path_len = entry.menu_len } };
+            self.scheduleOpenMenu();
+            return;
+        }
+        return error.TrayItemRetired;
+    }
+
+    /// Accept only one still-enabled row from the exact painted menu generation.
+    pub fn invokeMenu(self: *Feed, service: *const watcher.Watcher, item_id: u32, generation: u64, row_id: i32) !void {
+        self.observeMenu();
+        if (!self.current or self.seen_revision != service.revision) return error.TraySnapshotStale;
+        self.scheduleOpenMenu();
+        const open = if (self.open_menu) |*value| value else return error.TrayMenuUnavailable;
+        if (!open.target.registered(service) or !self.menuPathMatches(&open.target)) return error.TrayMenuStale;
+        const visible = if (open.snapshot) |*value| value else return error.TrayMenuStale;
+        if (visible.item_id != item_id or visible.generation != generation) return error.TrayMenuStale;
+        if (!admittedRow(&visible.layout, row_id)) return error.TrayMenuSelectionInvalid;
+        if (self.worker != null) return error.TrayMenuBusy;
+        const job: MenuJob = .{
+            .target = open.target,
+            .generation = generation,
+            .operation = .{ .click = .{ .layout = visible.layout, .id = row_id } },
+        };
+        try self.startMenuJob(job);
+        self.closeMenu();
+    }
+
+    fn admittedRow(layout: *const dbus_menu.Menu, id: i32) bool {
+        for (layout.rows[0..layout.count]) |*row| {
+            if (row.id == id) return row.enabled and row.visible and !row.separator and !row.submenu;
+        }
+        return false;
+    }
+
+    fn menuPathMatches(self: *const Feed, target: *const MenuTarget) bool {
+        const entry = self.snapshot.find(target.item.id) orelse return false;
+        return std.mem.eql(u8, target.menuPath(), entry.menuPath());
+    }
+
+    fn closeMenu(self: *Feed) void {
+        if (self.open_menu) |*open| {
+            if (open.watch) |*watch| watch.deinit();
+            if (open.snapshot != null) self.revision +%= 1;
+        }
+        self.open_menu = null;
+    }
+
+    fn observeMenu(self: *Feed) void {
+        const open = if (self.open_menu) |*value| value else return;
+        const watch = if (open.watch) |*value| value else return;
+        switch (watch.advance()) {
+            .none => {},
+            .lost => self.closeMenu(),
+            .refresh => {
+                if (self.menu_generation == std.math.maxInt(i64)) {
+                    self.closeMenu();
+                    return;
+                }
+                self.menu_generation += 1;
+                if (open.snapshot != null) {
+                    open.snapshot = null;
+                    self.revision +%= 1;
+                }
+            },
+        }
+    }
+
+    fn scheduleOpenMenu(self: *Feed) void {
+        if (self.worker != null) return;
+        const open = if (self.open_menu) |*value| value else return;
+        if (!self.menuPathMatches(&open.target)) {
+            self.closeMenu();
+            return;
+        }
+        if (open.snapshot != null) return;
+        self.startMenuJob(.{
+            .target = open.target,
+            .generation = self.menu_generation,
+            .operation = if (open.watch == null) .open else .refresh,
+        }) catch |err| {
+            self.closeMenu();
+            std.log.warn("tray menu worker unavailable: {t}", .{err});
+        };
+    }
+
+    fn startMenuJob(self: *Feed, job: MenuJob) !void {
+        std.debug.assert(self.worker == null and self.menu_job == null and self.menu_result == null);
+        self.menu_job = job;
+        errdefer self.menu_job = null;
+        self.worker = try std.Thread.spawn(.{}, fetch, .{self});
+    }
+
+    fn completeMenu(self: *Feed, service: *const watcher.Watcher, job: *const MenuJob) void {
+        defer if (self.menu_result) |*result| {
+            result.deinit();
+            self.menu_result = null;
+        };
+        if (job.operation == .click) return;
+        const open = if (self.open_menu) |*value| value else return;
+        if (job.generation != self.menu_generation or open.target.item.id != job.target.item.id) return;
+        if (!open.target.registered(service)) {
+            self.closeMenu();
+            return;
+        }
+        const result = if (self.menu_result) |*value| value else {
+            self.closeMenu();
+            return;
+        };
+        if (result.watch) |watch| {
+            open.watch = watch;
+            result.watch = null;
+        }
+        open.snapshot = .{ .item_id = job.target.item.id, .generation = job.generation, .layout = result.layout };
+        self.revision +%= 1;
+        // Signals may already have arrived during the bounded fetch's round trips.
+        self.observeMenu();
+    }
+
+    fn fetchMenu(job: *const MenuJob) !?MenuResult {
+        const name = job.target.item.senderName();
+        const path = job.target.menuPath();
+        switch (job.operation) {
+            .open => {
+                var watch = try dbus_menu.Watch.init(name, path);
+                var transferred = false;
+                defer if (!transferred) watch.deinit();
+                if (!std.mem.eql(u8, name, watch.destination())) return error.TrayMenuOwnerChanged;
+                const layout = try dbus_menu.fetch(name, path, 0) orelse return null;
+                transferred = true;
+                return .{ .watch = watch, .layout = layout };
+            },
+            .refresh => {
+                const layout = try dbus_menu.refresh(name, path, 0) orelse return null;
+                return .{ .layout = layout };
+            },
+            .click => |request| {
+                // Re-read the live layout before sending the event, refusing stale
+                // IDs or properties. Only the registration's unique owner can receive it.
+                const layout = try dbus_menu.refresh(name, path, 0) orelse return error.TrayMenuStale;
+                if (!layout.same(&request.layout)) return error.TrayMenuStale;
+                try dbus_menu.click(name, path, request.id);
+                return null;
+            },
+        }
+    }
+
     fn fetch(self: *Feed) void {
-        self.result = host.Snapshot.readRegistered(std.heap.page_allocator, self.items[0..self.item_count], self.limit, &self.canceled) catch |err| blk: {
+        if (self.menu_job) |*job| {
+            self.menu_result = fetchMenu(job) catch |err| blk: {
+                std.log.info("tray menu request not completed: {t}", .{err});
+                break :blk null;
+            };
+        } else self.result = host.Snapshot.readRegistered(std.heap.page_allocator, self.items[0..self.item_count], self.limit, &self.canceled, self.icons) catch |err| blk: {
             std.log.warn("panel tray fetch failed: {t}", .{err});
             break :blk null;
         };
@@ -131,3 +373,33 @@ pub const Feed = struct {
         std.log.warn("panel tray completion wake failed", .{});
     }
 };
+
+test "top-level menu action admits exactly a live enabled leaf from its generation" {
+    var collection = try Feed.init(1);
+    defer collection.deinit();
+    var item: watcher.Item = .{ .id = 3, .owner_length = 4 };
+    @memcpy(item.owner[0..4], ":1.2");
+    var service: watcher.Watcher = .{};
+    service.state.items[0] = item;
+    service.state.count = 1;
+    collection.current = true;
+    collection.seen_revision = service.revision;
+    collection.snapshot.entries[0] = .{ .id = item.id, .menu_len = 2 };
+    @memcpy(collection.snapshot.entries[0].menu_path[0..2], "/M");
+    collection.snapshot.count = 1;
+    var layout: dbus_menu.Menu = .{ .count = 4 };
+    layout.rows[0] = .{ .id = 1 };
+    layout.rows[1] = .{ .id = 2, .enabled = false };
+    layout.rows[2] = .{ .id = 3, .submenu = true };
+    layout.rows[3] = .{ .id = 4, .separator = true };
+    collection.open_menu = .{
+        .target = .{ .item = item, .path = collection.snapshot.entries[0].menu_path, .path_len = 2 },
+        .snapshot = .{ .item_id = item.id, .generation = 7, .layout = layout },
+    };
+    try std.testing.expect(Feed.admittedRow(&layout, 1));
+    try std.testing.expectError(error.TrayMenuStale, collection.invokeMenu(&service, item.id, 6, 1));
+    try std.testing.expectError(error.TrayMenuStale, collection.invokeMenu(&service, item.id + 1, 7, 1));
+    for (2..6) |id| try std.testing.expectError(error.TrayMenuSelectionInvalid, collection.invokeMenu(&service, item.id, 7, @intCast(id)));
+    service.state.count = 0;
+    try std.testing.expectError(error.TrayMenuStale, collection.invokeMenu(&service, item.id, 7, 1));
+}

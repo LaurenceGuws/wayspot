@@ -18,6 +18,7 @@ pub const Row = struct {
     visible: bool = true,
     submenu: bool = false,
     separator: bool = false,
+    checked: ?bool = null,
 
     /// Borrows the row's validated UTF-8 label.
     pub fn text(self: *const Row) []const u8 {
@@ -294,7 +295,7 @@ fn parseLayout(menu: *Menu, reply: *dbus.DBusMessage) !void {
     if (dbus.dbus_message_iter_get_arg_type(&children) == dbus.DBUS_TYPE_VARIANT) return error.MenuChildLimit;
 }
 
-const Property = enum { label, enabled, visible, @"children-display", type };
+const Property = enum { label, enabled, visible, @"children-display", type, @"toggle-state" };
 
 fn parseRow(entry: *dbus.DBusMessageIter) !?Row {
     if (dbus.dbus_message_iter_get_arg_type(entry) != dbus.DBUS_TYPE_STRUCT) return null;
@@ -337,7 +338,7 @@ fn applyProperty(row: *Row, property: Property, value: *dbus.DBusMessageIter) bo
         .label => {
             const label = readString(value) orelse return false;
             if (label.len >= row.label.len or !std.unicode.utf8ValidateSlice(label)) return false;
-            @memcpy(row.label[0..label.len], label);
+            for (label, row.label[0..label.len]) |byte, *dest| dest.* = if (byte < 32 or byte == 127) ' ' else byte;
             row.length = label.len;
         },
         .@"children-display" => {
@@ -347,6 +348,16 @@ fn applyProperty(row: *Row, property: Property, value: *dbus.DBusMessageIter) bo
         .type => {
             const kind = readString(value) orelse return false;
             if (std.mem.eql(u8, kind, "separator")) row.separator = true;
+        },
+        .@"toggle-state" => {
+            if (dbus.dbus_message_iter_get_arg_type(value) != dbus.DBUS_TYPE_INT32) return false;
+            var state: i32 = undefined;
+            dbus.dbus_message_iter_get_basic(value, &state);
+            row.checked = switch (state) {
+                0 => false,
+                1 => true,
+                else => null,
+            };
         },
         .enabled, .visible => {
             if (dbus.dbus_message_iter_get_arg_type(value) != dbus.DBUS_TYPE_BOOLEAN)
@@ -384,7 +395,7 @@ test "explicit private bus DBusMenu layout and activation round trip" {
 
 const TestProperty = struct {
     key: [:0]const u8,
-    value: union(enum) { string: [:0]const u8, boolean: bool },
+    value: union(enum) { string: [:0]const u8, boolean: bool, integer: i32 },
 };
 
 fn openTest(
@@ -409,10 +420,15 @@ fn appendPropertyTest(iter: *dbus.DBusMessageIter, property: TestProperty) !void
     var value = try openTest(&pair, dbus.DBUS_TYPE_VARIANT, switch (property.value) {
         .string => "s",
         .boolean => "b",
+        .integer => "i",
     });
     errdefer dbus.dbus_message_iter_abandon_container_if_open(&pair, &value);
     switch (property.value) {
         .string => |string| try appendString(&value, string.ptr),
+        .integer => |integer| {
+            if (dbus.dbus_message_iter_append_basic(&value, dbus.DBUS_TYPE_INT32, &integer) == 0)
+                return error.OutOfMemory;
+        },
         .boolean => |boolean| {
             const flag: dbus.dbus_bool_t = @intFromBool(boolean);
             if (dbus.dbus_message_iter_append_basic(&value, dbus.DBUS_TYPE_BOOLEAN, &flag) == 0)
@@ -601,4 +617,19 @@ test "invalid destinations refuse before acquiring a bus connection" {
         error.TrayMenuSelectionInvalid,
         click("org.example.Item", "/Menu", 0),
     );
+}
+
+test "menu rows project checked values without treating unknown as off" {
+    const reply = try layoutTest(0, &.{
+        .{ .id = 1, .properties = &.{ test_label, .{ .key = "toggle-state", .value = .{ .integer = 1 } } } },
+        .{ .id = 2, .properties = &.{ test_label, .{ .key = "toggle-state", .value = .{ .integer = 0 } } } },
+        .{ .id = 3, .properties = &.{ test_label, .{ .key = "toggle-state", .value = .{ .integer = -1 } } } },
+    });
+    defer dbus.dbus_message_unref(reply);
+    var menu: Menu = .{};
+    try parseLayout(&menu, reply);
+    try std.testing.expectEqual(@as(usize, 3), menu.count);
+    try std.testing.expectEqual(@as(?bool, true), menu.rows[0].checked);
+    try std.testing.expectEqual(@as(?bool, false), menu.rows[1].checked);
+    try std.testing.expect(menu.rows[2].checked == null);
 }

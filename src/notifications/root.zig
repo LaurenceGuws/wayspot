@@ -210,6 +210,7 @@ pub const Service = struct {
     retry_at: u64 = 0,
     pending: Pending,
     lifetime: Lifetime = .{},
+    presentation: ?Presentation = null,
     audio: Audio = .{},
 
     /// Creates the history directory owner, without claiming the bus or writer lease.
@@ -224,6 +225,7 @@ pub const Service = struct {
     pub fn deinit(self: *Service) void {
         self.audio.stop(self.owner.io);
         self.lifetime = .{};
+        self.clearPresentation();
         self.pending.clear();
         self.dbus_owner.close();
         self.owner.deinit();
@@ -247,15 +249,16 @@ pub const Service = struct {
             self.owner.releaseHistory();
             self.owns_history = false;
         };
-        if (self.owner.history.active) |active| {
+        if (self.owner.history.active) |entry| {
             const retired = self.owner.close(.{
-                .id = active.notification_id,
-                .generation = active.generation,
+                .id = entry.notification_id,
+                .generation = entry.generation,
             });
             std.debug.assert(retired);
         }
         self.pending.clear();
         self.lifetime = .{};
+        self.clearPresentation();
         try self.flush();
     }
 
@@ -264,6 +267,31 @@ pub const Service = struct {
     pub fn activeCount(self: *const Service) ?u8 {
         if (!self.owns_history) return null;
         return @intFromBool(self.owner.history.active != null);
+    }
+
+    /// The sole live presentation, borrowed until the next service turn.
+    pub fn active(self: *const Service) ?*const Presentation {
+        if (!self.owns_history) return null;
+        return if (self.presentation) |*item| item else null;
+    }
+
+    /// Retire only the generation that the shell painted, including replacements
+    /// that reuse the same D-Bus id.
+    pub fn dismiss(self: *Service, generation: u64) !bool {
+        if (!self.owns_history) return false;
+        const key = self.lifetime.key orelse return false;
+        if (key.generation != generation) return false;
+        const closed = self.lifetime.close(.dismissed) orelse return false;
+        self.complete(closed) catch |err| {
+            try self.recoverTurn(err);
+            return false;
+        };
+        return true;
+    }
+
+    fn clearPresentation(self: *Service) void {
+        if (self.presentation) |*item| item.deinit(self.owner.allocator);
+        self.presentation = null;
     }
 
     /// Borrows the bus poll descriptor, or -1 while disconnected.
@@ -309,14 +337,17 @@ pub const Service = struct {
             // turn plays. Never replay on repaint or history browsing.
             switch (desired) {
                 .shown => |presentation| {
-                    var item = presentation;
-                    defer item.deinit(self.owner.allocator);
-                    self.lifetime.show(.{ .id = item.id, .generation = item.generation }, nowMilliseconds(self.owner.io), item.timeout_ms);
-                    self.audio.play(self.owner.io, item.sound) catch |err| {
+                    self.clearPresentation();
+                    self.presentation = presentation;
+                    self.lifetime.show(.{ .id = presentation.id, .generation = presentation.generation }, nowMilliseconds(self.owner.io), presentation.timeout_ms);
+                    self.audio.play(self.owner.io, presentation.sound) catch |err| {
                         std.log.warn("notification sound unavailable: {s}", .{@errorName(err)});
                     };
                 },
-                .hidden => |key| if (self.lifetime.hide(key)) self.audio.stop(self.owner.io),
+                .hidden => |key| if (self.lifetime.hide(key)) {
+                    self.audio.stop(self.owner.io);
+                    self.clearPresentation();
+                },
             }
         }
         return more;
@@ -346,6 +377,7 @@ pub const Service = struct {
         if (!self.owner.close(closed.key)) return;
         self.audio.stop(self.owner.io);
         self.lifetime = .{};
+        self.clearPresentation();
         try self.dbus_owner.signalClosed(closed.key.id, closed.reason);
         try self.flush();
     }

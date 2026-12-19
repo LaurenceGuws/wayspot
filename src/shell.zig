@@ -4,6 +4,28 @@ const Lua = @import("lua_mod");
 const Render = @import("wattle_render");
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
+const TrayFeed = @import("tray/feed.zig").Feed;
+const Notice = @import("notifications/history.zig").Presentation;
+
+const Applications = @import("apps/desktop_files.zig");
+
+// Text is escaped byte by byte; leave room for all admitted collections at once.
+const snapshot_bytes = 96 * 1024;
+
+/// One application record borrowed from the resident catalogue.
+pub const App = Applications.SearchResults.Row;
+/// Exact desktop ID copied through the Lua and painted-action boundary.
+pub const AppId = struct {
+    bytes: [Applications.id_capacity]u8 = @splat(0),
+    len: u16 = 0,
+
+    /// Borrows the active bytes without copying.
+    pub fn text(self: *const AppId) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+const MenuTarget = struct { item: u32, generation: u64, row: i32 };
 
 /// Placement and reservation policy for one authored surface.
 pub const Layer = struct {
@@ -60,7 +82,14 @@ pub const Layer = struct {
 };
 
 /// An action from a built-in module, never a raw destination or method.
-pub const Action = union(enum) { focus: Snowman.Target, tray_activate: u32 };
+pub const Action = union(enum) {
+    focus: Snowman.Target,
+    tray_activate: u32,
+    tray_menu: u32,
+    tray_invoke: MenuTarget,
+    notification_dismiss: u64,
+    app_launch: AppId,
+};
 
 /// One copied rectangle with optional paint, text, and click action.
 pub const Node = struct {
@@ -85,6 +114,8 @@ pub const Frame = struct {
     count: usize = 0,
     snowman: bool = false,
     notifications: bool = false,
+    active_notification: bool = false,
+    apps: bool = false,
     tray: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
@@ -98,6 +129,11 @@ pub const Frame = struct {
             var use = try value.field("notifications");
             defer use.deinit();
             frame.notifications = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
+        }
+        inline for (.{ "active_notification", "apps" }) |name| {
+            var use = try value.field(name);
+            defer use.deinit();
+            @field(frame, name) = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
         }
         {
             var use = try value.field("tray");
@@ -154,7 +190,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = 32 * 1024, .callbacks = max_layers * 2 + 2 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 2 + 2 }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -241,6 +277,14 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
     return layers;
 }
 
+fn utf8Prefix(bytes: []const u8, cap: usize) []const u8 {
+    var end = @min(bytes.len, cap);
+    if (end < bytes.len) while (end > 0 and bytes[end] & 0xc0 == 0x80) {
+        end -= 1;
+    };
+    return bytes[0..end];
+}
+
 /// Captions are always quoted data. Escape every byte, not just quotes, so
 /// compositor-provided text cannot contribute syntax to the bootstrap call.
 fn literal(out: *std.Io.Writer, bytes: []const u8) !void {
@@ -266,26 +310,63 @@ pub const ViewState = struct {
     desktop: ?*const Snowman.Snapshot = null,
     keyboard_focused: bool = false,
     notification_count: ?u8 = null,
+    active_notification: ?*const Notice = null,
     tray: ?*const Tray.Snapshot = null,
+    tray_feed: ?*const TrayFeed = null,
+    apps: ?[]const App = null,
 };
 
 /// Render from the current Wayland and resident-owned facts.
 pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     const vm = &runtime.vm;
-    var storage: [32 * 1024]u8 = undefined;
+    var storage: [snapshot_bytes]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
     try out.print("return {{width={d},height={d},keyboard_focused={}", .{ state.width, state.height, state.keyboard_focused });
     if (state.notification_count) |count| try out.print(",notification_count={d}", .{count});
+    if (state.active_notification) |notice| {
+        try out.print(",active_notification={{generation={d},received_at={d},summary=", .{ notice.generation, notice.received_at });
+        try literal(&out, utf8Prefix(notice.summary, 512));
+        try out.writeAll(",body=");
+        try literal(&out, utf8Prefix(notice.body, 1024));
+        try out.writeAll(",label=");
+        var label: [96]u8 = undefined;
+        const head = utf8Prefix(notice.summary, label.len);
+        for (head, 0..) |byte, i| label[i] = if (byte < 32 or byte == 127) ' ' else byte;
+        try literal(&out, label[0..head.len]);
+        try out.writeByte('}');
+    }
+    if (state.apps) |apps| {
+        try out.writeAll(",apps={");
+        for (apps[0..@min(apps.len, 16)]) |app| {
+            if (app.id.len == 0 or app.id.len > @sizeOf(@FieldType(AppId, "bytes"))) continue;
+            try out.writeAll("{id=");
+            try literal(&out, app.id);
+            try out.writeAll(",name=");
+            try literal(&out, utf8Prefix(app.name, 96));
+            try out.writeAll("},");
+        }
+        try out.writeByte('}');
+    }
     if (state.tray) |data| {
         try out.writeAll(",tray_items={");
         for (data.entries[0..data.count]) |*entry| {
-            try out.print("{{id={d},can_activate={},title=", .{ entry.id, !entry.item_is_menu });
+            try out.print("{{id={d},can_activate={},can_menu={},title=", .{ entry.id, !entry.item_is_menu, entry.menuPath().len != 0 });
             try literal(&out, entry.titleText());
             if (entry.pixels != null) try out.print(",icon={d}", .{entry.id});
             try out.writeAll("},");
         }
         try out.writeByte('}');
     }
+    if (state.tray_feed) |feed| if (feed.menu()) |menu| {
+        try out.print(",tray_menu={{item={d},generation={d},rows={{", .{ menu.item_id, menu.generation });
+        for (menu.layout.rows[0..@min(menu.layout.count, 24)]) |*row| {
+            try out.print("{{id={d},enabled={},separator={},submenu={},label=", .{ row.id, row.enabled, row.separator, row.submenu });
+            try literal(&out, row.text());
+            if (row.checked) |checked| try out.print(",checked={}", .{checked});
+            try out.writeAll("},");
+        }
+        try out.writeAll("}}");
+    };
     if (state.desktop) |data| {
         try out.writeAll(",desktop={ workspaces = {");
         for (data.workspaces[0..data.workspace_count]) |workspace| try out.print(
@@ -369,9 +450,12 @@ fn checkedText(value: Lua.Value, max: usize) ![]const u8 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch };
     var kind: ?Kind = null;
     var id: ?u64 = null;
+    var generation: ?u64 = null;
+    var row: ?i32 = null;
+    var desktop_id: ?AppId = null;
     while (fields.next()) |entry| {
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
         if (eq(key, "kind")) {
@@ -380,12 +464,35 @@ fn action(value: Lua.Value) !Action {
             const n = entry.value.integer() orelse return error.ExpectedInteger;
             if (n < 0) return error.ViewAction;
             id = @intCast(n);
+        } else if (eq(key, "generation")) {
+            const n = entry.value.integer() orelse return error.ExpectedInteger;
+            if (n <= 0) return error.ViewAction;
+            generation = @intCast(n);
+        } else if (eq(key, "row")) {
+            row = std.math.cast(i32, entry.value.integer() orelse return error.ExpectedInteger) orelse return error.ViewAction;
+        } else if (eq(key, "desktop_id")) {
+            var target: AppId = .{};
+            const bytes = entry.value.string() orelse return error.ExpectedString;
+            if (bytes.len == 0 or bytes.len > target.bytes.len or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.ViewAction;
+            @memcpy(target.bytes[0..bytes.len], bytes);
+            target.len = @intCast(bytes.len);
+            desktop_id = target;
         } else return error.UnknownField;
     }
-    const target = id orelse return error.ViewAction;
-    return switch (kind orelse return error.ViewAction) {
+    const tag = kind orelse return error.ViewAction;
+    if (tag != .app_launch and id == null) return error.ViewAction;
+    const target = id orelse 0;
+    return switch (tag) {
         .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
         .window => .{ .focus = .{ .kind = .window, .id = target } },
         .tray_activate => .{ .tray_activate = std.math.cast(u32, target) orelse return error.ViewAction },
+        .tray_menu => .{ .tray_menu = std.math.cast(u32, target) orelse return error.ViewAction },
+        .tray_invoke => .{ .tray_invoke = .{
+            .item = std.math.cast(u32, target) orelse return error.ViewAction,
+            .generation = generation orelse return error.ViewAction,
+            .row = row orelse return error.ViewAction,
+        } },
+        .notification_dismiss => .{ .notification_dismiss = target },
+        .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
     };
 }

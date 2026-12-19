@@ -3,6 +3,8 @@
 const std = @import("std");
 const dbus = @import("dbus_c");
 const watcher = @import("watcher.zig");
+/// Immutable icon theme context borrowed by the tray metadata worker.
+pub const IconSource = @import("../icons.zig").Source;
 
 /// Maximum enumerated item identities and retained entries per refresh.
 pub const capacity = watcher.max_items;
@@ -207,7 +209,7 @@ pub const Snapshot = struct {
 
     /// Fetches the resident's authenticated registrations directly by unique bus owner.
     /// No self-query round trip through the watcher, no well-known-name replacement race.
-    pub fn readRegistered(allocator: std.mem.Allocator, items: []const watcher.Item, limit: usize, canceled: *const std.atomic.Value(bool)) !Snapshot {
+    pub fn readRegistered(allocator: std.mem.Allocator, items: []const watcher.Item, limit: usize, canceled: *const std.atomic.Value(bool), icons: ?IconSource) !Snapshot {
         var result: Snapshot = .{};
         errdefer result.deinit(allocator);
         if (canceled.load(.acquire)) return result;
@@ -231,6 +233,15 @@ pub const Snapshot = struct {
             if (entry.passive) {
                 entry.deinit(allocator);
             } else {
+                if (entry.pixels == null and !canceled.load(.acquire)) if (icons) |source| {
+                    if (try source.load(allocator, entry.iconText(), 22)) |resolved| {
+                        var image = resolved;
+                        defer image.deinit();
+                        entry.pixels = try allocator.dupe(u8, image.pixels);
+                        entry.width = @intCast(image.width);
+                        entry.height = @intCast(image.height);
+                    }
+                };
                 result.entries[result.count] = entry;
                 result.count += 1;
             }

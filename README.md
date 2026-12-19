@@ -99,13 +99,31 @@ Enter focuses it, and Escape or another right-click leaves keyboard mode.
 Selection is per bar, and ordinary left-click still works. Keyboard mode
 expires after 15 seconds of inactivity.
 
-The Alerts chip reads `wayspot.notifications.active_count()`, which is 0 or 1:
-the active notification, not unread or retained history. `wayspot.tray.items()`
-provides live item IDs and icon handles. Lua places them with `wattle.image`,
-and `tray.activate(id)` targets the current registration on left-click.
-Named-only icons currently get a dot. Importing a module does not start its
-service; unavailable services have explicit fallbacks. Views run on configure
-and watched data changes, not per paint.
+The bar uses three resident modules:
+
+- `wayspot.notifications.active()` returns the current notification, with its
+  generation, receive time in Unix seconds, summary (up to 512 bytes), body
+  (up to 1024 bytes), and a short single-line label. The chip dismisses the
+  displayed generation through `dismiss(generation)`; a replacement is not
+  dismissed by a stale click. `active_count()` remains a 0-or-1 presence read,
+  not an unread or history count.
+- `wayspot.tray.items()` returns live registrations with icon handles. Supplied
+  pixmaps win; a named icon can resolve to a PNG in the XDG hicolor theme or
+  fallback locations. Missing icons still get a dot. An ordinary icon click
+  activates its exact app. The adjoining `…` (or a menu-only item's icon)
+  opens its top-level menu in the same row. Lua draws `tray.menu()` and invokes
+  entries with `invoke_menu(item, generation, row)`. Disabled entries and
+  submenus are not actions in the canary. Right-click still controls keyboard
+  focus; there is no separate menu popup.
+- `wayspot.apps.list()` shows up to 16 names and desktop IDs from the catalogue
+  loaded on first use. The canary offers one labelled launch button, which
+  returns `apps.launch(desktop_id)`. The resident resolves the exact ID
+  through its existing launcher; Lua never supplies an executable or argv.
+  Restart to reread installed desktop entries.
+
+Importing a module does not start its service. Reads use resident snapshots
+and available-but-empty differs from unavailable. Views run on configure and
+watched data changes, not per paint.
 
 The WAYSPOT chip uses `radius = 14, corner_style = "continuous"`. Leave the
 field out for circular corners at the same radius.

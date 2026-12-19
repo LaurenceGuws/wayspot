@@ -10,6 +10,7 @@ local windows = require("snowman.windows")
 local focus = require("snowman.focus")
 local notifications = require("wayspot.notifications")
 local tray = require("wayspot.tray")
+local apps = require("wayspot.apps")
 
 local previous_key, next_key = "Left", "Right"
 
@@ -85,38 +86,80 @@ local function taskbar(output)
                 add(text.new { width = 164, radius = 8, text = "Snowman unavailable", fill = 0x333d57 })
             end
 
-            local active_count = notifications.active_count()
-            add(text.new {
-                width = 78, radius = 8, color = 0xd3deff,
-                text = active_count == nil and "Alerts —" or "Alerts " .. active_count,
-                fill = active_count == nil and 0x262d3c or active_count > 0 and 0x685b9b or 0x232d3f,
-            })
+            local notice, notification_status = notifications.active()
+            if notice then
+                add(button.new {
+                    width = 156, radius = 8, color = 0xf4eeff, fill = 0x685b9b,
+                    text = (notice.label ~= "" and notice.label or "Alert") .. " ×",
+                    action = notifications.dismiss(notice.generation),
+                })
+            else
+                add(text.new {
+                    width = 78, radius = 8, color = 0xd3deff,
+                    text = notification_status == "unavailable" and "Alerts —" or "Alerts 0",
+                    fill = 0x232d3f,
+                })
+            end
 
             local items, tray_status = tray.items()
+            local menu = tray.menu()
             if tray_status == "unavailable" then
                 add(text.new { width = 68, radius = 8, fill = 0x232d3f, text = "Tray —" })
             end
-            for i = 1, math.min(16, #(items or {})) do
-                local item = items[i]
-                local icon_height = math.min(22, content_height)
-                local icon = item.icon and image.new { source = item.icon, width = 22, height = icon_height }
-                    or text.new { width = 22, height = icon_height, text = "•" }
-                local chip = item.can_activate and button.new {
-                    width = 38, radius = 9, fill = 0x252d40, hover = 0x40516a,
-                    child = icon, action = tray.activate(item.id),
-                } or layout.row { width = 38, fill = 0x252d40, children = { icon } }
-                if not add(chip) then break end
-            end
+            if menu then
+                add(button.new {
+                    width = 75, radius = 8, fill = 0x31537a, text = "Menu ×",
+                    action = tray.open_menu(menu.item),
+                })
+                for _, row in ipairs(menu.rows) do
+                    local prefix = row.checked == nil and "" or row.checked and "✓ " or "○ "
+                    local label = prefix .. string.gsub(row.label, "%c", " ")
+                    local chip = row.separator and text.new { width = 2, fill = 0x35415d }
+                        or row.enabled and not row.submenu and button.new {
+                            width = 112, radius = 8, fill = 0x252d40, text = label,
+                            action = tray.invoke_menu(menu.item, menu.generation, row.id),
+                        }
+                        or text.new { width = 112, radius = 8, fill = 0x252d40, color = 0x8b98ac, text = label }
+                    if not add(chip) then break end
+                end
+            else
+                for _, item in ipairs(items or {}) do
+                    local icon_height = math.min(22, content_height)
+                    local icon = item.icon and image.new { source = item.icon, width = 22, height = icon_height }
+                        or text.new { width = 22, height = icon_height, text = "•" }
+                    local action = item.can_activate and tray.activate(item.id)
+                        or item.can_menu and tray.open_menu(item.id)
+                    local chip = action and button.new {
+                        width = 38, radius = 9, fill = 0x252d40, hover = 0x40516a, child = icon, action = action,
+                    } or layout.row { width = 38, fill = 0x252d40, children = { icon } }
+                    if not add(chip) then break end
+                    if item.can_activate and item.can_menu then
+                        if not add(button.new {
+                            width = 24, radius = 8, fill = 0x252d40, text = "…",
+                            action = tray.open_menu(item.id),
+                        }) then break end
+                    end
+                end
 
-            local window_list = windows.list()
-            for i = 1, math.min(3, #(window_list or {})) do
-                local window = window_list[i]
-                if not add(button.new {
-                    width = 130, radius = 8, text = window.title,
-                    fill = window.active and 0xadc7fa or 0x252d40,
-                    color = window.active and 0x18233b or 0xd3deff,
-                    action = focus.window(window.id),
-                }) then break end
+                local application_list = apps.list()
+                local app = application_list and application_list[1]
+                if app then
+                    add(button.new {
+                        width = 135, radius = 8, color = 0xd3deff, fill = 0x273151,
+                        text = "Launch: " .. string.gsub(app.name, "%c", " "),
+                        action = apps.launch(app.id),
+                    })
+                end
+                local window_list = windows.list()
+                for i = 1, math.min(3, #(window_list or {})) do
+                    local window = window_list[i]
+                    if not add(button.new {
+                        width = 130, radius = 8, text = window.title,
+                        fill = window.active and 0xadc7fa or 0x252d40,
+                        color = window.active and 0x18233b or 0xd3deff,
+                        action = focus.window(window.id),
+                    }) then break end
+                end
             end
 
             if width <= 2 * padding or height < 2 then return text.new { fill = 0x121623 } end

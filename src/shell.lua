@@ -28,6 +28,7 @@ local function list(name)
 end
 
 local leave_keyboard = {}
+local notification_allowed, apps_allowed
 local modules = {
     ["wayspot.tray"] = {
         items = function()
@@ -40,6 +41,20 @@ local modules = {
             tray_allowed = true
             return { kind = "tray_activate", id = id }
         end,
+        menu = function()
+            assert(extent, "tray.menu() is only available while rendering a layer")
+            needs_tray = true
+            if extent.tray_items == nil then return nil, "unavailable" end
+            return extent.tray_menu
+        end,
+        open_menu = function(id)
+            tray_allowed = true
+            return { kind = "tray_menu", id = id }
+        end,
+        invoke_menu = function(item, generation, row)
+            tray_allowed = true
+            return { kind = "tray_invoke", id = item, generation = generation, row = row }
+        end,
     },
     ["wattle.image"] = {
         new = function(spec)
@@ -49,7 +64,29 @@ local modules = {
             return node
         end,
     },
+    ["wayspot.apps"] = {
+        list = function()
+            assert(extent, "apps.list() is only available while rendering a layer")
+            extent.needs_apps = true
+            if extent.apps == nil then return nil, "unavailable" end
+            return extent.apps
+        end,
+        launch = function(desktop_id)
+            apps_allowed = true
+            return { kind = "app_launch", desktop_id = desktop_id }
+        end,
+    },
     ["wayspot.notifications"] = {
+        active = function()
+            assert(extent, "notifications.active() is only available while rendering a layer")
+            extent.needs_active = true
+            if extent.notification_count == nil then return nil, "unavailable" end
+            return extent.active_notification
+        end,
+        dismiss = function(generation)
+            notification_allowed = true
+            return { kind = "notification_dismiss", id = generation }
+        end,
         active_count = function()
             assert(extent, "notifications.active_count() is only available while rendering a layer")
             needs_notifications = true
@@ -119,7 +156,9 @@ end
 
 local function action_available(action)
     if not action then return true end
-    if action.kind == "tray_activate" then return tray_allowed end
+    if action.kind == "tray_activate" or action.kind == "tray_menu" or action.kind == "tray_invoke" then return tray_allowed end
+    if action.kind == "notification_dismiss" then return notification_allowed end
+    if action.kind == "app_launch" then return apps_allowed end
     return focus_allowed
 end
 
@@ -190,7 +229,8 @@ local function wrap(spec)
         input, extent = nil, nil
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
-        return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications, tray = needs_tray }
+        return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
+                 active_notification = frame.needs_active or false, apps = frame.needs_apps or false, tray = needs_tray }
     end
     return spec
 end

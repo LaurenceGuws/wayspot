@@ -9,11 +9,27 @@ const file_capacity = apps.app_capacity;
 // Depth bounds the number of simultaneously open directory handles.
 const traversal_entry_capacity = 64 * 1024;
 const traversal_depth_capacity = 32;
-const id_capacity = 256;
+/// Maximum admitted desktop file identity in bytes.
+pub const id_capacity = 256;
 const root_capacity = 16;
 const data_directories_capacity = root_capacity * std.Io.Dir.max_path_bytes;
 const path_environment_capacity = 64 * 1024;
 const terminal_capacity = 256;
+
+/// Bounded resident view. Never gives presentation code an Exec line or path.
+pub const SearchResults = struct {
+    /// Largest preview handed to a resident view.
+    pub const capacity = 16;
+    /// A display name and exact ID borrowed from the catalogue.
+    pub const Row = struct { id: []const u8, name: []const u8 };
+    rows: [capacity]Row = undefined,
+    count: usize = 0,
+
+    /// Borrows the ranked prefix and the catalogue's strings.
+    pub fn slice(self: *const SearchResults) []const Row {
+        return self.rows[0..self.count];
+    }
+};
 
 /// Owns the admitted applications and borrows HOME and TERMINAL from the environment.
 pub const Discovery = struct {
@@ -22,6 +38,38 @@ pub const Discovery = struct {
     terminal: ?[]const u8,
     file_count: usize,
     report: Report,
+
+    /// Search the admitted resident catalogue without filesystem I/O or allocation.
+    pub fn search(self: *const Discovery, query: []const u8, limit: usize) !SearchResults {
+        if (query.len > apps.query_capacity) return error.QueryTooLong;
+        if (!std.unicode.utf8ValidateSlice(query)) return error.QueryInvalid;
+        var result: SearchResults = .{};
+        const capacity = @min(limit, SearchResults.capacity);
+        if (capacity == 0) return result;
+        const applications = self.list.slice();
+        const matches = apps.Matches.init(applications, query);
+        for (matches.slice()[0..@min(capacity, matches.count)]) |index| {
+            const app = &applications[index];
+            result.rows[result.count] = .{ .id = app.id, .name = app.name };
+            result.count += 1;
+        }
+        return result;
+    }
+
+    fn byId(self: *const Discovery, id: []const u8) !*const apps.App {
+        if (id.len == 0 or id.len > id_capacity) return error.ApplicationNotFound;
+        for (self.list.slice()) |*app| {
+            if (std.mem.eql(u8, app.id, id)) return app;
+        }
+        return error.ApplicationNotFound;
+    }
+
+    /// Launch only an exact desktop ID from this catalogue, not a name or query.
+    pub fn launchExact(self: *const Discovery, io: std.Io, env: *const std.process.Environ.Map, id: []const u8) !void {
+        const app = try self.byId(id);
+        var process: launch.Detached = .{ .io = io, .environ_map = env };
+        try launch.spawn(&process, app, self.terminal, self.home);
+    }
 
     /// Reports discovery decisions without retaining file contents.
     pub fn log(self: *const Discovery) void {
@@ -592,4 +640,51 @@ test "each discovery owns a fresh catalogue and unwinds failed launch checks" {
     try fixture.dir.writeFile(io, .{ .sub_path = path, .data = entry ++ "Third\nTerminal=true\n" });
     try env.put("TERMINAL", "unsupported");
     try std.testing.expectError(error.TerminalUnsupported, discover(allocator, io, &env));
+}
+
+test "resident search is bounded and launch identity is exact, not a display name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDirPath(io, "applications");
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try fixture.dir.realPath(io, &buffer)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("XDG_DATA_DIRS", root);
+    try env.put("PATH", root);
+    const entry = "[Desktop Entry]\nType=Application\nExec=example\nName=";
+    try fixture.dir.writeFile(io, .{ .sub_path = "applications/editor.desktop", .data = entry ++ "Editor\n" });
+    try fixture.dir.writeFile(io, .{ .sub_path = "applications/manager.desktop", .data = entry ++ "File Manager\n" });
+    try fixture.dir.writeFile(io, .{ .sub_path = "applications/hidden.desktop", .data = entry ++ "Editor Hidden\nHidden=true\n" });
+    for (0..SearchResults.capacity) |index| {
+        var filename: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&filename, "applications/filler-{d}.desktop", .{index});
+        try fixture.dir.writeFile(io, .{ .sub_path = path, .data = entry ++ "Dummy\n" });
+    }
+    var found = try discover(allocator, io, &env);
+    defer found.list.deinit();
+
+    const first = try found.search("Editor", 1);
+    try std.testing.expectEqual(1, first.count);
+    try std.testing.expectEqualStrings("editor.desktop", first.slice()[0].id);
+    const manager = try found.search("File", SearchResults.capacity);
+    try std.testing.expectEqual(1, manager.count);
+    try std.testing.expectEqualStrings("File Manager", manager.slice()[0].name);
+    const capped = try found.search("", SearchResults.capacity + 10);
+    try std.testing.expectEqual(SearchResults.capacity, capped.count);
+    for (capped.slice()) |row| try std.testing.expectEqualStrings("Dummy", row.name);
+    try std.testing.expectEqualStrings("File Manager", (try found.byId("manager.desktop")).name);
+    const empty = try found.search("", 0);
+    try std.testing.expectEqual(0, empty.count);
+    try std.testing.expectError(error.QueryInvalid, found.search("\xff", 1));
+    const oversized: [apps.query_capacity + 1]u8 = @splat('x');
+    try std.testing.expectError(error.QueryTooLong, found.search(&oversized, 1));
+    try std.testing.expectEqualStrings("Editor", (try found.byId(first.slice()[0].id)).name);
+    for ([_][]const u8{ "Editor", "EDITOR.desktop", "hidden.desktop", "/usr/bin/bash", "editor.desktop; example" }) |invalid| {
+        try std.testing.expectError(error.ApplicationNotFound, found.launchExact(io, &env, invalid));
+    }
 }
