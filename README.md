@@ -114,6 +114,10 @@ zero or one. If the service is disabled or has not claimed its D-Bus name,
 the result is `nil, "unavailable"`. Only views that read the count are rebuilt
 when it changes; importing the module does not activate the service.
 
+The WAYSPOT chip uses `radius = 14, corner_style = "continuous"`.
+Set `corner_style = "circular"` to compare the two shapes at the same radius.
+Existing nodes default to circular.
+
 ## Clipboard history
 
 Capture is off by default. In a trusted Snowman session with clipboard data

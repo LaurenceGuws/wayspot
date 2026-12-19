@@ -63,7 +63,7 @@ return {
                         height = 34, gap = 7,
                         children = {
                             layout.row { width = 2, children = {} },
-                            text.new { width = 102, radius = 8, text = "WAYSPOT", fill = 0x273151, color = 0xd3deff },
+                            text.new { width = 102, radius = 14, corner_style = "continuous", text = "WAYSPOT", fill = 0x273151, color = 0xd3deff },
                             layout.row { width = 252, gap = 6, children = workspace_buttons },
                             layout.row { width = 445, gap = 5, children = window_buttons },
                             text.new { width = 70, radius = 8, text = notification_label, fill = notification_fill, color = 0x9db7cc },

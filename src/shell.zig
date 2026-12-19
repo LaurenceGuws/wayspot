@@ -1,6 +1,7 @@
 //! Loads the Wayspot Lua modules and copies a validated frame across the VM boundary.
 const std = @import("std");
 const Lua = @import("lua_mod");
+const Render = @import("wattle_render");
 const Snowman = @import("snowman.zig");
 
 /// Placement and reservation policy for one authored surface.
@@ -64,6 +65,7 @@ pub const Node = struct {
     width: u32 = 0,
     height: u32 = 0,
     radius: u32 = 0,
+    corner_style: Render.CornerStyle = .circular,
     fill: ?u32 = null,
     hover: ?u32 = null,
     color: u32 = 0xffffff,
@@ -107,6 +109,9 @@ pub const Frame = struct {
                     node.len = label.len;
                 } else if (eq(key, "action")) {
                     node.action = try action(entry.value);
+                } else if (eq(key, "corner_style")) {
+                    const style = entry.value.string() orelse return error.ExpectedString;
+                    node.corner_style = std.meta.stringToEnum(Render.CornerStyle, style) orelse return error.CornerStyle;
                 } else {
                     matched: {
                         inline for (.{ "x", "y", "width", "height", "radius", "fill", "hover", "color" }) |field| {

@@ -9,7 +9,7 @@ local function box(spec)
     return {
         width = spec.width, height = spec.height,
         text = spec.text, fill = spec.fill, color = spec.color,
-        hover = spec.hover, radius = spec.radius, action = spec.action,
+        hover = spec.hover, radius = spec.radius, corner_style = spec.corner_style, action = spec.action,
     }
 end
 
@@ -108,7 +108,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height,
             text = node.text, fill = node.fill, color = node.color,
-            hover = node.hover, radius = node.radius, action = node.action,
+            hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action,
         }
     end
     if node.children then

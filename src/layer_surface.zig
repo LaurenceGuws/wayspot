@@ -522,7 +522,7 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
         const hovered = node.action != null and if (self.pointer) |at| hitContains(rect, at[0], at[1]) else false;
         if ((if (hovered) node.hover orelse node.fill else node.fill)) |fill| try child.roundedRect(
             render.FractionalRect.fromRect(.{ .x = 0, .y = 0, .width = node.width, .height = node.height }),
-            .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .color = rgb(fill) },
+            .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .corner_style = node.corner_style, .color = rgb(fill) },
         );
         if (node.len > 0) {
             const label = node.bytes[0..node.len];
