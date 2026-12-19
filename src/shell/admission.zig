@@ -1,6 +1,6 @@
 //! Product-owned schema. Lua borrows never escape admission; only function slots do.
 const std = @import("std");
-const abi = @import("shell_composition.zig");
+const abi = @import("composition.zig");
 const Lua = @import("lua_mod");
 const Value = Lua.Value;
 const eql = std.mem.eql;
@@ -16,7 +16,7 @@ pub fn load(allocator: std.mem.Allocator, source: []const u8, out: *abi.ShellCon
     try vm.initWithLibraries(.{ .callbacks = (abi.max_templates + 2) * abi.max_nodes }, .{ .base = true, .string = true, .table = true, .math = true });
     errdefer vm.deinit();
     errdefer report(vm);
-    const constructors = try vm.run(@embedFile("shell_constructors.lua"));
+    const constructors = try vm.run(@embedFile("constructors.lua"));
     // A trusted definition-only chunk must return no value.
     std.debug.assert(constructors.string() == null and constructors.integer() == null);
     const root = try vm.run(source);

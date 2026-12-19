@@ -9,7 +9,7 @@ const picker = @import("root.zig");
 const navigator = @import("navigator.zig");
 const geometry = @import("geometry.zig");
 const View = @import("view.zig").View;
-const UiOwner = @import("../ui/owner.zig");
+const ShellSurfaces = @import("../shell/surfaces.zig");
 const Self = @This();
 
 process: std.process.Init,
@@ -19,9 +19,9 @@ view: View,
 
 /// Runs a standalone invocation with its own display and signal handling.
 pub fn run(init: std.process.Init) !u8 {
-    var ui_owner: UiOwner = .{ .env = init.environ_map };
+    var surfaces: ShellSurfaces = .{ .env = init.environ_map };
     var self: Self = undefined;
-    try self.prepare(init, &ui_owner, true, init.environ_map.get("WAYSPOT_CLIPBOARD_DIR"), .{});
+    try self.prepare(init, &surfaces, true, init.environ_map.get("WAYSPOT_CLIPBOARD_DIR"), .{});
     defer self.deinit();
     self.discovery.log();
     self.runStandalone() catch |err| {
@@ -44,17 +44,17 @@ fn runStandalone(self: *Self) !void {
 }
 
 /// Opens one resident invocation on the shared display, rolling back partial startup.
-pub fn open(init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool, directory: ?[]const u8, layout: geometry.Layout) !*Self {
+pub fn open(init: std.process.Init, surfaces: *ShellSurfaces, tray_enabled: bool, directory: ?[]const u8, layout: geometry.Layout) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
-    try self.prepare(init, ui_owner, tray_enabled, directory, layout);
+    try self.prepare(init, surfaces, tray_enabled, directory, layout);
     errdefer self.deinit();
     try picker.open(&self.state, &self.view);
     return self;
 }
 
 // Initialise in place because state and view borrow slices into this session.
-fn prepare(self: *Self, init: std.process.Init, ui_owner: *UiOwner, tray_enabled: bool, directory: ?[]const u8, layout: geometry.Layout) !void {
+fn prepare(self: *Self, init: std.process.Init, surfaces: *ShellSurfaces, tray_enabled: bool, directory: ?[]const u8, layout: geometry.Layout) !void {
     self.discovery = try desktop_files.discover(init.gpa, init.io, init.environ_map);
     self.process = init;
     self.state = .{
@@ -69,7 +69,7 @@ fn prepare(self: *Self, init: std.process.Init, ui_owner: *UiOwner, tray_enabled
         .applications = self.discovery.list.slice(),
     };
     self.view = .{
-        .ui_owner = ui_owner,
+        .surfaces = surfaces,
         .layout = layout,
         .model = &self.state,
         .applications = self.discovery.list.slice(),

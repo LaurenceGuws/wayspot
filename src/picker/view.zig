@@ -17,7 +17,7 @@ const composition = @import("wattle_ui_composition");
 const editor = @import("wattle_ui_editor");
 const tray_icon = @import("../tray/icon.zig");
 const Canvas = render.Canvas;
-const UiOwner = @import("../ui/owner.zig");
+const ShellSurfaces = @import("../shell/surfaces.zig");
 const tray = @import("../tray/host.zig");
 const tray_menu = @import("../tray/menu.zig");
 // SNI activation uses button numbers 1/2/3.
@@ -25,7 +25,7 @@ const button_left: u8 = 1;
 const button_middle: u8 = 2;
 const button_right: u8 = 3;
 const time = @import("time_c");
-const shm = @import("../ui/surface.zig");
+const shm = @import("../shell/surface.zig");
 const Input = shm.Input;
 const xkb = shm.keysyms;
 
@@ -64,7 +64,7 @@ pub const View = struct {
         texture: Texture,
     };
 
-    ui_owner: *UiOwner,
+    surfaces: *ShellSurfaces,
     layout: pixels.Layout = .{},
     model: ?*picker.State = null,
     clip_mode: bool = false,
@@ -72,8 +72,6 @@ pub const View = struct {
     drawn_confirm: ?Clipboard.Key = null,
     drawn_selection: ?Clipboard.Key = null,
     pressed_control: ?picker.Event = null,
-    wayland_display: ?*shm.Display = null,
-    wayland_surface: ?*shm.Surface = null,
     canvas: ?render.Target = null,
     canvas_scale: f32 = 1,
     first_attach: bool = false,
@@ -109,11 +107,8 @@ pub const View = struct {
     pub fn init(self: *View) !void {
         std.debug.assert(!self.initialized);
         std.debug.assert(self.tray_wake_fd < 0);
-        self.wayland_display = try self.ui_owner.acquireTransient(self.allocator, self.io);
-        errdefer {
-            self.ui_owner.releaseTransient();
-            self.wayland_display = null;
-        }
+        try self.surfaces.acquireTransient(.picker, self.allocator, self.io);
+        errdefer self.surfaces.releaseTransient(.picker);
         if (self.tray_enabled) {
             const wake_fd = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
             if (std.os.linux.errno(wake_fd) != .SUCCESS) return error.TrayWakeOpenFailed;
@@ -127,19 +122,19 @@ pub const View = struct {
         std.debug.assert(self.initialized);
         std.debug.assert(self.renderer == null);
         comptime std.debug.assert(picker.visible_row_capacity == pixels.visible_rows);
-        const display = self.wayland_display.?;
+        const display = self.surfaces.connection.?;
         const start = std.Io.Clock.awake.now(self.io);
         while (display.status() == .discovering) try self.readUntil(start);
         if (display.status() != .ready) return error.WaylandDisplayNotReady;
-        self.wayland_surface = try shm.Surface.create(display, .picker, .{ .width = pixels.window_width, .height = pixels.window_height }, null);
-        errdefer self.retireSurface();
-        while (self.wayland_surface.?.configured() == null and !self.wayland_surface.?.closed()) try self.readUntil(start);
-        if (self.wayland_surface.?.closed()) return error.PickerClosed;
+        const surface = try self.surfaces.createTransient(.picker, .{ .width = pixels.window_width, .height = pixels.window_height });
+        errdefer self.surfaces.retireTransient(.picker);
+        while (surface.configured() == null and !surface.closed()) try self.readUntil(start);
+        if (surface.closed()) return error.PickerClosed;
     }
 
     /// Waits on Wayland readiness and bounded visible deadlines.
     pub fn read(self: *View) !picker.Events {
-        std.debug.assert(self.wayland_surface != null);
+        std.debug.assert(self.surfaces.surface(.picker) != null);
         return self.readShm();
     }
 
@@ -182,7 +177,7 @@ pub const View = struct {
         if (self.menu == null) return;
         self.menu = null;
         // Menu pixels are view-owned, even when the model refuses an edit.
-        if (self.wayland_surface) |surface| surface.invalidate();
+        if (self.surfaces.surface(.picker)) |surface| surface.invalidate();
     }
 
     fn textAction(self: *View, bytes: []const u8) !picker.Event {
@@ -269,7 +264,7 @@ pub const View = struct {
 
     /// Replaces the frame with the current terminated query.
     pub fn draw(self: *View, frame: *const picker.Frame) !void {
-        const surface = self.wayland_surface.?;
+        const surface = self.surfaces.surface(.picker).?;
         surface.invalidate();
         const result = try surface.draw(PaintContext{ .view = self, .frame = frame }, paintShm);
         if (result == .presented) try surface.setImeContext(frame.query, self.ime_rect, frame.query_from_ime);
@@ -455,7 +450,7 @@ pub const View = struct {
         if (try self.firstMissing(frame)) |app_index| {
             try self.load(app_index);
             // The frame callback and buffer release drive the next icon.
-            self.wayland_surface.?.invalidate();
+            self.surfaces.surface(.picker).?.invalidate();
         }
         // Give application icons priority over tray setup. Both follow the
         // first useful frame; a slow D-Bus item never delays picker results.
@@ -575,24 +570,14 @@ pub const View = struct {
         }
         self.clearTray();
         self.dropCanvas();
-        self.retireSurface();
-    }
-
-    fn retireSurface(self: *View) void {
-        const surface = self.wayland_surface orelse return;
-        self.wayland_surface = null;
-        surface.destroy() catch |err| {
-            self.wayland_display.?.failed = true;
-            std.log.warn("picker surface retirement failed: {s}", .{@errorName(err)});
-        };
-        std.log.info("picker surface retired", .{});
+        self.surfaces.retireTransient(.picker);
     }
 
     /// Fence exclusive-layer retirement on the original connection before
     /// dispatching a compositor focus command.
     pub fn destroyForFocus(self: *View) !void {
         self.destroy();
-        const display = self.wayland_display.?;
+        const display = self.surfaces.connection.?;
         try display.requestSync();
         const start = std.Io.Clock.awake.now(self.io);
         while (display.sync_pending) try self.readUntil(start);
@@ -604,9 +589,8 @@ pub const View = struct {
         std.debug.assert(self.initialized);
         std.debug.assert(self.renderer == null);
         // The tray worker is joined before its wake descriptor is retired.
-        std.debug.assert(self.wayland_surface == null);
-        self.ui_owner.releaseTransient();
-        self.wayland_display = null;
+        std.debug.assert(self.surfaces.surface(.picker) == null);
+        self.surfaces.releaseTransient(.picker);
         if (self.tray_wake_fd >= 0) {
             const wake_fd = self.tray_wake_fd;
             self.tray_wake_fd = -1;
@@ -625,7 +609,7 @@ pub const View = struct {
     }
 
     fn readUntil(self: *View, start: std.Io.Timestamp) !void {
-        try UiOwner.readBefore(self.wayland_display.?, self.io, start);
+        try ShellSurfaces.readBefore(self.surfaces.connection.?, self.io, start);
     }
 
     // A running worker owns the eventfd wake. Reconsider the refresh time as
@@ -644,11 +628,11 @@ pub const View = struct {
 
     /// Milliseconds until the next useful turn, shared by both event loops.
     pub fn waitTimeout(self: *const View) u64 {
-        if (self.wayland_surface.?.canDraw()) return 0;
+        if (self.surfaces.surface(.picker).?.canDraw()) return 0;
         const now = std.Io.Clock.awake.now(self.io);
         const restore = if (self.model) |model| model.restoreDeadline() else std.math.maxInt(u64);
         const timer = @min(self.timerDeadline(), restore) -| @as(u64, @intCast(now.toMilliseconds()));
-        const deadline = self.wayland_display.?.repeatDeadline() orelse return timer;
+        const deadline = self.surfaces.connection.?.repeatDeadline() orelse return timer;
         const delta = deadline -| (shm.inputNow() catch return timer);
         const repeat = delta / std.time.ns_per_ms + @as(u64, @intFromBool(delta % std.time.ns_per_ms != 0));
         return @min(timer, repeat);
@@ -658,8 +642,8 @@ pub const View = struct {
     /// redraw work when the batch is full or presentation is still fenced.
     pub fn waylandEvents(self: *View, batch: *picker.Events) !void {
         std.debug.assert(batch.count == 0 and !batch.more);
-        const display = self.wayland_display.?;
-        const surface = self.wayland_surface.?;
+        const display = self.surfaces.connection.?;
+        const surface = self.surfaces.surface(.picker).?;
         if (surface.closed() or display.failed) {
             batch.items[0] = .quit;
             batch.count = 1;
@@ -702,7 +686,7 @@ pub const View = struct {
             try self.waylandEvents(&batch);
             if (batch.count != 0 or batch.more) return batch;
             var fds = [_]std.posix.pollfd{
-                self.ui_owner.displayPollFd(),
+                self.surfaces.displayPollFd(),
                 .{ .fd = self.tray_wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = self.stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
                 .{ .fd = self.clipboardFd(), .events = std.posix.POLL.IN, .revents = 0 },
@@ -716,7 +700,7 @@ pub const View = struct {
                 batch.count = 1;
                 return batch;
             }
-            try self.ui_owner.readDisplay(fds[0].revents);
+            try self.surfaces.readDisplay(fds[0].revents);
         }
     }
 
@@ -736,7 +720,7 @@ pub const View = struct {
     }
 
     fn coordinates(self: *const View, point: Input.Point) struct { x: f32, y: f32 } {
-        const extent = self.wayland_surface.?.configured().?;
+        const extent = self.surfaces.surface(.picker).?.configured().?;
         const w: f64 = @floatFromInt(extent.width);
         const h: f64 = @floatFromInt(extent.height);
         const scale = @min(w / pixels.window_width, h / pixels.window_height);
@@ -746,7 +730,7 @@ pub const View = struct {
     fn translateShm(self: *View, event: Input.Event) !picker.Event {
         return switch (event) {
             .keyboard_enter, .ime_enter => blk: {
-                if (self.wayland_surface) |surface| surface.invalidate();
+                if (self.surfaces.surface(.picker)) |surface| surface.invalidate();
                 break :blk .redraw;
             },
             .keyboard_leave, .ime_leave => blk: {
@@ -1063,7 +1047,7 @@ pub const View = struct {
                     if (!menu.data.same(&data)) {
                         self.menu = OpenMenu.init(menu.item, data, self.layout.toolbar);
                         self.menu_repaint_pending = true;
-                        if (self.wayland_surface) |surface| surface.invalidate();
+                        if (self.surfaces.surface(.picker)) |surface| surface.invalidate();
                     }
                 } else self.closeMenu();
             },
@@ -1433,7 +1417,8 @@ test "Wayland key events expose the window finder mode toggle" {
     var self: View = undefined;
     self.menu = null;
     self.menu_watch = null;
-    self.wayland_surface = null;
+    var shell: ShellSurfaces = .{};
+    self.surfaces = &shell;
     const event: Input.Event = .{ .key = .{ .code = 15, .symbol = xkb.XKB_KEY_Tab, .serial = 1, .time = 0, .pressed = true, .repeatable = false, .modifiers = .{} } };
     try std.testing.expectEqual(picker.Event.tab, try self.translateShm(event));
 }
@@ -1507,8 +1492,8 @@ test "tray menu overlays only its bounded picker rectangle and remains navigable
     const target = try render.Target.init(storage, .{ .width_px = pixels.window_width, .height_px = pixels.window_height, .stride_bytes = pixels.window_width * 4, .max_bytes = storage.len });
     const renderer = try View.createRenderer(std.testing.allocator);
     defer renderer.deinit();
-    var ui_owner: UiOwner = .{};
-    var self = View{ .ui_owner = &ui_owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "/home/test", .renderer = renderer };
+    var surfaces: ShellSurfaces = .{};
+    var self = View{ .surfaces = &surfaces, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "/home/test", .renderer = renderer };
     self.text = try wattle.Painter.init(std.testing.allocator, renderer, .{ .font_size = 16 });
     defer self.clearText();
     var menu: tray_menu.Menu = .{};
@@ -1541,8 +1526,8 @@ test "tray menu overlays only its bounded picker rectangle and remains navigable
 }
 
 test "Tab, Backspace, and Escape dismiss tray menus without stealing picker controls" {
-    var ui_owner: UiOwner = .{};
-    var self = View{ .ui_owner = &ui_owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
+    var surfaces: ShellSurfaces = .{};
+    var self = View{ .surfaces = &surfaces, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
     self.menu = View.OpenMenu.init(0, .{}, pixels.toolbar);
     try std.testing.expectEqual(picker.Event.tab, self.keyAction(xkb.XKB_KEY_Tab));
     try std.testing.expect(self.menu == null);
@@ -1564,9 +1549,9 @@ test "private-bus picker pointer events open the real tray menu and send its act
     // production StatusNotifierWatcher or graphical seat.
     const enabled = getenv("WAYSPOT_TRAY_PRIVATE_TEST") orelse return;
     if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return;
-    var ui_owner: UiOwner = .{};
+    var surfaces: ShellSurfaces = .{};
     var self = View{
-        .ui_owner = &ui_owner,
+        .surfaces = &surfaces,
         .applications = &.{},
         .allocator = std.testing.allocator,
         .io = undefined,
@@ -1585,8 +1570,8 @@ test "private-bus picker pointer events open the real tray menu and send its act
 }
 
 test "row selection waits for its matching left-button release" {
-    var ui_owner: UiOwner = .{};
-    var self = View{ .ui_owner = &ui_owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
+    var surfaces: ShellSurfaces = .{};
+    var self = View{ .surfaces = &surfaces, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
     try std.testing.expectEqual(picker.Event{ .hover = 0 }, self.buttonDown(button_left, 20, 100));
     try std.testing.expectEqual(picker.Event{ .click = 0 }, self.buttonUp(button_left, 20, 100));
     try std.testing.expectEqual(picker.Event.ignored, self.buttonUp(button_left, 20, 100));
@@ -1612,8 +1597,8 @@ test "borrowed toolbar preserves exact direct pixels for zero and full tray at m
             const renderer = try View.createRenderer(std.testing.allocator);
             defer renderer.deinit();
             const scale: f32 = @min(@as(f32, @floatFromInt(frame.extent.width)) / pixels.window_width, @as(f32, @floatFromInt(frame.extent.height)) / pixels.window_height);
-            var owner: UiOwner = .{};
-            var self = View{ .ui_owner = &owner, .applications = &.{}, .allocator = allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
+            var owner: ShellSurfaces = .{};
+            var self = View{ .surfaces = &owner, .applications = &.{}, .allocator = allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
             self.text = try wattle.Painter.init(allocator, renderer, .{ .font_size = View.font_size, .scale = scale });
             defer self.clearText();
             const icon_pixels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 128, 31, 66, 224, 255, 208, 218, 224, 255, 35, 210, 115, 255, 0, 0, 0, 0 };
@@ -1677,8 +1662,8 @@ test "canvas menu matches direct drawing for root, disabled and nested rows at m
             const renderer = try View.createRenderer(std.testing.allocator);
             defer renderer.deinit();
             const scale: f32 = @min(@as(f32, @floatFromInt(frame.extent.width)) / pixels.window_width, @as(f32, @floatFromInt(frame.extent.height)) / pixels.window_height);
-            var owner: UiOwner = .{};
-            var self = View{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
+            var owner: ShellSurfaces = .{};
+            var self = View{ .surfaces = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
             self.text = try wattle.Painter.init(std.testing.allocator, renderer, .{ .font_size = View.font_size, .scale = scale });
             defer self.clearText();
             const drawing = try testFrame(renderer, target);
@@ -1738,8 +1723,8 @@ test "canvas menu matches direct drawing for root, disabled and nested rows at m
 }
 
 test "open menu owns its exact tray identity and clears navigation on replacement" {
-    var owner: UiOwner = .{};
-    var self = View{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
+    var owner: ShellSurfaces = .{};
+    var self = View{ .surfaces = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
     var rows: tray_menu.Menu = .{ .count = 2 };
     rows.rows[0] = .{ .id = 7 };
     rows.rows[1] = .{ .id = 8, .enabled = false };
@@ -1818,8 +1803,8 @@ test "result canvas preserves all four row forms and contains overflowing app la
             const renderer = try View.createRenderer(std.testing.allocator);
             defer renderer.deinit();
             const scale: f32 = @min(@as(f32, @floatFromInt(frame.extent.width)) / pixels.window_width, @as(f32, @floatFromInt(frame.extent.height)) / pixels.window_height);
-            var owner: UiOwner = .{};
-            var self = View{ .ui_owner = &owner, .applications = applications, .allocator = allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
+            var owner: ShellSurfaces = .{};
+            var self = View{ .surfaces = &owner, .applications = applications, .allocator = allocator, .io = undefined, .home = "", .renderer = renderer, .canvas_scale = scale };
             self.text = try wattle.Painter.init(allocator, renderer, .{ .font_size = View.font_size, .scale = scale });
             defer self.clearText();
             const icon_pixels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 128, 31, 66, 224, 255, 0, 0, 0, 0 };
@@ -1947,8 +1932,8 @@ test "IME cursor conversion uses logical surface letterboxing and not buffer den
 }
 
 test "failed submenu navigation never activates its parent row" {
-    var owner: UiOwner = .{};
-    var self: View = .{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
+    var owner: ShellSurfaces = .{};
+    var self: View = .{ .surfaces = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
     // An invalid destination refuses before either bus acquisition.
     self.tray_snapshot.entries[0] = .{};
     self.tray_snapshot.count = 1;
@@ -1961,8 +1946,8 @@ test "failed submenu navigation never activates its parent row" {
 }
 
 test "text closes a menu independently of query admission" {
-    var owner: UiOwner = .{};
-    var self: View = .{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
+    var owner: ShellSurfaces = .{};
+    var self: View = .{ .surfaces = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
     self.menu = View.OpenMenu.init(0, .{}, pixels.toolbar);
     const event = try self.textAction("a");
     try std.testing.expectEqualStrings("a", event.text.slice());
@@ -1983,8 +1968,8 @@ fn emptyTrayFixture(self: *View) void {
 
 test "tray fetch failure retains the prior snapshot but successful empty fetch retires it" {
     const linux = std.os.linux;
-    var owner: UiOwner = .{};
-    var self: View = .{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
+    var owner: ShellSurfaces = .{};
+    var self: View = .{ .surfaces = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = std.testing.io, .home = "" };
     const wake = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(wake));
     self.tray_wake_fd = @intCast(wake);
@@ -2048,8 +2033,8 @@ test "canvas copy refuses short destination and preserves padded rows" {
 test "picker canvas owner creation rolls back at every allocation failure" {
     const Proof = struct {
         fn create(allocator: std.mem.Allocator) !void {
-            var owner: UiOwner = .{};
-            var self: View = .{ .ui_owner = &owner, .applications = &.{}, .allocator = allocator, .io = std.testing.io, .home = "" };
+            var owner: ShellSurfaces = .{};
+            var self: View = .{ .surfaces = &owner, .applications = &.{}, .allocator = allocator, .io = std.testing.io, .home = "" };
             defer self.dropCanvas();
             try self.ensureCanvas(.{ .width = 720, .height = 520 });
             try std.testing.expect(self.canvas != null and self.renderer != null and self.text != null);
@@ -2071,8 +2056,8 @@ test "PNG and SNI ARGB preparation retain exact small straight-alpha textures" {
         "\x00\x00\x00\x00IEND\xae\x42\x60\x82";
     const Proof = struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var owner: UiOwner = .{};
-            var self: View = .{ .ui_owner = &owner, .applications = &.{}, .allocator = allocator, .io = std.testing.io, .home = "" };
+            var owner: ShellSurfaces = .{};
+            var self: View = .{ .surfaces = &owner, .applications = &.{}, .allocator = allocator, .io = std.testing.io, .home = "" };
             defer self.dropCanvas();
             try self.ensureCanvas(.{ .width = 720, .height = 520 });
             const texture = try self.preparePng(png);
@@ -2116,10 +2101,10 @@ test "PNG and SNI ARGB preparation retain exact small straight-alpha textures" {
 }
 
 test "real picker presentation retains IME geometry and exact original query" {
-    var owner: UiOwner = .{};
+    var owner: ShellSurfaces = .{};
     const renderer = try View.createRenderer(std.testing.allocator);
     defer renderer.deinit();
-    var self: View = .{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .renderer = renderer };
+    var self: View = .{ .surfaces = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .renderer = renderer };
     self.text = try wattle.Painter.init(std.testing.allocator, renderer, .{ .font_size = 16 });
     defer self.clearText();
     const allocation = try std.testing.allocator.alloc(u8, 720 * 520 * 4);
@@ -2171,8 +2156,8 @@ test "real picker presentation retains IME geometry and exact original query" {
 }
 
 test "clipboard controls require a matching rendered key and a separate confirm" {
-    var owner: UiOwner = .{};
-    var view = View{ .ui_owner = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .clip_mode = true };
+    var owner: ShellSurfaces = .{};
+    var view = View{ .surfaces = &owner, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "", .clip_mode = true };
     const key: Clipboard.Key = .{ .id = 5, .token = @splat(1), .pinned = true };
     view.clip_rows[0] = key;
     try std.testing.expectEqual(picker.Event.clipboard_pin, view.keyAction(xkb.XKB_KEY_F2));
@@ -2194,8 +2179,8 @@ test "clipboard controls require a matching rendered key and a separate confirm"
 
 test "compiled picker geometry moves row, tray, clipboard and query anchor together" {
     const layout = try @import("composition.zig").compile(@embedFile("picker-variant.lua"));
-    var owner: UiOwner = .{};
-    var self = View{ .ui_owner = &owner, .layout = layout, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
+    var owner: ShellSurfaces = .{};
+    var self = View{ .surfaces = &owner, .layout = layout, .applications = &.{}, .allocator = std.testing.allocator, .io = undefined, .home = "" };
     try std.testing.expectEqual(@as(i32, 82), layout.results.bounds.y);
     // Same root coordinate would have belonged to row zero before composition.
     try std.testing.expectEqual(picker.Event{ .hover = 1 }, self.buttonDown(button_left, 20, 116));

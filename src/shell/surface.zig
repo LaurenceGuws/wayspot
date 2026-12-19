@@ -9,8 +9,8 @@ pub const Input = @import("input.zig");
 pub const keysyms = wattle.keysyms;
 /// Number of available output slots, not the number of connected monitors.
 pub const max_outputs = Window.output_capacity;
-/// Two independent picker/banner leases, separate from panels.
-pub const max_legacy_roles = 2;
+// One picker and one notification surface, in addition to panels and their popup.
+const transient_surface_capacity = 2;
 /// Wattle's fractional-scale units.
 pub const scale_unit = wattle.geometry.scale_unit;
 
@@ -83,11 +83,11 @@ pub const Display = struct {
         } else "C.UTF-8";
         const seat = if (std.mem.eql(u8, env.get("XDG_SESSION_DESKTOP") orelse "", "Hyprland")) "Hyprland" else "seat0";
         display.window = try Window.Display.open(allocator, &display.domain, env, .{
-            .surfaces = max_outputs + max_legacy_roles + 1,
+            .surfaces = max_outputs + transient_surface_capacity + 1,
             .buffers_per_surface = 3,
             .max_side = max_side,
             .max_buffer_bytes = max_buffer_bytes,
-            .mapped_bytes = 3 * max_buffer_bytes * (max_outputs + max_legacy_roles + 1),
+            .mapped_bytes = 3 * max_buffer_bytes * (max_outputs + transient_surface_capacity + 1),
             .seat_name = seat,
             .compose_locale = locale,
             .cursor_mode = .prefer_shape,

@@ -3,14 +3,14 @@ const std = @import("std");
 const posix = std.posix;
 const Control = @import("control.zig");
 const Stop = @import("stop.zig");
-const UiOwner = @import("ui/owner.zig");
+const ShellSurfaces = @import("shell/surfaces.zig");
 const Picker = @import("picker/session.zig");
 const picker = @import("picker/root.zig");
 const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/service.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
-const Shell = @import("shell_generation.zig");
-const PanelHost = @import("shell_panels.zig").Host;
+const Shell = @import("shell/generation.zig");
+const PanelHost = @import("shell/panels.zig").Host;
 const Watcher = @import("tray/watcher.zig").Watcher;
 
 const config_capacity = 16 * 1024;
@@ -91,9 +91,9 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     const identity = try signature(init);
     var control = try Control.open(&identity);
     defer control.deinit();
-    var ui_owner: UiOwner = .{ .env = init.environ_map };
+    var surfaces: ShellSurfaces = .{ .env = init.environ_map };
     const panels_configured = if (generation) |g| g.panels.len != 0 else false;
-    var panel_host: ?PanelHost = if (panels_configured) PanelHost.init(&ui_owner, init, &generation.?, now(init.io)) catch |err| blk: {
+    var panel_host: ?PanelHost = if (panels_configured) PanelHost.init(&surfaces, init, &generation.?, now(init.io)) catch |err| blk: {
         std.log.err("shell panels unavailable until resident restart: {t}", .{err});
         break :blk null;
     } else null;
@@ -101,7 +101,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     if (panels_configured and panel_host == null) generation.?.retireCallbacks();
     // libdbus can also be used by the existing bounded picker tray worker.
     if ((config.notifications or config.tray) and @import("dbus_c").dbus_threads_init_default() == 0) return error.DbusThreadsUnavailable;
-    var notifications: ?Notification = if (!config.notifications) null else try Notification.init(init.gpa, init.io, init.environ_map.get("XDG_STATE_HOME"), init.environ_map.get("HOME"), &ui_owner, if (generation) |g| g.notification_plan else null);
+    var notifications: ?Notification = if (!config.notifications) null else try Notification.init(init.gpa, init.io, init.environ_map.get("XDG_STATE_HOME"), init.environ_map.get("HOME"), &surfaces, if (generation) |g| g.notification_plan else null);
     defer if (notifications) |*service| {
         service.flush() catch |err| std.log.err("notification final flush failed: {s}", .{@errorName(err)});
         service.deinit();
@@ -174,7 +174,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         control.reject(error.PickerDisabled);
                     } else if (current != null) {
                         control.reply("ok\n");
-                    } else if (Picker.open(init, &ui_owner, config.tray, picker_directory, picker_layout)) |session| {
+                    } else if (Picker.open(init, &surfaces, config.tray, picker_directory, picker_layout)) |session| {
                         current = session;
                         control.reply("ok\n");
                     } else |err| control.reject(err);
@@ -211,8 +211,8 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         .tray = config.tray,
                         .tray_items = if (tray) |*service| service.count() else 0,
                         .video_users = 0, // Retained for resident/v1 clients.
-                        .native_ui_users = ui_owner.transient_leases,
-                        .panel_registry = ui_owner.panel_registry,
+                        .native_ui_users = surfaces.transientCount(),
+                        .panel_registry = surfaces.panel_registry,
                         .shell_panels = if (panel_host) |*host| host.count() else 0,
                         .shell_presentations = if (panel_host) |*host| host.presentations() else 0,
                         .shell_panel_state = if (!panels_configured) "disabled" else if (panel_host != null) "active" else "failed",
@@ -263,7 +263,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             };
             if (panel_summon) {
                 if (config.picker and current == null) {
-                    current = Picker.open(init, &ui_owner, config.tray, picker_directory, picker_layout) catch |err| blk: {
+                    current = Picker.open(init, &surfaces, config.tray, picker_directory, picker_layout) catch |err| blk: {
                         std.log.warn("panel picker request failed: {s}", .{@errorName(err)});
                         break :blk null;
                     };
@@ -274,7 +274,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 };
             }
         }
-        if (ui_owner.connection) |display| if (display.failed) {
+        if (surfaces.connection) |display| if (display.failed) {
             closePicker(&current, .dismiss);
             if (notifications) |*service| service.displayLost();
             retirePanels(&panel_host, &generation);
@@ -294,7 +294,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
-            .display = ui_owner.displayPollFd(),
+            .display = surfaces.displayPollFd(),
             .panel_clock = pollFd(if (panel_host) |*host| host.clockFd() else -1),
             .panel_desktop = pollFd(if (panel_host) |*host| host.desktopFd() else -1),
             .panel_menu = pollFd(if (panel_host) |*host| host.menuFd() else -1),
@@ -314,7 +314,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         notification_ready = notification_ready or fds.get(.notifications).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
-        ui_owner.readDisplay(fds.get(.display).revents) catch |err| {
+        surfaces.readDisplay(fds.get(.display).revents) catch |err| {
             std.log.warn("Wayland display failed: {s}", .{@errorName(err)});
             closePicker(&current, .dismiss);
             if (notifications) |*service| service.displayLost();

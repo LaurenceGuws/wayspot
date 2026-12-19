@@ -2,8 +2,8 @@
 //! command watch. One nonblocking seqpacket, no helper, poll timer or index.
 const std = @import("std");
 const linux = std.os.linux;
-const nav = @import("picker/navigator.zig");
-const abi = @import("shell_composition.zig");
+const nav = @import("../picker/navigator.zig");
+const abi = @import("composition.zig");
 const request = "{\"schema\":\"snowman-command/v1\",\"operation\":\"desktop_get\",\"mapped\":true,\"follow\":true}";
 const max_frame = 64 * 1024;
 const Peer = extern struct { pid: i32, uid: u32, gid: u32 };

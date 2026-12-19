@@ -3,8 +3,8 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const wattle_ui = @import("wattle_ui");
-const shell = @import("../shell_composition.zig");
-const admission = @import("../shell_admission.zig");
+const shell = @import("../shell/composition.zig");
+const admission = @import("../shell/admission.zig");
 const history = @import("history.zig");
 
 /// Logical notification extent, shared by admission and rendering.

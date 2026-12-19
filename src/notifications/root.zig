@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const UiOwner = @import("../ui/owner.zig");
+const ShellSurfaces = @import("../shell/surfaces.zig");
 const Stop = @import("../stop.zig");
 const Composition = @import("composition.zig").Plan;
 const Banner = @import("banner.zig").Banner;
@@ -99,17 +99,17 @@ const Ui = struct {
     state: UiState = .{},
     visible: ?Presentation = null,
 
-    fn clear(self: *Ui, ui_owner: *UiOwner, allocator: std.mem.Allocator) void {
-        self.banner.deinit(ui_owner);
+    fn clear(self: *Ui, surfaces: *ShellSurfaces, allocator: std.mem.Allocator) void {
+        self.banner.deinit(surfaces);
         if (self.visible) |*value| value.deinit(allocator);
         self.state = .{};
         self.visible = null;
     }
 
-    fn apply(self: *Ui, ui_owner: *UiOwner, allocator: std.mem.Allocator, io: std.Io, desired: Desired) !void {
+    fn apply(self: *Ui, surfaces: *ShellSurfaces, allocator: std.mem.Allocator, io: std.Io, desired: Desired) !void {
         switch (desired) {
             .hidden => |key| {
-                if (self.state.hide(key)) self.clear(ui_owner, allocator);
+                if (self.state.hide(key)) self.clear(surfaces, allocator);
             },
             .shown => |value| {
                 if (self.visible) |*prior| prior.deinit(allocator);
@@ -120,15 +120,20 @@ const Ui = struct {
                     nowMilliseconds(io),
                     value.timeout_ms,
                 );
-                if (!self.banner.exists()) try self.banner.init(ui_owner, allocator, io);
-                try self.banner.draw(allocator, &self.visible.?, if (self.composition) |*plan| plan else null);
+                const surface = surfaces.surface(.notification) orelse blk: {
+                    try surfaces.acquireTransient(.notification, allocator, io);
+                    errdefer surfaces.releaseTransient(.notification);
+                    break :blk try surfaces.createTransient(.notification, Banner.extent);
+                };
+                try self.banner.draw(surface, allocator, &self.visible.?, if (self.composition) |*plan| plan else null);
             },
         }
     }
 
-    fn bannerTurn(self: *Ui, allocator: std.mem.Allocator) !?Closed {
+    fn bannerTurn(self: *Ui, surfaces: *ShellSurfaces, allocator: std.mem.Allocator) !?Closed {
         const item = if (self.visible) |*value| value else return null;
-        if (try self.banner.turn(allocator, item, if (self.composition) |*plan| plan else null)) return self.state.close(.dismissed);
+        const surface = surfaces.surface(.notification) orelse return null;
+        if (try self.banner.turn(surface, allocator, item, if (self.composition) |*plan| plan else null)) return self.state.close(.dismissed);
         return null;
     }
 
@@ -256,7 +261,7 @@ test "only external connection failures retry" {
 /// owner at a stable address after first showing a banner (Wayland callbacks).
 pub const Service = struct {
     owner: Owner,
-    ui_owner: *UiOwner,
+    surfaces: *ShellSurfaces,
     dbus_owner: Dbus = .{},
     owns_history: bool = false,
     retry_at: u64 = 0,
@@ -265,11 +270,11 @@ pub const Service = struct {
     audio: Audio = .{},
 
     /// Creates the history directory owner, without claiming the bus or writer lease.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, home: ?[]const u8, ui_owner: *UiOwner, composition: ?Composition) !Service {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, home: ?[]const u8, surfaces: *ShellSurfaces, composition: ?Composition) !Service {
         return .{
             .ui = .{ .composition = composition },
             .owner = try Owner.init(allocator, io, state_home, home),
-            .ui_owner = ui_owner,
+            .surfaces = surfaces,
             .pending = .{ .allocator = allocator },
         };
     }
@@ -277,7 +282,7 @@ pub const Service = struct {
     /// Retires graphical, pending, bus and history resources; caller flushes first.
     pub fn deinit(self: *Service) void {
         self.audio.stop(self.owner.io);
-        self.ui.clear(self.ui_owner, self.owner.allocator);
+        self.ui.clear(self.surfaces, self.owner.allocator);
         self.pending.clear();
         self.dbus_owner.close();
         self.owner.deinit();
@@ -309,7 +314,7 @@ pub const Service = struct {
             std.debug.assert(retired);
         }
         self.pending.clear();
-        self.ui.clear(self.ui_owner, self.owner.allocator);
+        self.ui.clear(self.surfaces, self.owner.allocator);
         try self.flush();
     }
 
@@ -350,7 +355,7 @@ pub const Service = struct {
 
     /// Reports a presented banner on a live Wayland surface.
     pub fn visible(self: *const Service) bool {
-        return self.ui.banner.visibleNow();
+        return self.ui.banner.visibleNow(self.surfaces.surface(.notification));
     }
 
     fn advance(self: *Service) !bool {
@@ -359,7 +364,7 @@ pub const Service = struct {
         if (self.pending.take()) |desired| {
             // Only the newest admitted notification from this intake
             // turn plays. Never replay on repaint or history browsing.
-            self.ui.apply(self.ui_owner, self.owner.allocator, self.owner.io, desired) catch |err| self.bannerFailed(@errorName(err));
+            self.ui.apply(self.surfaces, self.owner.allocator, self.owner.io, desired) catch |err| self.bannerFailed(@errorName(err));
             switch (desired) {
                 .shown => |item| self.audio.play(self.owner.io, item.sound) catch |err| {
                     std.log.warn("notification sound unavailable: {s}", .{@errorName(err)});
@@ -373,8 +378,8 @@ pub const Service = struct {
     /// Expiry takes precedence over input. Sending NotificationClosed can
     /// also read D-Bus messages, so ask the caller to check intake before sleeping.
     pub fn bannerTurn(self: *Service, now: u64) !bool {
-        if (self.ui.banner.closed()) self.bannerFailed("LayerClosed");
-        const closed = self.ui.expired(now) orelse self.ui.bannerTurn(self.owner.allocator) catch |err| {
+        if (Banner.closed(self.surfaces.surface(.notification))) self.bannerFailed("LayerClosed");
+        const closed = self.ui.expired(now) orelse self.ui.bannerTurn(self.surfaces, self.owner.allocator) catch |err| {
             self.bannerFailed(@errorName(err));
             return false;
         };
@@ -401,13 +406,13 @@ pub const Service = struct {
 
     fn bannerFailed(self: *Service, reason: []const u8) void {
         std.log.err("notification banner failed: {s}", .{reason});
-        self.ui.banner.deinit(self.ui_owner);
+        self.ui.banner.deinit(self.surfaces);
     }
 
     fn complete(self: *Service, closed: Closed) !void {
         if (!self.owner.close(closed.key)) return;
         self.audio.stop(self.owner.io);
-        self.ui.clear(self.ui_owner, self.owner.allocator);
+        self.ui.clear(self.surfaces, self.owner.allocator);
         try self.dbus_owner.signalClosed(closed.key.id, closed.reason);
         try self.flush();
     }
@@ -591,8 +596,8 @@ fn reconnectWait(err: anyerror) ?i64 {
 pub fn run(allocator: std.mem.Allocator, io: std.Io, state_home: ?[]const u8, home: ?[]const u8, env: *std.process.Environ.Map) !void {
     const stop = try Stop.open();
     defer stop.close();
-    var ui_owner: UiOwner = .{ .env = env };
-    var service = try Service.init(allocator, io, state_home, home, &ui_owner, null);
+    var surfaces: ShellSurfaces = .{ .env = env };
+    var service = try Service.init(allocator, io, state_home, home, &surfaces, null);
     defer service.deinit();
     const result = serve(&service, stop.fd);
     // Preserve the original error if a final durability attempt also fails.
@@ -617,14 +622,14 @@ fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
         var fds = [_]std.posix.pollfd{
             .{ .fd = stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = try service.fd(), .events = std.posix.POLL.IN, .revents = 0 },
-            service.ui_owner.displayPollFd(),
+            service.surfaces.displayPollFd(),
         };
         const ready = try std.posix.poll(&fds, timeout);
         if (fds[0].revents != 0) {
             try Stop.consume(service.owner.io, stop_fd);
             return;
         }
-        service.ui_owner.readDisplay(fds[2].revents) catch |err| {
+        service.surfaces.readDisplay(fds[2].revents) catch |err| {
             std.log.warn("notification display failed: {s}", .{@errorName(err)});
             service.displayLost();
         };
@@ -637,7 +642,7 @@ fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
 
 test "a stale hidden generation cannot retire a newer presentation" {
     const allocator = std.testing.allocator;
-    var owner: UiOwner = .{};
+    var owner: ShellSurfaces = .{};
     const source = admission.testRequest(0, "newer");
     var ui: Ui = .{
         .state = .{ .key = .{ .id = 7, .generation = 2 }, .deadline = 100 },
@@ -659,7 +664,7 @@ test "a stale hidden generation cannot retire a newer presentation" {
 
 test "a new generation retains its expiry when banner initialization fails" {
     const allocator = std.testing.allocator;
-    var owner: UiOwner = .{}; // No display environment, by construction.
+    var owner: ShellSurfaces = .{}; // No display environment, by construction.
     const source = admission.testRequest(0, "replacement");
     var ui: Ui = .{
         .state = .{
@@ -674,8 +679,8 @@ test "a new generation retains its expiry when banner initialization fails" {
         error.WaylandDisplayEnvironment,
         ui.apply(&owner, allocator, std.testing.io, .{ .shown = value }),
     );
-    try std.testing.expect(!ui.banner.exists());
-    try std.testing.expectEqual(@as(u8, 0), owner.transient_leases);
+    try std.testing.expect(owner.surface(.notification) == null);
+    try std.testing.expectEqual(@as(u8, 0), owner.transientCount());
     try std.testing.expect(ui.expired(ui.state.deadline - 1) == null);
     const closed = ui.expired(ui.state.deadline) orelse return error.MissingExpiry;
     try std.testing.expectEqual(Key{ .id = 7, .generation = 2 }, closed.key);

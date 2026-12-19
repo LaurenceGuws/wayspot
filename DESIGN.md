@@ -516,8 +516,11 @@ If those answers are crisp, the implementation process can stay lightweight.
 Only an explicitly selected resident configuration admits Lua. The default
 picker invocation remains independent of shell configuration and discovers
 external facts fresh. A single generation owns bounded output templates and
-immutable role plans, while the resident owns capability effects and
-surface lifetimes. Zig component geometry is shared by hit testing and
+immutable role plans. The resident drives readiness and capability effects;
+`src/shell/` owns the shared Wattle display and the lifetime of its transient
+roles and per-output panels. The picker and banner borrow their own surfaces
+to paint and interpret input; a standalone invocation uses the same surface
+owner without loading Lua. Component geometry is shared by hit testing and
 painting. The optional interpreter exists only for panel callbacks; Lua never
 owns Wayland, a filesystem/process handle, notification intake, app discovery,
 launch, or clipboard. The event loop routes input only to the matching

@@ -2,8 +2,8 @@
 const std = @import("std");
 const render = @import("wattle_render");
 const wattle = @import("wattle_ui");
-const shell = @import("../shell_composition.zig");
-const admission = @import("../shell_admission.zig");
+const shell = @import("../shell/composition.zig");
+const admission = @import("../shell/admission.zig");
 const geometry = @import("geometry.zig");
 const default_source = @embedFile("picker.lua");
 

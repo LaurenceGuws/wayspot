@@ -1,39 +1,83 @@
-//! Main-thread Wayland display lifetime shared by transient graphical roles and panel registry.
+//! Shell ownership for one shared display, transient role slots and the panel registry.
+//! Wattle owns protocol objects; callers borrow only their role's surface.
 const std = @import("std");
 const Self = @This();
 const shm = @import("surface.zig");
 
-// One visible-session owner. Standalone and resident roles borrow the same
-// API; the resident retains no connection while all leases are cold.
+/// A transient shell role has at most one live occurrence.
+pub const Role = enum { picker, notification };
+const Transient = struct {
+    leased: bool = false,
+    surface: ?*shm.Surface = null,
+};
+
+// The resident retains no connection while every role is cold. A picker
+// can retire just its surface, keeping its display for the focus fence.
 env: ?*std.process.Environ.Map = null,
 connection: ?*shm.Display = null,
-transient_leases: u8 = 0,
+transient: std.enums.EnumArray(Role, Transient) = .initFill(.{}),
 panel_registry: bool = false,
 
-/// Two independent visible legacy leases; the panel registry has its own lease.
-pub fn acquireTransient(self: *Self, allocator: std.mem.Allocator, io: std.Io) !*shm.Display {
-    if (self.connection) |display| if (display.failed) return error.WaylandConnectionFailed;
-    if (self.transient_leases >= shm.max_legacy_roles) return error.TransientLeaseLimit;
-    const display = try self.ensureDisplay(allocator, io);
-    self.transient_leases += 1;
-    return display;
+/// Acquire the role's own slot before creating its surface.
+pub fn acquireTransient(self: *Self, role: Role, allocator: std.mem.Allocator, io: std.Io) !void {
+    const slot = self.transient.getPtr(role);
+    if (slot.leased) return error.TransientRoleAlreadyOwned;
+    try self.ensureDisplay(allocator, io);
+    slot.leased = true;
+}
+
+/// Count leases for the existing resident status interface.
+pub fn transientCount(self: *const Self) u8 {
+    return @as(u8, @intFromBool(self.transient.get(.picker).leased)) +
+        @intFromBool(self.transient.get(.notification).leased);
+}
+
+/// Borrow this role's surface until it retires.
+pub fn surface(self: *const Self, role: Role) ?*shm.Surface {
+    return self.transient.get(role).surface;
+}
+
+/// Create exactly one transient surface on its admitted display.
+pub fn createTransient(self: *Self, role: Role, extent: shm.Extent) !*shm.Surface {
+    const slot = self.transient.getPtr(role);
+    if (!slot.leased) return error.TransientRoleNotOwned;
+    if (slot.surface != null) return error.TransientSurfaceAlreadyOpen;
+    const layer: shm.Role = switch (role) {
+        .picker => .picker,
+        .notification => .notification,
+    };
+    const window = try shm.Surface.create(self.connection.?, layer, extent, null);
+    slot.surface = window;
+    return window;
+}
+
+/// Retire the role surface without releasing the display needed for a fence.
+pub fn retireTransient(self: *Self, role: Role) void {
+    const slot = self.transient.getPtr(role);
+    const window = slot.surface orelse return;
+    slot.surface = null;
+    window.destroy() catch |err| {
+        if (role == .picker) self.connection.?.failed = true;
+        std.log.warn("{s} surface retirement failed: {s}", .{ @tagName(role), @errorName(err) });
+    };
+    std.log.info("{s} surface retired", .{@tagName(role)});
 }
 
 /// Borrow the display under its one independent panel registry lease.
 pub fn acquirePanels(self: *Self, allocator: std.mem.Allocator, io: std.Io) !*shm.Display {
     if (self.panel_registry) return error.PanelRegistryAlreadyOwned;
-    const display = try self.ensureDisplay(allocator, io);
+    try self.ensureDisplay(allocator, io);
     self.panel_registry = true;
-    return display;
+    return self.connection.?;
 }
 
-fn ensureDisplay(self: *Self, allocator: std.mem.Allocator, io: std.Io) !*shm.Display {
+fn ensureDisplay(self: *Self, allocator: std.mem.Allocator, io: std.Io) !void {
     if (self.connection) |display| {
         if (display.failed) return error.WaylandConnectionFailed;
-        std.debug.assert(self.transient_leases > 0 or self.panel_registry);
-        return display;
+        std.debug.assert(self.transientCount() > 0 or self.panel_registry);
+        return;
     }
-    std.debug.assert(self.transient_leases == 0 and !self.panel_registry);
+    std.debug.assert(self.transientCount() == 0 and !self.panel_registry);
     const env = self.env orelse return error.WaylandDisplayEnvironment;
     const display = try shm.Display.open(allocator, env);
     errdefer display.destroy();
@@ -42,13 +86,15 @@ fn ensureDisplay(self: *Self, allocator: std.mem.Allocator, io: std.Io) !*shm.Di
     if (display.status() != .ready) return error.WaylandDisplayNotReady;
     self.connection = display;
     std.log.info("Wayland connection opened", .{});
-    return display;
 }
 
-/// Release one picker or notification lease; retire only when all leases are cold.
-pub fn releaseTransient(self: *Self) void {
-    std.debug.assert(self.connection != null and self.transient_leases > 0 and self.transient_leases <= shm.max_legacy_roles);
-    self.transient_leases -= 1;
+/// Retire this role and relinquish its lease without touching a sibling.
+pub fn releaseTransient(self: *Self, role: Role) void {
+    const slot = self.transient.getPtr(role);
+    if (!slot.leased) return;
+    std.debug.assert(self.connection != null);
+    self.retireTransient(role);
+    slot.leased = false;
     self.retireIdle();
 }
 
@@ -60,7 +106,7 @@ pub fn releasePanels(self: *Self) void {
 }
 
 fn retireIdle(self: *Self) void {
-    if (self.transient_leases != 0 or self.panel_registry) return;
+    if (self.transientCount() != 0 or self.panel_registry) return;
     const display = self.connection.?;
     self.connection = null;
     display.destroy();
@@ -129,4 +175,15 @@ pub fn readDisplay(self: *Self, events: i16) !void {
         return error.WaylandConnectionFailed;
     }
     try display.advance(events);
+}
+
+test "failed role admission leaves both shell slots cold" {
+    const t = std.testing;
+    var owner: Self = .{};
+    try t.expectError(error.TransientRoleNotOwned, owner.createTransient(.picker, .{ .width = 1, .height = 1 }));
+    try t.expectError(error.WaylandDisplayEnvironment, owner.acquireTransient(.notification, t.allocator, t.io));
+    owner.releaseTransient(.notification);
+    try t.expect(owner.connection == null);
+    try t.expectEqual(0, owner.transientCount());
+    try t.expect(owner.surface(.picker) == null and owner.surface(.notification) == null);
 }

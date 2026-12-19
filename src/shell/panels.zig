@@ -1,25 +1,25 @@
 const std = @import("std");
-const shm = @import("ui/surface.zig");
-const UiOwner = @import("ui/owner.zig");
+const shm = @import("surface.zig");
+const ShellSurfaces = @import("surfaces.zig");
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
-const clock = @import("picker/clock.zig");
+const clock = @import("../picker/clock.zig");
 const time = @import("time_c");
 const linux = std.os.linux;
-const shell_abi = @import("shell_composition.zig");
+const shell_abi = @import("composition.zig");
 const Node = shell_abi.Node;
-const admission = @import("shell_admission.zig");
-const Generation = @import("shell_generation.zig").Generation;
-const Composition = @import("shell_generation.zig").Composition;
-const Properties = @import("shell_generation.zig").Properties;
-const desktop = @import("shell_desktop.zig");
-const navigator = @import("picker/navigator.zig");
-const tray = @import("tray/host.zig");
-const tray_icon = @import("tray/icon.zig");
-const tray_watcher = @import("tray/watcher.zig");
-const tray_menu = @import("tray/menu.zig");
-const MenuViewport = @import("tray/viewport.zig").Viewport;
-const Feed = @import("tray/feed.zig").Feed;
+const admission = @import("admission.zig");
+const Generation = @import("generation.zig").Generation;
+const Composition = @import("generation.zig").Composition;
+const Properties = @import("generation.zig").Properties;
+const desktop = @import("desktop.zig");
+const navigator = @import("../picker/navigator.zig");
+const tray = @import("../tray/host.zig");
+const tray_icon = @import("../tray/icon.zig");
+const tray_watcher = @import("../tray/watcher.zig");
+const tray_menu = @import("../tray/menu.zig");
+const MenuViewport = @import("../tray/viewport.zig").Viewport;
+const Feed = @import("../tray/feed.zig").Feed;
 // Zig geometry is the sole source used for both painting and hit testing.
 // Each allocated child fits entirely inside its parent; no overlapping siblings.
 
@@ -665,7 +665,7 @@ const Panels = struct {
 
 /// The actual resident owns the poll loop and dispatches the typed summon effect.
 pub const Host = struct {
-    owner: *UiOwner,
+    owner: *ShellSurfaces,
     display: *shm.Display,
     panels: Panels,
     bindings: Bindings,
@@ -675,7 +675,7 @@ pub const Host = struct {
     workspace_enabled: bool = false,
 
     /// Acquire the panel registry lease on the resident's shared display.
-    pub fn init(owner: *UiOwner, process: std.process.Init, generation: *const Generation, now: u64) !Host {
+    pub fn init(owner: *ShellSurfaces, process: std.process.Init, generation: *const Generation, now: u64) !Host {
         const properties = try Properties.init(generation.properties);
         var self: Host = .{
             .owner = owner,

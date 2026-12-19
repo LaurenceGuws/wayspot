@@ -1,12 +1,12 @@
 //! One admitted generation; compiled plans are values, Lua survives only for actual callbacks.
 const std = @import("std");
-const abi = @import("shell_composition.zig");
-const admission = @import("shell_admission.zig");
+const abi = @import("composition.zig");
+const admission = @import("admission.zig");
 const render = @import("wattle_render");
-const shm = @import("ui/surface.zig");
-const picker = @import("picker/composition.zig");
-const PickerLayout = @import("picker/geometry.zig").Layout;
-const NotificationPlan = @import("notifications/composition.zig").Plan;
+const shm = @import("surface.zig");
+const picker = @import("../picker/composition.zig");
+const PickerLayout = @import("../picker/geometry.zig").Layout;
+const NotificationPlan = @import("../notifications/composition.zig").Plan;
 
 /// Per-output instance of the admitted presentation and callback counters.
 pub const Composition = struct {
@@ -134,7 +134,7 @@ pub const Generation = struct {
     pub fn load(init: std.process.Init, path: []const u8) !Generation {
         const storage = try init.gpa.alloc(u8, 65537);
         defer init.gpa.free(storage);
-        const code = try @import("config_file.zig").read(init.io, path, storage);
+        const code = try @import("../config_file.zig").read(init.io, path, storage);
         return fromSource(init.gpa, code);
     }
 
@@ -167,7 +167,7 @@ pub const Generation = struct {
                         abi.window_focus_action => window_limit = @max(window_limit, n.record_slot),
                         abi.workspace_focus_action => workspace_limit = @max(workspace_limit, n.record_slot),
                         abi.tray_activate_action => {
-                            if (n.record_slot > @import("tray/watcher.zig").max_items or n.fitsText()) return error.InvalidRecordItem;
+                            if (n.record_slot > @import("../tray/watcher.zig").max_items or n.fitsText()) return error.InvalidRecordItem;
                             tray_limit = @max(tray_limit, n.record_slot);
                         },
                         else => return error.InvalidRecordItem,
@@ -221,7 +221,7 @@ pub const Generation = struct {
 };
 
 test "unified static plans share one admission and retire interpreter" {
-    const source = "local picker=(function() " ++ @embedFile("picker/picker.lua") ++ " end)()\nlocal notification=(function() " ++ @embedFile("notifications/notification.lua") ++ " end)()\nreturn Shell{picker=picker,notification=notification,panels={}}";
+    const source = "local picker=(function() " ++ @embedFile("../picker/picker.lua") ++ " end)()\nlocal notification=(function() " ++ @embedFile("../notifications/notification.lua") ++ " end)()\nreturn Shell{picker=picker,notification=notification,panels={}}";
     var g = try Generation.fromSource(std.testing.allocator, source);
     defer g.close();
     try std.testing.expect(g.picker_plan != null and g.notification_plan != null and g.panels.len == 0 and g.lua == null and g.liveBytes() == 0);
@@ -259,7 +259,7 @@ test "shipped example admits all three roles with no retained interpreter" {
 }
 
 test "retiring failed panels releases callbacks without invalidating compiled plans" {
-    const source = "local picker=(function() " ++ @embedFile("picker/picker.lua") ++ " end)()\nreturn Shell{picker=picker,panels={Panel{id=1,width=200,height=40,padding=0,gap=0,color=0,children={Button{id=2,width=100,height=30,color=0,text='Count',on_click=function(n)return {text=tostring(n),color=0} end}}}}}";
+    const source = "local picker=(function() " ++ @embedFile("../picker/picker.lua") ++ " end)()\nreturn Shell{picker=picker,panels={Panel{id=1,width=200,height=40,padding=0,gap=0,color=0,children={Button{id=2,width=100,height=30,color=0,text='Count',on_click=function(n)return {text=tostring(n),color=0} end}}}}}";
     var generation = try Generation.fromSource(std.testing.allocator, source);
     defer generation.close();
     try std.testing.expect(generation.liveBytes() != 0);

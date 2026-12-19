@@ -4,8 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const render = @import("wattle_render");
 const wattle_ui = @import("wattle_ui");
-const UiOwner = @import("../ui/owner.zig");
-const shm = @import("../ui/surface.zig");
+const ShellSurfaces = @import("../shell/surfaces.zig");
+const shm = @import("../shell/surface.zig");
 
 const composition = @import("composition.zig");
 const history = @import("history.zig");
@@ -16,11 +16,12 @@ const banner_width = 420;
 const banner_height = 120;
 const banner_font_size = 16;
 
-/// Retains the surface and the identity of its last presented frame.
+/// Draws into a shell-owned surface and remembers the last presented frame.
 pub const Banner = struct {
-    wayland_display: ?*shm.Display = null,
-    wayland_surface: ?*shm.Surface = null,
     presented: ?Key = null,
+
+    /// Fixed logical extent of the existing notification presentation.
+    pub const extent: shm.Extent = .{ .width = banner_width, .height = banner_height };
 
     const PaintContext = struct {
         allocator: std.mem.Allocator,
@@ -28,54 +29,32 @@ pub const Banner = struct {
         plan: ?*const composition.Plan = null,
     };
 
-    /// Acquire a Wayland display and create the layer surface.
-    pub fn init(banner: *Banner, ui_owner: *UiOwner, allocator: std.mem.Allocator, io: std.Io) !void {
-        std.debug.assert(banner.wayland_display == null and banner.wayland_surface == null);
-        errdefer banner.deinit(ui_owner);
-        banner.wayland_display = try ui_owner.acquireTransient(allocator, io);
-        banner.wayland_surface = try shm.Surface.create(
-            banner.wayland_display.?,
-            .notification,
-            .{ .width = banner_width, .height = banner_height },
-            null,
-        );
-    }
-
-    /// Retire the surface before releasing its display lease.
-    pub fn deinit(banner: *Banner, ui_owner: *UiOwner) void {
-        if (banner.wayland_surface) |surface| {
-            surface.destroy() catch |err| std.log.warn("notification surface retirement failed: {s}", .{@errorName(err)});
-            std.log.info("notification surface retired", .{});
-        }
-        if (banner.wayland_display != null) ui_owner.releaseTransient();
+    /// Release the shell slot and forget the last presentation.
+    pub fn deinit(banner: *Banner, surfaces: *ShellSurfaces) void {
+        surfaces.releaseTransient(.notification);
         banner.* = .{};
     }
 
-    /// Whether a surface has been allocated.
-    pub fn exists(banner: *const Banner) bool {
-        return banner.wayland_surface != null;
-    }
-
     /// Whether a frame has been presented on a live surface.
-    pub fn visibleNow(banner: *const Banner) bool {
-        return banner.presented != null and banner.wayland_surface != null and !banner.closed();
+    pub fn visibleNow(banner: *const Banner, surface: ?*shm.Surface) bool {
+        return banner.presented != null and surface != null and !closed(surface);
     }
 
     /// Whether the compositor has retired the layer.
-    pub fn closed(banner: *const Banner) bool {
-        return if (banner.wayland_surface) |surface| surface.closed() or surface.display.failed else false;
+    pub fn closed(surface: ?*shm.Surface) bool {
+        const window = surface orelse return false;
+        return window.closed() or window.display.failed;
     }
 
     /// Invalidate layout and try to draw the newest presentation.
-    pub fn draw(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
-        banner.wayland_surface.?.invalidate();
-        try banner.drawSurface(allocator, item, plan);
+    pub fn draw(banner: *Banner, surface: *shm.Surface, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
+        surface.invalidate();
+        try banner.drawSurface(surface, allocator, item, plan);
     }
 
     /// Consume input for this layer. A click can dismiss only the submitted generation.
-    pub fn turn(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !bool {
-        const surface = banner.wayland_surface orelse return false;
-        if (banner.closed()) return error.BannerClosed;
+    pub fn turn(banner: *Banner, surface: *shm.Surface, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !bool {
+        if (closed(surface)) return error.BannerClosed;
         while (try surface.nextEvent()) |event| {
             switch (event) {
                 .button => |button| {
@@ -86,12 +65,11 @@ pub const Banner = struct {
                 else => {},
             }
         }
-        try banner.drawSurface(allocator, item, plan);
+        try banner.drawSurface(surface, allocator, item, plan);
         return false;
     }
 
-    fn drawSurface(banner: *Banner, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
-        const surface = banner.wayland_surface orelse return;
+    fn drawSurface(banner: *Banner, surface: *shm.Surface, allocator: std.mem.Allocator, item: *const Presentation, plan: ?*const composition.Plan) !void {
         const result = try surface.draw(
             PaintContext{ .allocator = allocator, .item = item, .plan = plan },
             paintBanner,
