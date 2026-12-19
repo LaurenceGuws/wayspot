@@ -227,8 +227,10 @@ The bar uses three resident modules:
 - Launcher results and window chips ask `wayspot.apps.icon(row)` for installed
   PNGs. Window icons match the advertised app ID to its exact desktop entry,
   never its title. The background cache accepts that entry's theme name or
-  absolute PNG path, and reduces large artwork to thumbnails. Lua draws a
-  generic glyph when a PNG is absent. Set
+  absolute PNG path. Before building a thumbnail it trims fully transparent
+  outer pixels, keeps the artwork's aspect ratio, and leaves the Lua layout
+  slot unchanged. Tray icons keep their supplied canvas. Lua draws a
+  generic glyph when no visible PNG is available. Set
   `icon_theme = "Nordzy-dark"` in the resident config to search that installed
   XDG theme before hicolor; SVG-only entries still use Lua's fallback.
 

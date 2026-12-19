@@ -156,23 +156,33 @@ pub const Cache = struct {
     fn loadThumbnail(self: *const Cache, hint: []const u8) !?Thumbnail {
         var decoded = (try self.source.loadDesktop(std.heap.page_allocator, hint, icon_size)) orelse return null;
         defer decoded.deinit();
-        const largest = @max(decoded.width, decoded.height);
-        if (largest <= thumbnail_side) return .{
-            .width = decoded.width,
-            .height = decoded.height,
-            .pixels = try std.heap.page_allocator.dupe(u8, decoded.pixels),
-        };
-        const width = @max(1, (decoded.width * thumbnail_side + largest / 2) / largest);
-        const height = @max(1, (decoded.height * thumbnail_side + largest / 2) / largest);
-        const pixels = try std.heap.page_allocator.alloc(u8, @as(usize, width) * height * 4);
-        downsample(decoded.pixels, decoded.width, decoded.height, pixels, width, height);
-        return .{ .width = width, .height = height, .pixels = pixels };
+        const bounds = decoded.alphaBounds() orelse return null;
+        const stride = @as(usize, decoded.width) * 4;
+        const offset = bounds.y * stride + @as(usize, bounds.x) * 4;
+        return try makeThumbnail(decoded.pixels[offset..], stride, bounds.width, bounds.height);
     }
 };
 
+fn makeThumbnail(input: []const u8, stride: usize, iw: u32, ih: u32) !Thumbnail {
+    const allocator = std.heap.page_allocator;
+    const largest = @max(iw, ih);
+    const width = if (largest <= thumbnail_side) iw else @max(1, (iw * thumbnail_side + largest / 2) / largest);
+    const height = if (largest <= thumbnail_side) ih else @max(1, (ih * thumbnail_side + largest / 2) / largest);
+    const row_bytes = @as(usize, width) * 4;
+    const pixels = try allocator.alloc(u8, row_bytes * height);
+    if (largest > thumbnail_side) {
+        downsample(input, stride, iw, ih, pixels, width, height);
+    } else if (stride == row_bytes) {
+        @memcpy(pixels, input[0..pixels.len]);
+    } else {
+        for (0..height) |y| @memcpy(pixels[y * row_bytes ..][0..row_bytes], input[y * stride ..][0..row_bytes]);
+    }
+    return .{ .width = width, .height = height, .pixels = pixels };
+}
+
 // Average each source box in premultiplied alpha, then store straight RGBA.
 // Otherwise invisible RGB around the source border leaks into small icons.
-fn downsample(input: []const u8, iw: u32, ih: u32, output: []u8, ow: u32, oh: u32) void {
+fn downsample(input: []const u8, stride: usize, iw: u32, ih: u32, output: []u8, ow: u32, oh: u32) void {
     for (0..oh) |y| {
         const top = y * ih / oh;
         const bottom = (y + 1) * ih / oh;
@@ -182,7 +192,7 @@ fn downsample(input: []const u8, iw: u32, ih: u32, output: []u8, ow: u32, oh: u3
             var alpha: u64 = 0;
             var rgb: [3]u64 = @splat(0);
             for (top..bottom) |sy| for (left..right) |sx| {
-                const pixel = input[(sy * iw + sx) * 4 ..][0..4];
+                const pixel = input[sy * stride + sx * 4 ..][0..4];
                 alpha += pixel[3];
                 inline for (0..3) |channel| rgb[channel] += @as(u64, pixel[channel]) * pixel[3];
             };
@@ -197,8 +207,29 @@ fn downsample(input: []const u8, iw: u32, ih: u32, output: []u8, ow: u32, oh: u3
 test "thumbnail averaging does not bleed transparent color into opaque pixels" {
     const source = [_]u8{ 255, 0, 0, 0, 0, 100, 200, 255, 255, 0, 0, 0, 0, 100, 200, 255 };
     var result: [4]u8 = undefined;
-    downsample(&source, 2, 2, &result, 1, 1);
+    downsample(&source, 8, 2, 2, &result, 1, 1);
     try std.testing.expectEqualSlices(u8, &.{ 0, 100, 200, 128 }, &result);
+}
+
+test "thumbnail preserves cropped rows and their aspect ratio before resampling" {
+    const t = std.testing;
+    const padded = [_]u8{ 1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 1, 0, 0, 0, 0 };
+    const small = try makeThumbnail(&padded, 8, 1, 2);
+    defer small.deinit();
+    try t.expectEqual(1, small.width);
+    try t.expectEqual(2, small.height);
+    try t.expectEqualSlices(u8, &.{ 1, 2, 3, 255, 4, 5, 6, 1 }, small.pixels);
+
+    const pixel = [4]u8{ 20, 30, 40, 255 };
+    var large: [100 * 50 * 4]u8 = @splat(0);
+    for (0..50) |y| {
+        for (4..84) |x| large[(y * 100 + x) * 4 ..][0..4].* = pixel;
+    }
+    const reduced = try makeThumbnail(large[16..], 100 * 4, 80, 50);
+    defer reduced.deinit();
+    try t.expectEqual(48, reduced.width);
+    try t.expectEqual(30, reduced.height);
+    for (0..48 * 30) |i| try t.expectEqualSlices(u8, &pixel, reduced.pixels[i * 4 ..][0..4]);
 }
 
 test "cache publishes one borrowed PNG and remembers misses without retargeting" {
