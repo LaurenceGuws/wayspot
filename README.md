@@ -157,6 +157,10 @@ It imports built-in modules by the capability they expose:
 
 - `wattle.layer` declares the surface.
 - `wattle.layout` supplies rows and columns.
+  `layout.rows { height, row_height, gap, children = function(capacity) ... end }`
+  places a bounded list of equal-height rows. The callback returns up to
+  `capacity` authored children. Gaps are not clickable; wrap the list to add
+  padding. The clipboard example uses this for its history list.
 - `wattle.text` and `wattle.button` construct the visible content.
   Rows, columns, buttons and text accept `padding = 8` or named sides like
   `padding = { left = 12, right = 12 }` (omitted sides are zero). Padding is

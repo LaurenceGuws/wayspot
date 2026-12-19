@@ -31,6 +31,7 @@ local function stack(spec, vertical)
     return node
 end
 
+local row_geometry
 local input, extent, output_list, needs_snowman, needs_notifications, needs_tray, focus_allowed, tray_allowed
 
 local function list(name)
@@ -214,6 +215,15 @@ local modules = {
     ["wattle.layout"] = {
         row = function(spec) return stack(spec, false) end,
         column = function(spec) return stack(spec, true) end,
+        rows = function(spec)
+            local node = box(spec)
+            local gap = spec.gap or 0
+            local count = assert(row_geometry(spec.height, spec.row_height, gap, 0), "invalid row geometry")
+            assert(spec.padding == nil and (not spec.style or spec.style.padding == nil), "rows take no padding; wrap the list")
+            node.rows = { children = spec.children(count), height = spec.row_height, gap = gap }
+            assert(type(node.rows.children) == "table" and #node.rows.children <= count, "too many rows")
+            return node
+        end,
     },
     ["wattle.text"] = {
         new = function(spec)
@@ -329,6 +339,13 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         resolve(node.child, inner_x + (inner_w - child_width) // 2, inner_y + (inner_h - child_height) // 2,
                 inner_w, inner_h, frame, depth + 1, font, color)
     end
+    if node.rows then
+        for i, row in ipairs(node.rows.children) do
+            local count, top, span = row_geometry(inner_h, node.rows.height, node.rows.gap, i)
+            assert(count, "row exceeds list bounds")
+            resolve(row, inner_x, inner_y + top, inner_w, span, frame, depth + 1, font, color)
+        end
+    end
     if node.children then
         local axis = node.vertical and "height" or "width"
         local weights, siblings = 0, 0
@@ -423,6 +440,7 @@ end
 -- Retained by the host, never installed in either global environment.
 return function(config)
     if config == 0 then return environment() end
+    if type(config) == "function" then row_geometry = config; return end
     if config == 1 then
         return function(compile, provider)
             local cache, loading = {}, {}

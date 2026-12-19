@@ -2,6 +2,7 @@
 const std = @import("std");
 const Lua = @import("lua_mod");
 const Render = @import("wattle_render");
+const RowLayout = @import("wattle_ui").RowLayout;
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
 const TrayFeed = @import("tray/feed.zig").Feed;
@@ -378,6 +379,22 @@ pub const Frame = struct {
     }
 };
 
+// No trailing gap is required after the last painted row. Wattle supplies
+// the same slot capacity and paint rectangle, whether or not the list fills it.
+fn rowGeometry(args: [4]i64) ?[3]i64 {
+    const height = std.math.cast(u16, args[0]) orelse return null;
+    const row_height = std.math.cast(u16, args[1]) orelse return null;
+    const gap = std.math.cast(u16, args[2]) orelse return null;
+    if (height > 8192 or row_height == 0 or row_height > 8192 or gap > 8192) return null;
+    const pitch = row_height + gap;
+    const complete = (@as(u32, height) + gap) / pitch * pitch;
+    const rows = RowLayout.init(.{ .x = 0, .y = 0, .width = 1, .height = complete }, pitch, gap) catch return null;
+    const index = std.math.cast(usize, args[3]) orelse return null;
+    if (index == 0) return .{ @intCast(rows.count()), 0, 0 };
+    const row = rows.row(index - 1) orelse return null;
+    return .{ @intCast(rows.count()), row.y, row.height };
+}
+
 /// Private interpreter and bootstrap, owned by one resident.
 pub const Runtime = struct {
     vm: Lua,
@@ -397,6 +414,9 @@ pub const Runtime = struct {
         self.modules = .{};
         self.bootstrap = try self.vm.retain(try self.vm.run(@embedFile("shell.lua")));
         self.install_imports = try self.vm.retain(try self.vm.call(self.bootstrap, 1, 100_000));
+        // zig-audit: acknowledge discard
+        // reason: The trusted bootstrap only retains the private geometry function.
+        _ = try self.vm.callWithIntegerFunction(self.bootstrap, 4, 3, rowGeometry);
         self.vm.discardResult();
     }
 

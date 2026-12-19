@@ -1365,6 +1365,23 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
         const frame = try Shell.render(&vm, layer, state);
         try t.expect(frame.clipboard_preview != null);
     }
+    // Two complete 42px rows fit at 150px, but not one pixel earlier.
+    // The header gap and the gap between rows are not part of painted hits.
+    for ([_]u32{ 149, 150 }, [_]usize{ 1, 2 }) |height, expected| {
+        state.height = height;
+        const frame = try Shell.render(&vm, layer, state);
+        try t.expectEqual(@as(?u64, 106), frame.clipboard_preview);
+        var visible: usize = 0;
+        for (frame.nodes[0..frame.count]) |node| {
+            const action = node.action orelse continue;
+            if (action != .clipboard_restore or node.x != 12) continue;
+            try t.expectEqual(50 + @as(u32, @intCast(visible)) * 46, node.y);
+            try t.expectEqual(@as(u32, 42), node.height);
+            try t.expectEqual(107 - @as(u64, @intCast(expected - visible)), action.clipboard_restore);
+            visible += 1;
+        }
+        try t.expectEqual(expected, visible);
+    }
     state.height = 190;
     const short = try Shell.render(&vm, layer, state);
     try t.expectEqual(@as(?u64, 106), short.clipboard_preview);

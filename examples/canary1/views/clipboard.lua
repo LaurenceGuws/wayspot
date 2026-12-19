@@ -216,20 +216,28 @@ return function()
             })[status]
             if #entries == 0 and not header then header = "Clipboard history is empty" end
             local refused = status == "edit_refused" or status == "refused"
-            local rows = {
-                text.new {
-                    height = title_height, style = style.title, text = header or "Clipboard history",
-                    fill = refused and palette.warning or nil, color = refused and palette.warning_text or nil,
-                },
+            local heading = text.new {
+                height = title_height, style = style.title, text = header or "Clipboard history",
+                fill = refused and palette.warning or nil, color = refused and palette.warning_text or nil,
             }
-            capacity = math.min(#entries, math.max(0, (inner_h - title_height) // (row_height + space.rows)))
-            -- Fit a window around the chosen entry; geometry never picks a new clip.
-            local first = math.max(1, selected - capacity + 1)
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
                 or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"
-            for i = first, first + capacity - 1 do
-                rows[#rows + 1] = history_row(entries[i], i == selected, interactive)
-            end
+            local list_height = inner_h - title_height - space.rows
+            capacity = 0
+            local rows = list_height > 0 and layout.rows {
+                height = list_height,
+                row_height = row_height, gap = space.rows,
+                children = function(slots)
+                    capacity = math.min(#entries, slots)
+                    -- Fit the selected entry without letting geometry pick a new clip.
+                    local first = math.max(1, selected - capacity + 1)
+                    local visible = {}
+                    for i = first, first + capacity - 1 do
+                        visible[#visible + 1] = history_row(entries[i], i == selected, interactive)
+                    end
+                    return visible
+                end,
+            } or nil
             local right_width = inner_w - list_width - space.pane_gap
             local entry = capacity > 0 and entries[selected] or nil
             local actions = entry and interactive and inner_h >= 154 and right_width >= 150
@@ -237,7 +245,7 @@ return function()
             if actions then right[2] = history_actions(entry, right_width) end
             return layout.row {
                 width = width, height = height, style = style.surface, gap = space.pane_gap, children = {
-                    layout.column { width = list_width, gap = space.rows, children = rows },
+                    layout.column { width = list_width, gap = space.rows, children = { heading, rows } },
                     layout.column { grow = 1, gap = space.gap, children = right },
                 },
             }
