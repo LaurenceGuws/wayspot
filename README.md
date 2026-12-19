@@ -1,12 +1,6 @@
 # Wayspot
 
-Small desktop services for Wayland, written in Zig. Wayspot discovers and
-launches applications from XDG desktop entries, serves notifications and
-tray registration over D-Bus, renders wallpapers, and can keep clipboard
-history.
-
-There is no graphical picker, notification banner, clipboard browser, or
-Lua window command in this version. Running `wayspot` by itself shows help.
+Your wayland swiss army knife.
 
 ## Build
 
