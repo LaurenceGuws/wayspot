@@ -1298,3 +1298,89 @@ test "Lua style tables cannot smuggle layout or actions" {
     );
     try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 50, .height = 32 }));
 }
+
+test "growing siblings divide leftover pixels and preserve exact paired hit geometry" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layout = require("wattle.layout")
+        \\local button = require("wattle.button")
+        \\local clipboard = require("wayspot.clipboard")
+        \\return {layer={view=function() return layout.row {padding=2,gap=3,children={
+        \\    button.new {width=20,text="fixed",action=clipboard.restore({handle=1})},
+        \\    button.new {grow=1,text="a",overflow="ellipsis",action=clipboard.restore({handle=2})},
+        \\    button.new {grow=2,text="b",action=clipboard.restore({handle=3})},
+        \\}} end}}
+    );
+    const frame = try Shell.render(&vm, config.layer.?, .{ .width = 100, .height = 30 });
+    try t.expectEqual(3, frame.count);
+    try t.expectEqual(@as([3]u32, .{ 20, 23, 47 }), .{ frame.nodes[0].width, frame.nodes[1].width, frame.nodes[2].width });
+    try t.expectEqual(@as([3]u32, .{ 2, 25, 51 }), .{ frame.nodes[0].x, frame.nodes[1].x, frame.nodes[2].x });
+    try t.expectEqual(@as(u64, 2), frame.nodes[1].action.?.clipboard_restore);
+    try t.expect(frame.nodes[1].overflow == .ellipsis);
+    try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 31, .height = 30 }));
+}
+
+test "real clipboard view keeps selection across a smaller viewport and a new page" {
+    const t = std.testing;
+    const List = @import("clipboard/list.zig");
+    const Preview = @import("clipboard/preview.zig");
+    const io = t.io;
+    var files = t.tmpDir(.{});
+    defer files.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    try files.dir.writeFile(io, .{ .sub_path = "clipboard.lua", .data = @embedFile("clipboard-canary.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "theme.lua", .data = @embedFile("clipboard-theme.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "test.lua", .data = "return {layer=require('clipboard')()}" });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try files.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(arena.allocator(), &.{ root, "test.lua" });
+    const config = try readProfile(io, arena.allocator(), &vm, path);
+    var entries: [8]List.Entry = undefined;
+    for (&entries, 0..) |*entry, i| entry.* = .{
+        .key = .{ .id = @intCast(i + 1), .token = @splat(@intCast(i)), .pinned = false },
+        .created = 1,
+        .bytes = 3,
+        .image = false,
+    };
+    var state: Shell.ViewState = .{
+        .width = 684,
+        .height = 426,
+        .transient = true,
+        .clipboard = .{ .status = .ready, .base = 100, .time_seconds = 2, .entries = &entries },
+    };
+    const layer = config.layer.?;
+    try t.expectEqual(@as(?u64, 100), (try Shell.render(&vm, layer, state)).clipboard_preview);
+    for (0..6) |_| {
+        try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Down" })) == .redraw);
+        const frame = try Shell.render(&vm, layer, state);
+        try t.expect(frame.clipboard_preview != null);
+    }
+    state.height = 190;
+    const short = try Shell.render(&vm, layer, state);
+    try t.expectEqual(@as(?u64, 106), short.clipboard_preview);
+    var hit = false;
+    for (short.nodes[0..short.count]) |node| {
+        const action = node.action orelse continue;
+        if (action == .clipboard_restore and action.clipboard_restore == 106) hit = true;
+    }
+    try t.expect(hit);
+    state.height = 80;
+    try t.expectEqual(@as(?u64, null), (try Shell.render(&vm, layer, state)).clipboard_preview);
+    try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })) == .none);
+    state.height = 426;
+    try t.expectEqual(@as(?u64, 106), (try Shell.render(&vm, layer, state)).clipboard_preview);
+    const chosen = try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" });
+    try t.expectEqual(@as(u64, 106), chosen.activate.clipboard_restore);
+    state.clipboard.?.base = 108;
+    state.clipboard.?.preferred = 2;
+    const preview: Preview.Result = .{ .handle = 110, .text = null };
+    state.clipboard.?.preview = &preview;
+    try t.expectEqual(@as(?u64, 110), (try Shell.render(&vm, layer, state)).clipboard_preview);
+}

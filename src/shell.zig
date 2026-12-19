@@ -197,6 +197,9 @@ pub const Action = union(enum) {
 /// The shell's two font roles. Renderers own their actual painter instances.
 pub const Font = enum { ui, monospace };
 
+/// Maximum UTF-8 bytes for one authored caption before presentation overflow.
+pub const text_capacity = 128;
+
 /// One copied rectangle with optional paint, text, and click action.
 pub const Node = struct {
     x: u32 = 0,
@@ -211,8 +214,9 @@ pub const Node = struct {
     hover: ?u32 = null,
     color: u32 = 0xffffff,
     text_align: enum { left, center, right } = .center,
+    overflow: enum { clip, ellipsis } = .clip,
     font: Font = .ui,
-    bytes: [128]u8 = undefined,
+    bytes: [text_capacity]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
     image: ?union(enum) { tray: u32, app: u32 } = null,
@@ -309,6 +313,8 @@ pub const Frame = struct {
                     node.padding = inset;
                 } else if (eq(key, "font")) {
                     node.font = std.meta.stringToEnum(Font, entry.value.string() orelse return error.ExpectedString) orelse return error.ViewFont;
+                } else if (eq(key, "overflow")) {
+                    node.overflow = std.meta.stringToEnum(@FieldType(Node, "overflow"), entry.value.string() orelse return error.ExpectedString) orelse return error.TextOverflow;
                 } else if (eq(key, "text_align")) {
                     const alignment = entry.value.string() orelse return error.ExpectedString;
                     node.text_align = std.meta.stringToEnum(@FieldType(Node, "text_align"), alignment) orelse return error.TextAlignment;

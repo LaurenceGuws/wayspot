@@ -6,7 +6,7 @@ local function copy(from)
 end
 
 -- Styles are just reusable values. Geometry and actions are authored on the box.
-local style_fields = { "padding", "text_align", "font", "color", "fill", "hover", "radius", "corner_style" }
+local style_fields = { "padding", "text_align", "font", "color", "fill", "hover", "radius", "corner_style", "overflow" }
 local allowed_style = {}
 for _, field in ipairs(style_fields) do allowed_style[field] = true end
 
@@ -16,7 +16,7 @@ local function box(spec)
         assert(type(style) == "table", "expected a style table")
         for key in pairs(style) do assert(allowed_style[key], "unknown style field") end
     end
-    local node = { width = spec.width, height = spec.height, text = spec.text, action = spec.action }
+    local node = { width = spec.width, height = spec.height, grow = spec.grow, text = spec.text, action = spec.action }
     for _, field in ipairs(style_fields) do
         local value = spec[field]
         if value == nil and style then value = style[field] end
@@ -309,7 +309,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset,
-            text = node.text, text_align = node.text_align, font = font, fill = node.fill, color = color,
+            text = node.text, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, color = color,
             hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image,
         }
     end
@@ -321,9 +321,43 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
                 inner_w, inner_h, frame, depth + 1, font, color)
     end
     if node.children then
+        local axis = node.vertical and "height" or "width"
+        local weights, siblings = 0, 0
+        for _, child in ipairs(node.children) do
+            siblings = siblings + 1
+            if child.grow ~= nil then
+                local weight = child.grow
+                assert(type(weight) == "number" and weight % 1 == 0 and weight >= 1 and weight <= 64,
+                       "grow must be an integer from 1 to 64")
+                assert(child[axis] == nil, "grow conflicts with an explicit size on the stack axis")
+                weights = weights + weight
+            end
+        end
+        local free, used = 0, 0
+        if weights > 0 then
+            assert(type(node.gap) == "number" and node.gap >= 0 and node.gap % 1 == 0, "growing stacks need whole nonnegative gaps")
+            free = (node.vertical and inner_h or inner_w) - (siblings - 1) * node.gap
+            for _, child in ipairs(node.children) do
+                if child.grow == nil then
+                    local fixed = child[axis]
+                    assert(type(fixed) == "number" and fixed > 0 and fixed % 1 == 0,
+                           "size all non-growing siblings on the stack axis")
+                    free = free - fixed
+                end
+            end
+            assert(free > 0, "no space for growing children")
+        end
         local dx, dy = 0, 0
         for _, child in ipairs(node.children) do
-            local w, h = resolve(child, inner_x + dx, inner_y + dy, inner_w - dx, inner_h - dy, frame, depth + 1, font, color)
+            local w, h = inner_w - dx, inner_h - dy
+            if child.grow ~= nil then
+                -- Cumulative edges put every leftover pixel in exactly one child.
+                local last = free * used // weights
+                used = used + child.grow
+                local span = free * used // weights - last
+                if node.vertical then h = span else w = span end
+            end
+            w, h = resolve(child, inner_x + dx, inner_y + dy, w, h, frame, depth + 1, font, color)
             if node.vertical then dy = dy + h + node.gap else dx = dx + w + node.gap end
             assert(dx >= 0 and dy >= 0, "negative layout offset")
         end

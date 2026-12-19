@@ -33,6 +33,8 @@ pub fn build(b: *Build) void {
         b.getInstallStep().dependOn(&b.addInstallFile(license, "share/licenses/lua/lua.h").step);
     }
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product });
+    tests.addAnonymousImport("clipboard-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/clipboard.lua") });
+    tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("examples/canary1/theme.lua") });
     const source_tests = b.addTest(.{ .root_module = tests });
     for ([_]*Build.Step.Compile{ executable, source_tests }) |artifact| {
         artifact.use_llvm = true;
@@ -96,6 +98,7 @@ fn addDependencies(
     for (roots) |root| {
         root.addImport("wattle_panel_window", wattle.module("wattle_window"));
         root.addImport("wattle_ui", wattle.module("wattle_ui"));
+        root.addImport("wattle_unicode", wattle.module("wattle_unicode"));
         root.addAnonymousImport("JetBrainsMonoNL-Regular.ttf", .{ .root_source_file = b.path("assets/fonts/JetBrainsMonoNL-Regular.ttf") });
         root.addImport("wattle_render", wattle.module("wattle_render"));
         root.addImport("wattle_image", wattle.module("wattle_image"));

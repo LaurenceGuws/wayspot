@@ -4,6 +4,7 @@ const wattle = @import("wattle_panel_window");
 const Window = wattle.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
+const grapheme = @import("wattle_unicode");
 const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
 const Control = @import("control.zig");
 const Edit = @import("clipboard/edit.zig");
@@ -1468,6 +1469,36 @@ fn drawIcon(canvas: render.Canvas, content: render.Rect, icon: Pixels) !void {
     });
 }
 
+const ellipsis = "…";
+
+fn ellipsize(painter: *ui.Painter, text: []const u8, available: f32, out: []u8) ![]const u8 {
+    if (try painter.width(text) <= available) return text;
+    if (try painter.width(ellipsis) > available) return "";
+    var ends: [Shell.text_capacity]usize = undefined;
+    var count: usize = 0;
+    var clusters = try grapheme.Iterator.init(text);
+    while (clusters.next()) |cluster| {
+        if (cluster.end >= text.len) break;
+        ends[count] = cluster.end;
+        count += 1;
+    }
+    // Bound shaping work even for unbroken captions. Measure the candidate
+    // with the suffix included: joining/kerning can change when it is appended.
+    var left: usize = 0;
+    var right = count;
+    while (left < right) {
+        const mid = left + (right - left + 1) / 2;
+        const end = ends[mid - 1];
+        @memcpy(out[0..end], text[0..end]);
+        @memcpy(out[end..][0..ellipsis.len], ellipsis);
+        if (try painter.width(out[0 .. end + ellipsis.len]) <= available) left = mid else right = mid - 1;
+    }
+    const end = if (left == 0) 0 else ends[left - 1];
+    @memcpy(out[0..end], text[0..end]);
+    @memcpy(out[end..][0..ellipsis.len], ellipsis);
+    return out[0 .. end + ellipsis.len];
+}
+
 fn textLineTop(height: f32, line_height: f32, scale: u32) f32 {
     const centered = @max(0, (height - line_height) / 2);
     // At 1x the glyph mask is already rasterized for the destination grid.
@@ -1522,7 +1553,7 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             if (icon) |source| try drawIcon(inner, content, source);
         }
         if (node.len > 0) {
-            const label = node.bytes[0..node.len];
+            var label: []const u8 = node.bytes[0..node.len];
             const slot = &self.painters[@backingInt(node.font)];
             if (slot.* == null) {
                 const scale = @as(f32, @floatFromInt(frame.scale)) / 120;
@@ -1548,6 +1579,9 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             const legacy_inset: f32 = if (node.padding == null) 4 else 0;
             const width: f32 = @floatFromInt(content.width);
             const height: f32 = @floatFromInt(content.height);
+            var shortened: [Shell.text_capacity + ellipsis.len]u8 = undefined;
+            if (node.overflow == .ellipsis)
+                label = try ellipsize(painter, label, width - 2 * legacy_inset, &shortened);
             const x: f32 = switch (node.text_align) {
                 .left => legacy_inset,
                 .center => @max(legacy_inset, (width - try painter.width(label)) / 2),
@@ -1622,5 +1656,26 @@ test "the preview face advances one cell for letters, whitespace and punctuation
             try t.expectApproxEqAbs(cell, try painter.width(glyph), 0.0001);
         }
         try t.expectApproxEqAbs(cell * 8, try painter.width("-> == []"), 0.0001);
+    }
+}
+
+test "ellipsis is shaped as part of a fitting prefix and never splits a grapheme" {
+    const t = std.testing;
+    const renderer = try render.Renderer.init(t.allocator, .{ .limits = .{
+        .max_textures = 1,
+        .max_texture_bytes = 8192,
+        .max_total_texture_bytes = 8192,
+    } });
+    defer renderer.deinit();
+    for ([_]f32{ 1, 1.5 }) |scale| {
+        const painter = try ui.Painter.init(t.allocator, renderer, .{ .font_size = 14, .scale = scale });
+        defer painter.deinit();
+        var scratch: [Shell.text_capacity + ellipsis.len]u8 = undefined;
+        const cluster = "e\u{301}";
+        const sample = cluster ++ "WWWWW";
+        const budget = try painter.width(cluster ++ ellipsis);
+        try t.expectEqualStrings(cluster ++ ellipsis, try ellipsize(painter, sample, budget, &scratch));
+        try t.expectEqualStrings("", try ellipsize(painter, sample, 0, &scratch));
+        try t.expectEqualStrings(sample, try ellipsize(painter, sample, try painter.width(sample), &scratch));
     }
 }

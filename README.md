@@ -151,7 +151,13 @@ It imports built-in modules by the capability they expose:
   Rows, columns, buttons and text accept `padding = 8` or named sides like
   `padding = { left = 12, right = 12 }` (omitted sides are zero). Padding is
   inside the box and does not shrink a button's hit rectangle. `gap` separates
-  siblings; a layer's `margin` remains outside the surface. Text defaults to
+  siblings; a layer's `margin` remains outside the surface. In a row or
+  column, children with `grow = 1` share the remaining pixels equally
+  after fixed siblings, padding and gaps. Give a child a larger weight for
+  a larger share. Fixed siblings in a growing stack set their size on that
+  stack's axis explicitly. Labels can opt into `overflow = "ellipsis"`:
+  Wayspot uses Wattle's shaped width and Unicode grapheme boundaries to keep
+  a fitting prefix. The default is to clip. Text defaults to
   `font = "ui"`; `font = "monospace"` selects JetBrains Mono NL without
   programming ligatures. The clipboard preview uses it for payload text and
   line numbers, not for its buttons or list captions.

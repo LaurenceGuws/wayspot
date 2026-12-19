@@ -30,7 +30,7 @@ local function shorten(line, limit)
     return string.sub(line, 1, cut - 1) .. "…"
 end
 
-local function history_row(entry, width, selected, interactive)
+local function history_row(entry, selected, interactive)
     local caption = entry.excerpt
     if entry.image then
         caption = "Image"
@@ -42,7 +42,7 @@ local function history_row(entry, width, selected, interactive)
     local children = {
         text.new {
             height = line_height, style = style.label,
-            text = shorten(caption, math.max(4, (width - space.horizontal.left - space.horizontal.right) // 8)),
+            text = caption, overflow = "ellipsis",
         },
         text.new { height = line_height, style = style.metadata, text = metadata(entry) },
     }
@@ -66,22 +66,22 @@ local function history_actions(entry, width)
         width = width, height = 36, gap = space.gap,
         children = {
             button.new {
-                width = (width - 2 * space.gap) // 3, style = style.copy,
+                grow = 1, style = style.copy,
                 text = hints and "Copy  [Enter]" or "Copy", action = clipboard.restore(entry),
             },
             button.new {
-                width = (width - 2 * space.gap) // 3, style = style.button,
+                grow = 1, style = style.button,
                 text = hints and pin .. "  [P]" or pin, action = pin_action(entry),
             },
             button.new {
-                style = style.warning_button, text = hints and "Remove  [Del]" or width >= 188 and "Remove" or "Del",
+                grow = 1, style = style.warning_button, text = hints and "Remove  [Del]" or width >= 188 and "Remove" or "Del",
                 action = clipboard.remove(entry),
             },
         },
     }
 end
 
-local function preview_pane(entry, width, height)
+local function preview_pane(entry, height)
     local content, status
     if entry then content, status = clipboard.preview(entry) end
     local heading = text.new {
@@ -122,7 +122,7 @@ local function preview_pane(entry, width, height)
         end
     end
     return layout.column {
-        width = width, height = height, style = style.pane,
+        height = height, style = style.pane,
         children = {
             heading,
             layout.column { height = body_height, style = style.code, children = body },
@@ -131,15 +131,20 @@ local function preview_pane(entry, width, height)
 end
 
 return function()
-    local selected, visible, last_handle = 1, {}, nil
+    local selected, entries, page_handle, capacity = 1, {}, nil, 0
     return layer.new {
         width = 684, height = 426, monospace_font = theme.monospace_font,
         view = function()
-            local entries, status, preferred = clipboard.list()
+            local page, status, preferred = clipboard.list()
+            entries = page or {}
+            local handle = entries[1] and entries[1].handle
+            if handle ~= page_handle then
+                page_handle, selected = handle, preferred or 1
+            end
             local width, height = layer.size()
             local inner_w, inner_h = width - 2 * space.inset, height - 2 * space.inset
             if inner_w < 180 or inner_h < 96 then
-                visible = {}
+                capacity = 0
                 return text.new { fill = palette.surface, text = "Clipboard needs more room" }
             end
             local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
@@ -151,11 +156,7 @@ return function()
                 updating = "Updating history…",
                 edit_refused = "Change not confirmed · reopen",
             })[status]
-            visible = entries or {}
-            if #visible == 0 and not header then header = "Clipboard history is empty" end
-            if visible[1] and visible[1].handle ~= last_handle then
-                last_handle, selected = visible[1].handle, preferred or 1
-            end
+            if #entries == 0 and not header then header = "Clipboard history is empty" end
             local refused = status == "edit_refused" or status == "refused"
             local rows = {
                 text.new {
@@ -163,41 +164,41 @@ return function()
                     fill = refused and palette.warning or nil, color = refused and palette.warning_text or nil,
                 },
             }
-            local count = math.min(#visible, math.max(0, (inner_h - title_height) // (row_height + space.rows)))
-            selected = math.max(1, math.min(selected, count))
-            for i = count + 1, #visible do visible[i] = nil end
+            capacity = math.min(#entries, math.max(0, (inner_h - title_height) // (row_height + space.rows)))
+            -- Fit a window around the chosen entry; geometry never picks a new clip.
+            local first = math.max(1, selected - capacity + 1)
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
-            for i, entry in ipairs(visible) do
-                rows[#rows + 1] = history_row(entry, list_width, i == selected, interactive)
+            for i = first, first + capacity - 1 do
+                rows[#rows + 1] = history_row(entries[i], i == selected, interactive)
             end
             local right_width = inner_w - list_width - space.pane_gap
-            local entry = visible[selected]
+            local entry = capacity > 0 and entries[selected] or nil
             local actions = entry and interactive and inner_h >= 154 and right_width >= 150
-            local right = { preview_pane(entry, right_width, actions and inner_h - 36 - space.gap or inner_h) }
+            local right = { preview_pane(entry, actions and inner_h - 36 - space.gap or inner_h) }
             if actions then right[2] = history_actions(entry, right_width) end
             return layout.row {
                 width = width, height = height, style = style.surface, gap = space.pane_gap, children = {
                     layout.column { width = list_width, gap = space.rows, children = rows },
-                    layout.column { width = right_width, gap = space.gap, children = right },
+                    layout.column { grow = 1, gap = space.gap, children = right },
                 },
             }
         end,
         on_key = function(key)
             if key.pressed or key.control or key.alt or key.logo then return end
             if key.name == "Escape" then return keyboard.leave() end
-            if #visible == 0 then return end
-            if key.name == "Down" and selected < #visible then
+            if capacity == 0 then return end
+            if key.name == "Down" and selected < #entries then
                 selected = selected + 1
                 return true
             elseif key.name == "Up" and selected > 1 then
                 selected = selected - 1
                 return true
             elseif key.name == "Return" then
-                return clipboard.restore(visible[selected])
+                return clipboard.restore(entries[selected])
             elseif key.name == "p" or key.name == "P" then
-                return pin_action(visible[selected])
+                return pin_action(entries[selected])
             elseif key.name == "Delete" then
-                return clipboard.remove(visible[selected])
+                return clipboard.remove(entries[selected])
             end
         end,
     }
