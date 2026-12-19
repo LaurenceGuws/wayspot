@@ -118,6 +118,14 @@ The WAYSPOT chip uses `radius = 14, corner_style = "continuous"`.
 Set `corner_style = "circular"` to compare the two shapes at the same radius.
 Existing nodes default to circular.
 
+[The tray canary](assets/examples/taskbar-tray.lua) uses `wayspot.tray.items()`
+for live item IDs, titles, and optional icon handles. Lua places the icons
+with `wattle.image`; pixels stay in Zig and Wattle draws them at the authored
+size. Left-click routes `tray.activate(id)` to the current registered app.
+The canary uses supplied pixmaps, with a fallback chip for named-only icons.
+It does not open menus or popups. Importing the module does not start the tray
+service.
+
 ## Clipboard history
 
 Capture is off by default. In a trusted Snowman session with clipboard data

@@ -21,8 +21,9 @@ const kde_item: [*:0]const u8 = "org.kde.StatusNotifierItem";
 const fd_item: [*:0]const u8 = "org.freedesktop.StatusNotifierItem";
 const properties: [*:0]const u8 = "org.freedesktop.DBus.Properties";
 
-/// One validated item identity, copied display properties and optional owned ARGB pixels.
+/// One validated item identity, copied display properties and optional owned straight RGBA8 pixels.
 pub const Entry = struct {
+    id: u32 = 0,
     service: [service_capacity:0]u8 = @splat(0),
     service_len: usize = 0,
     path: [path_capacity:0]u8 = @splat(0),
@@ -36,7 +37,7 @@ pub const Entry = struct {
     item_is_menu: bool = false,
     passive: bool = false,
     interface: [*:0]const u8 = kde_item,
-    pixels: ?[]u32 = null,
+    pixels: ?[]u8 = null,
     width: u16 = 0,
     height: u16 = 0,
 
@@ -48,6 +49,11 @@ pub const Entry = struct {
     pub fn objectPath(self: *const Entry) [:0]const u8 {
         return self.path[0..self.path_len :0];
     }
+    /// Whether this item uses the freedesktop rather than KDE wire interface.
+    pub fn freedesktop(self: *const Entry) bool {
+        return std.mem.eql(u8, std.mem.span(self.interface), std.mem.span(fd_item));
+    }
+
     /// Borrows the copied title or service-name fallback.
     pub fn titleText(self: *const Entry) []const u8 {
         return self.title[0..self.title_len];
@@ -88,7 +94,7 @@ pub const Entry = struct {
     fn copyTitle(self: *Entry, value: []const u8) void {
         if (value.len == 0 or value.len >= title_capacity) return;
         if (!std.unicode.utf8ValidateSlice(value)) return;
-        @memcpy(self.title[0..value.len], value);
+        for (value, self.title[0..value.len]) |byte, *dest| dest.* = if (byte < 32 or byte == 127) ' ' else byte;
         self.title_len = value.len;
         self.title[value.len] = 0;
     }
@@ -219,6 +225,7 @@ pub const Snapshot = struct {
             var entry: Entry = .{};
             errdefer entry.deinit(allocator);
             try entry.setName(item.senderName(), item.pathName());
+            entry.id = item.id;
             entry.copyTitle(item.serviceName());
             try fetch(&entry, conn, allocator, canceled);
             if (entry.passive) {
@@ -231,12 +238,18 @@ pub const Snapshot = struct {
         return result;
     }
 
+    /// Look up an exact live registration token, independent of ordering.
+    pub fn find(self: *const Snapshot, id: u32) ?*const Entry {
+        for (self.entries[0..self.count]) |*entry| if (entry.id == id and id != 0) return entry;
+        return null;
+    }
+
     /// Compares the complete visible record, including owned pixel content.
     pub fn sameAt(self: *const Snapshot, other: *const Snapshot, index: usize) bool {
         if (index >= self.count or index >= other.count) return index >= self.count and index >= other.count;
         var a = self.entries[index];
         var b = other.entries[index];
-        const same_pixels = if (a.pixels) |pixels| if (b.pixels) |next| std.mem.eql(u32, pixels, next) else false else b.pixels == null;
+        const same_pixels = if (a.pixels) |pixels| if (b.pixels) |next| std.mem.eql(u8, pixels, next) else false else b.pixels == null;
         a.pixels = null;
         b.pixels = null;
         return same_pixels and std.meta.eql(a, b);
@@ -471,9 +484,10 @@ fn readPixmap(entry: *Entry, allocator: std.mem.Allocator, iter: *dbus.DBusMessa
     }
     const chosen = best orelse return;
     // Allocate only once, after validating and ranking every admitted candidate.
-    const pixels = try allocator.alloc(u32, chosen.bytes.len / 4);
-    for (pixels, 0..) |*pixel, index| {
-        pixel.* = std.mem.readInt(u32, chosen.bytes[index * 4 ..][0..4], .big);
+    const pixels = try allocator.alloc(u8, chosen.bytes.len);
+    for (0..chosen.bytes.len / 4) |index| {
+        const argb = chosen.bytes[index * 4 ..][0..4];
+        pixels[index * 4 ..][0..4].* = .{ argb[1], argb[2], argb[3], argb[0] };
     }
     if (entry.pixels) |old| allocator.free(old);
     entry.pixels = pixels;
@@ -529,7 +543,8 @@ test "explicit private-session fixture supplies an actual pixmap and activation"
     try std.testing.expectEqual(@as(u16, 22), item.width);
     try std.testing.expectEqual(@as(u16, 22), item.height);
     const expected_argb: u32 = 0xff23d273;
-    try std.testing.expectEqual(expected_argb, item.pixels.?[11 * 22 + 6]);
+    const rgba: [4]u8 = .{ @truncate(expected_argb >> 16), @truncate(expected_argb >> 8), @truncate(expected_argb), @truncate(expected_argb >> 24) };
+    try std.testing.expectEqualSlices(u8, &rgba, item.pixels.?[(11 * 22 + 6) * 4 ..][0..4]);
     try snapshot.activate(0, 495, 23, 1);
 }
 
@@ -626,8 +641,9 @@ test "pixmap decoding chooses one exact bounded image before allocating" {
     try std.testing.expectEqual(@as(u16, 22), entry.width);
     try std.testing.expectEqual(@as(u16, 22), entry.height);
     const pixels = entry.pixels orelse return error.TestExpectedPixmap;
-    try std.testing.expectEqual(@as(usize, 22 * 22), pixels.len);
-    for (pixels) |pixel| try std.testing.expectEqual(@as(u32, 0x8023d273), pixel);
+    try std.testing.expectEqual(@as(usize, 22 * 22 * 4), pixels.len);
+    var at: usize = 0;
+    while (at < pixels.len) : (at += 4) try std.testing.expectEqualSlices(u8, &.{ 0x23, 0xd2, 0x73, 0x80 }, pixels[at..][0..4]);
 
     // A replacement that cannot allocate must not retire the previous image.
     try std.testing.expect(dbus.dbus_message_iter_init(message, &root) != 0);

@@ -5,6 +5,9 @@ const Window = wattle.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const Snowman = @import("snowman.zig");
+const Tray = @import("tray/host.zig");
+const TrayFeed = @import("tray/feed.zig").Feed;
+const TrayWatcher = @import("tray/watcher.zig").Watcher;
 const posix = std.posix;
 const Self = @This();
 
@@ -14,7 +17,7 @@ fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Hit = struct { bounds: render.Rect, target: Snowman.Target };
+const Hit = struct { bounds: render.Rect, target: Shell.Action };
 fn hitContains(b: render.Rect, x: f64, y: f64) bool {
     return x >= @as(f64, @floatFromInt(b.x)) and x < @as(f64, @floatFromInt(@as(i64, b.x) + b.width)) and
         y >= @as(f64, @floatFromInt(b.y)) and y < @as(f64, @floatFromInt(@as(i64, b.y) + b.height));
@@ -24,7 +27,7 @@ const Hits = struct {
     items: [64]Hit = undefined,
     count: usize = 0,
 
-    fn at(self: *const Hits, x: f64, y: f64) ?Snowman.Target {
+    fn at(self: *const Hits, x: f64, y: f64) ?Shell.Action {
         for (self.items[0..self.count]) |hit| {
             const b = hit.bounds;
             if (hitContains(b, x, y)) return hit.target;
@@ -32,12 +35,12 @@ const Hits = struct {
         return null;
     }
 
-    fn contains(self: *const Hits, target: Snowman.Target) bool {
+    fn contains(self: *const Hits, target: Shell.Action) bool {
         for (self.items[0..self.count]) |hit| if (std.meta.eql(target, hit.target)) return true;
         return false;
     }
 
-    fn add(self: *Hits, bounds: render.Rect, target: ?Snowman.Target) void {
+    fn add(self: *Hits, bounds: render.Rect, target: ?Shell.Action) void {
         const id = target orelse return;
         if (self.count == self.items.len) return;
         self.items[self.count] = .{ .bounds = bounds, .target = id };
@@ -58,13 +61,14 @@ const Panel = struct {
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
     notification_count: ?u8 = null,
+    tray_snapshot: ?*const Tray.Snapshot = null,
     staged: Hits = .{},
     painted: Hits = .{},
-    pressed: ?Snowman.Target = null,
+    pressed: ?Shell.Action = null,
     right_pressed: bool = false,
     keyboard: enum { idle, requesting, focused, releasing } = .idle,
     keyboard_deadline: ?u64 = null,
-    after_leave: ?Snowman.Target = null,
+    after_leave: ?Shell.Action = null,
     pointer: ?[2]f64 = null,
 
     fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
@@ -76,6 +80,7 @@ const Panel = struct {
             .desktop = snapshot,
             .keyboard_focused = panel.keyboard == .focused,
             .notification_count = panel.notification_count,
+            .tray = panel.tray_snapshot,
         }) catch |err| {
             std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
             return;
@@ -106,6 +111,10 @@ renderer: *render.Renderer,
 panels: [Shell.max_layers]?Panel = @splat(null),
 mounted: bool = false,
 notification_count: ?u8 = null,
+tray_snapshot: ?*const Tray.Snapshot = null,
+tray_revision: ?u64 = null,
+tray_feed: ?*TrayFeed = null,
+tray_watcher: ?*TrayWatcher = null,
 endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 watch_attempted: bool = false,
@@ -196,6 +205,32 @@ pub fn setNotificationCount(self: *Self, count: ?u8) void {
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         panel.notification_count = count;
         if (panel.view.notifications) panel.refresh(self.vm);
+    };
+}
+
+/// Whether any mounted Lua view asked to observe live tray items.
+pub fn wantsTray(self: *const Self) bool {
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.view.tray) return true;
+    };
+    return false;
+}
+
+/// Borrow the resident-owned immutable icon snapshot for synchronous draws.
+pub fn setTray(self: *Self, watcher: ?*TrayWatcher, feed: ?*TrayFeed) void {
+    self.tray_watcher = watcher;
+    self.tray_feed = feed;
+    const snapshot: ?*const Tray.Snapshot = if (feed) |collection| blk: {
+        if (watcher == null or watcher.?.connection == null) break :blk null;
+        break :blk if (collection.current or collection.snapshot.count != 0) &collection.snapshot else null;
+    } else null;
+    const revision: ?u64 = if (snapshot != null) feed.?.revision else null;
+    if (self.tray_snapshot == snapshot and self.tray_revision == revision) return;
+    self.tray_snapshot = snapshot;
+    self.tray_revision = revision;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.tray_snapshot = snapshot;
+        if (panel.view.tray) panel.refresh(self.vm);
     };
 }
 
@@ -313,6 +348,7 @@ fn mount(self: *Self) !bool {
             .renderer = self.renderer,
             .output_len = name.len,
             .notification_count = self.notification_count,
+            .tray_snapshot = self.tray_snapshot,
         };
         @memcpy(panel.output[0..name.len], name);
         self.panels[i] = panel;
@@ -358,7 +394,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
 }
 
 fn eligibleFocus(painted: *const Hits, snapshot: *const Snowman.Snapshot, target: Snowman.Target) bool {
-    return painted.contains(target) and snapshot.contains(target);
+    return painted.contains(.{ .focus = target }) and snapshot.contains(target);
 }
 
 fn sendFocus(self: *Self, panel: *const Panel, target: Snowman.Target, now: u64) void {
@@ -373,6 +409,18 @@ fn sendFocus(self: *Self, panel: *const Panel, target: Snowman.Target, now: u64)
     self.deadline = now + 1000;
 }
 
+fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) void {
+    if (!panel.painted.contains(intent)) return;
+    switch (intent) {
+        .focus => |target| self.sendFocus(panel, target, now),
+        .tray_activate => |id| {
+            const feed = self.tray_feed orelse return;
+            const watcher = self.tray_watcher orelse return;
+            feed.activate(watcher, id) catch |err| std.log.info("tray activation not sent: {t}", .{err});
+        },
+    }
+}
+
 fn requestKeyboard(self: *Self, panel: *Panel, now: u64) !void {
     for (&self.panels) |*slot| if (slot.*) |*other| {
         if (other.keyboard != .idle) return;
@@ -383,7 +431,7 @@ fn requestKeyboard(self: *Self, panel: *Panel, now: u64) !void {
     panel.keyboard_deadline = now + 1000;
 }
 
-fn leaveKeyboard(self: *Self, panel: *Panel, target: ?Snowman.Target, now: u64) !void {
+fn leaveKeyboard(self: *Self, panel: *Panel, target: ?Shell.Action, now: u64) !void {
     if (panel.keyboard == .idle or panel.keyboard == .releasing) return;
     try panel.surface.setLayerKeyboard(false);
     panel.after_leave = if (panel.keyboard == .focused) target else null;
@@ -401,7 +449,7 @@ fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
     panel.refresh(self.vm);
     // Delivery after the compositor's actual leave keeps focus IPC out of
     // the exclusive-layer interval, and checks the latest desktop snapshot.
-    if (target) |action| self.sendFocus(panel, action, now);
+    if (target) |action| self.sendAction(panel, action, now);
 }
 
 fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
@@ -484,7 +532,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 const pressed = panel.pressed;
                 panel.pressed = null;
                 if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
-                if (panel.keyboard == .focused) try self.leaveKeyboard(panel, hit.?, now) else if (panel.keyboard == .idle) self.sendFocus(panel, hit.?, now);
+                if (panel.keyboard == .focused) try self.leaveKeyboard(panel, hit.?, now) else if (panel.keyboard == .idle) self.sendAction(panel, hit.?, now);
             },
             else => {},
         }
@@ -524,6 +572,26 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             render.FractionalRect.fromRect(.{ .x = 0, .y = 0, .width = node.width, .height = node.height }),
             .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .corner_style = node.corner_style, .color = rgb(fill) },
         );
+        if (node.image) |id| if (self.tray_snapshot) |snapshot| if (snapshot.find(id)) |entry| if (entry.pixels) |icon_pixels| {
+            const extent: render.Extent = .{ .width = entry.width, .height = entry.height };
+            const source = try render.PixelView.init(icon_pixels, .{
+                .extent = extent,
+                .stride_bytes = @as(usize, entry.width) * 4,
+                .max_bytes = pixels.len,
+                .format = .rgba8,
+            });
+            const box_width: f64 = @floatFromInt(node.width);
+            const box_height: f64 = @floatFromInt(node.height);
+            const image_width: f64 = @floatFromInt(entry.width);
+            const image_height: f64 = @floatFromInt(entry.height);
+            const scale = @min(box_width / image_width, box_height / image_height);
+            const width = image_width * scale;
+            const height = image_height * scale;
+            try child.drawImage(source, .{
+                .destination = .{ .x = (box_width - width) / 2, .y = (box_height - height) / 2, .width = width, .height = height },
+                .filter = .linear,
+            });
+        };
         if (node.len > 0) {
             const label = node.bytes[0..node.len];
             const painter = self.painter.?;
@@ -539,8 +607,8 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
 
 test "painted task targets include only their actual logical geometry" {
     var hits: Hits = .{};
-    hits.add(.{ .x = 10, .y = 4, .width = 16, .height = 10 }, .{ .kind = .workspace, .id = 4 });
-    try std.testing.expectEqual(@as(?Snowman.Target, .{ .kind = .workspace, .id = 4 }), hits.at(10, 4));
+    hits.add(.{ .x = 10, .y = 4, .width = 16, .height = 10 }, .{ .focus = .{ .kind = .workspace, .id = 4 } });
+    try std.testing.expectEqual(@as(?Shell.Action, .{ .focus = .{ .kind = .workspace, .id = 4 } }), hits.at(10, 4));
     try std.testing.expect(hits.at(26, 4) == null and hits.at(12, 14) == null);
 }
 
@@ -548,7 +616,7 @@ test "a target removed before keyboard leave acknowledgement cannot be dispatche
     const t = std.testing;
     const selected: Snowman.Target = .{ .kind = .workspace, .id = 4 };
     var painted: Hits = .{};
-    painted.add(.{ .x = 0, .y = 0, .width = 44, .height = 40 }, selected);
+    painted.add(.{ .x = 0, .y = 0, .width = 44, .height = 40 }, .{ .focus = selected });
     var desktop: Snowman.Snapshot = .{ .workspace_count = 1 };
     desktop.workspaces[0] = .{ .id = 4, .occupied = true };
     try t.expect(eligibleFocus(&painted, &desktop, selected));

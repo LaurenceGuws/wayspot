@@ -8,6 +8,7 @@ const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/service.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
 const Watcher = @import("tray/watcher.zig").Watcher;
+const TrayFeed = @import("tray/feed.zig").Feed;
 const LayerSurface = @import("layer_surface.zig");
 const Shell = @import("shell.zig");
 const Lua = @import("lua_mod");
@@ -22,6 +23,7 @@ const PollSet = std.enums.EnumArray(enum {
     client,
     notifications,
     tray,
+    tray_feed,
     wallpaper,
     layer_display,
     layer_desktop,
@@ -203,6 +205,8 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var tray: ?Watcher = if (config.tray) .{} else null;
     defer if (tray) |*service| service.close();
     if (tray) |*service| try service.open();
+    var tray_feed: ?TrayFeed = null;
+    defer if (tray_feed) |*feed| feed.deinit();
     var clipboard: Clipboard.Resident = .{};
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
@@ -306,12 +310,29 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
             }
         }
+        if (tray_feed) |*feed| if (tray) |*service| {
+            // zig-audit: acknowledge discard
+            // reason: Layer revision matching handles invalidation below.
+            _ = feed.advance(service);
+        };
         if (layer) |panel| {
+            panel.setTray(if (tray) |*service| service else null, if (tray_feed) |*feed| feed else null);
             panel.setNotificationCount(if (notifications) |*service| service.activeCount() else null);
             panel.turn(init.environ_map, now(init.io)) catch |err| retireLayer(&layer, err);
         }
+        var tray_started = false;
+        if (layer) |panel| if (tray) |*service| {
+            if (tray_feed == null and service.connection != null and panel.wantsTray()) {
+                if (service.observeItems()) |_| {
+                    if (TrayFeed.init(@import("tray/watcher.zig").max_items)) |feed| {
+                        tray_feed = feed;
+                        tray_started = true;
+                    } else |err| std.log.warn("tray feed unavailable: {t}", .{err});
+                } else |err| std.log.warn("tray observation unavailable: {t}", .{err});
+            }
+        };
         const time = now(init.io);
-        var timeout: ?u64 = if (notification_ready or tray_ready) 0 else null;
+        var timeout: ?u64 = if (notification_ready or tray_ready or tray_started) 0 else null;
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
@@ -327,6 +348,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .client = pollFd(control.client),
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
+            .tray_feed = pollFd(if (tray_feed) |*feed| feed.fd else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
             .layer_display = layer_display,
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
@@ -578,7 +600,7 @@ test "Lua modules author geometry and focus intent from the active desktop" {
     try t.expectEqual(2, first.count);
     try t.expectEqualStrings(title, first.nodes[0].bytes[0..first.nodes[0].len]);
     try t.expectEqual(20, first.nodes[1].y);
-    try t.expectEqual(3, first.nodes[1].action.?.id);
+    try t.expectEqual(3, first.nodes[1].action.?.focus.id);
     try t.expectEqual(0x123456, first.nodes[1].fill.?);
     snapshot.focused = 2;
     const next = try Shell.renderFrame(&vm, config.layer.?, &snapshot);
@@ -718,4 +740,39 @@ test "notification count is demand tracked and distinguishes zero from unavailab
     state.notification_count = 1;
     const active = try Shell.render(&vm, spec, state);
     try t.expectEqualStrings("1", active.nodes[0].bytes[0..active.nodes[0].len]);
+}
+
+test "Lua tray image and click share a registration id without exposing its transport" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local builtins = require("wayspot")
+        \\local tray, wattle = builtins.tray, builtins.wattle
+        \\return { layer = wattle.layer.new { view = function()
+        \\    local items, status = tray.items()
+        \\    if not items then return wattle.text.new { text = status } end
+        \\    assert(items[1].service == nil and items[1].path == nil and items[1].pixels == nil)
+        \\    return wattle.button.new {
+        \\        width = 36, height = 30,
+        \\        child = wattle.image.new { source = items[1].icon, width = 20, height = 18 },
+        \\        action = tray.activate(items[1].id),
+        \\    }
+        \\end } }
+    );
+    const Snap = @import("tray/host.zig").Snapshot;
+    var pixels: [4]u8 = .{ 0x55, 0x77, 0xaa, 0xff };
+    var snapshot: Snap = .{ .count = 1 };
+    snapshot.entries[0] = .{ .id = 42, .width = 1, .height = 1, .pixels = &pixels };
+    const spec = config.layer.?;
+    const offline = try Shell.render(&vm, spec, .{ .width = 64, .height = 32 });
+    try t.expect(offline.tray and !offline.snowman);
+    try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
+    const live = try Shell.render(&vm, spec, .{ .width = 64, .height = 32, .tray = &snapshot });
+    try t.expectEqual(2, live.count);
+    try t.expectEqual(42, live.nodes[0].action.?.tray_activate);
+    try t.expectEqual(42, live.nodes[1].image.?);
+    try t.expectEqual(8, live.nodes[1].x);
+    try t.expectEqual(6, live.nodes[1].y);
 }

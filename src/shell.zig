@@ -3,6 +3,7 @@ const std = @import("std");
 const Lua = @import("lua_mod");
 const Render = @import("wattle_render");
 const Snowman = @import("snowman.zig");
+const Tray = @import("tray/host.zig");
 
 /// Placement and reservation policy for one authored surface.
 pub const Layer = struct {
@@ -58,6 +59,9 @@ pub const Layer = struct {
     }
 };
 
+/// An action from a built-in module, never a raw destination or method.
+pub const Action = union(enum) { focus: Snowman.Target, tray_activate: u32 };
+
 /// One copied rectangle with optional paint, text, and click action.
 pub const Node = struct {
     x: u32 = 0,
@@ -71,7 +75,8 @@ pub const Node = struct {
     color: u32 = 0xffffff,
     bytes: [128]u8 = undefined,
     len: usize = 0,
-    action: ?Snowman.Target = null,
+    action: ?Action = null,
+    image: ?u32 = null,
 };
 
 /// Bounded, validated geometry shared by painting and hit testing.
@@ -80,6 +85,7 @@ pub const Frame = struct {
     count: usize = 0,
     snowman: bool = false,
     notifications: bool = false,
+    tray: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
         var frame: Frame = .{};
@@ -92,6 +98,11 @@ pub const Frame = struct {
             var use = try value.field("notifications");
             defer use.deinit();
             frame.notifications = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
+        }
+        {
+            var use = try value.field("tray");
+            defer use.deinit();
+            frame.tray = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
         }
         var nodes = try value.field("nodes");
         defer nodes.deinit();
@@ -109,6 +120,8 @@ pub const Frame = struct {
                     node.len = label.len;
                 } else if (eq(key, "action")) {
                     node.action = try action(entry.value);
+                } else if (eq(key, "image")) {
+                    node.image = try number(entry.value, std.math.maxInt(u32));
                 } else if (eq(key, "corner_style")) {
                     const style = entry.value.string() orelse return error.ExpectedString;
                     node.corner_style = std.meta.stringToEnum(Render.CornerStyle, style) orelse return error.CornerStyle;
@@ -253,15 +266,26 @@ pub const ViewState = struct {
     desktop: ?*const Snowman.Snapshot = null,
     keyboard_focused: bool = false,
     notification_count: ?u8 = null,
+    tray: ?*const Tray.Snapshot = null,
 };
 
 /// Render from the current Wayland and resident-owned facts.
 pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     const vm = &runtime.vm;
-    var storage: [24 * 1024]u8 = undefined;
+    var storage: [32 * 1024]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
     try out.print("return {{width={d},height={d},keyboard_focused={}", .{ state.width, state.height, state.keyboard_focused });
     if (state.notification_count) |count| try out.print(",notification_count={d}", .{count});
+    if (state.tray) |data| {
+        try out.writeAll(",tray_items={");
+        for (data.entries[0..data.count]) |*entry| {
+            try out.print("{{id={d},can_activate={},title=", .{ entry.id, !entry.item_is_menu });
+            try literal(&out, entry.titleText());
+            if (entry.pixels != null) try out.print(",icon={d}", .{entry.id});
+            try out.writeAll("},");
+        }
+        try out.writeByte('}');
+    }
     if (state.desktop) |data| {
         try out.writeAll(",desktop={ workspaces = {");
         for (data.workspaces[0..data.workspace_count]) |workspace| try out.print(
@@ -286,7 +310,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
 }
 
 /// The authored key callback can redraw, leave, or return a normal focus action.
-pub const KeyEffect = union(enum) { none, redraw, leave, activate: Snowman.Target };
+pub const KeyEffect = union(enum) { none, redraw, leave, activate: Action };
 
 /// Stable Lua key data for one real key release on an entered layer.
 pub const Key = struct {
@@ -342,20 +366,26 @@ fn checkedText(value: Lua.Value, max: usize) ![]const u8 {
     return bytes;
 }
 
-fn action(value: Lua.Value) !Snowman.Target {
+fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    var kind: ?@FieldType(Snowman.Target, "kind") = null;
+    const Kind = enum { workspace, window, tray_activate };
+    var kind: ?Kind = null;
     var id: ?u64 = null;
     while (fields.next()) |entry| {
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
         if (eq(key, "kind")) {
-            kind = std.meta.stringToEnum(@FieldType(Snowman.Target, "kind"), entry.value.string() orelse return error.ExpectedString);
+            kind = std.meta.stringToEnum(Kind, entry.value.string() orelse return error.ExpectedString);
         } else if (eq(key, "id")) {
             const n = entry.value.integer() orelse return error.ExpectedInteger;
             if (n < 0) return error.ViewAction;
             id = @intCast(n);
         } else return error.UnknownField;
     }
-    return .{ .kind = kind orelse return error.ViewAction, .id = id orelse return error.ViewAction };
+    const target = id orelse return error.ViewAction;
+    return switch (kind orelse return error.ViewAction) {
+        .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
+        .window => .{ .focus = .{ .kind = .window, .id = target } },
+        .tray_activate => .{ .tray_activate = std.math.cast(u32, target) orelse return error.ViewAction },
+    };
 }

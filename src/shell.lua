@@ -19,7 +19,7 @@ local function stack(spec, vertical)
     return node
 end
 
-local input, extent, output_list, needs_snowman, needs_notifications, focus_allowed
+local input, extent, output_list, needs_snowman, needs_notifications, needs_tray, focus_allowed, tray_allowed
 
 local function list(name)
     needs_snowman = true
@@ -29,6 +29,26 @@ end
 
 local leave_keyboard = {}
 local modules = {
+    ["wayspot.tray"] = {
+        items = function()
+            assert(extent, "tray.items() is only available while rendering a layer")
+            needs_tray = true
+            if extent.tray_items == nil then return nil, "unavailable" end
+            return extent.tray_items
+        end,
+        activate = function(id)
+            tray_allowed = true
+            return { kind = "tray_activate", id = id }
+        end,
+    },
+    ["wattle.image"] = {
+        new = function(spec)
+            local node = box(spec)
+            node.action = nil
+            node.image = assert(spec.source, "image requires a supplied source")
+            return node
+        end,
+    },
     ["wayspot.notifications"] = {
         active_count = function()
             assert(extent, "notifications.active_count() is only available while rendering a layer")
@@ -67,7 +87,9 @@ local modules = {
     ["wattle.button"] = {
         new = function(spec)
             assert(spec.action, "button requires an action")
-            return box(spec)
+            local node = box(spec)
+            node.child = spec.child
+            return node
         end,
     },
     ["snowman.workspaces"] = {
@@ -95,6 +117,12 @@ local function import(name)
     return root
 end
 
+local function action_available(action)
+    if not action then return true end
+    if action.kind == "tray_activate" then return tray_allowed end
+    return focus_allowed
+end
+
 -- Compile the authored tree to bounded geometry. This is the same geometry
 -- the host paints and hit-tests. No widget here knows what a workspace is.
 local function resolve(node, x, y, available_w, available_h, frame, depth)
@@ -102,14 +130,22 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
     local width, height = node.width or available_w, node.height or available_h
     assert(width > 0 and height > 0 and width <= available_w and height <= available_h,
            "node does not fit")
-    if node.text or node.fill or node.action then
-        assert(not node.action or focus_allowed, "import and use snowman.focus for focus actions")
+    if node.text or node.fill or node.action or node.image then
+        assert(action_available(node.action), "action must come from a Wayspot module")
+        assert(not node.image or needs_tray, "image source must come from a live data module")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height,
             text = node.text, fill = node.fill, color = node.color,
-            hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action,
+            hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image,
         }
+    end
+    if node.child then
+        local child_width = node.child.width or width
+        local child_height = node.child.height or height
+        assert(child_width <= width and child_height <= height, "button child does not fit")
+        resolve(node.child, x + (width - child_width) // 2, y + (height - child_height) // 2,
+                width, height, frame, depth + 1)
     end
     if node.children then
         local dx, dy = 0, 0
@@ -143,18 +179,18 @@ local function wrap(spec)
             if result == leave_keyboard then return { leave = true } end
             if result == true then return { redraw = true } end
             if not result then return {} end
-            assert(focus_allowed and type(result) == "table", "invalid keyboard action")
+            assert(type(result) == "table" and action_available(result), "invalid keyboard action")
             return { action = result }
         end
     end
     local view = spec.view
     spec.view = function(frame)
-        input, extent, needs_snowman, needs_notifications = frame.desktop, frame, false, false
+        input, extent, needs_snowman, needs_notifications, needs_tray = frame.desktop, frame, false, false, false
         local tree = view()
         input, extent = nil, nil
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
-        return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications }
+        return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications, tray = needs_tray }
     end
     return spec
 end

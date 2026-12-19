@@ -103,6 +103,15 @@ pub const Feed = struct {
         return self.revision != before;
     }
 
+    /// Dispatch without consulting a position or a well-known bus name.
+    /// A pending refresh intentionally disarms the previous visual snapshot.
+    pub fn activate(self: *const Feed, service: *watcher.Watcher, id: u32) !void {
+        if (!self.current or self.seen_revision != service.revision) return error.TraySnapshotStale;
+        const item = self.snapshot.find(id) orelse return error.TrayItemRetired;
+        if (item.item_is_menu) return error.TrayMenuUnavailable;
+        try service.activate(id, item.freedesktop());
+    }
+
     fn fetch(self: *Feed) void {
         self.result = host.Snapshot.readRegistered(std.heap.page_allocator, self.items[0..self.item_count], self.limit, &self.canceled) catch |err| blk: {
             std.log.warn("panel tray fetch failed: {t}", .{err});
