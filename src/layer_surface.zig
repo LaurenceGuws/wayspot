@@ -434,7 +434,7 @@ fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
     if (self.popup != null or self.receipt >= 0) return error.SurfaceKeyboardBusy;
     if (self.overlay) |*live| {
         if (clipboardBusy(&live.panel)) return error.ClipboardActionPending;
-        try leaveKeyboard(&live.panel, null, now);
+        try self.leaveKeyboard(&live.panel, null, now);
         if (live.panel.keyboard == .idle) live.retire = true;
         self.next_surface = if (std.meta.eql(live.name, invocation.name)) null else invocation;
         return;
@@ -587,6 +587,7 @@ fn refreshPopup(self: *Self) void {
 fn closePopup(self: *Self) void {
     if (self.popup) |*live| {
         const parent = live.parent;
+        self.display.input.cancelActiveRepeat();
         self.closeClipboardRequest();
         live.panel.close();
         self.popup = null;
@@ -789,6 +790,7 @@ fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at:
     if (handle < clip.base) return;
     const index = handle - clip.base;
     if (index >= clip.page.len or !clipboardReady(clip.status)) return;
+    self.display.input.cancelActiveRepeat();
     const packet = Restore.packet(clip.page.items[index].key, at);
     if (self.clipboard_request) |request| {
         if (request != .preview) return;
@@ -831,6 +833,7 @@ fn saveDraft(self: *Self, view: *Panel, now: u64) void {
     const clip = if (view.clipboard) |*state| state else return;
     const draft = clip.draft orelse return;
     if (clip.status != .draft_ready or self.clipboard_fd >= 0) return;
+    self.display.input.cancelActiveRepeat();
     if (draft.len == 0) {
         clip.draft_notice = .empty;
     } else {
@@ -850,6 +853,7 @@ fn saveDraft(self: *Self, view: *Panel, now: u64) void {
 fn cancelDraft(self: *Self, view: *Panel, owner: *Panel, now: u64) void {
     const clip = if (view.clipboard) |*state| state else return;
     if (clip.draft == null or clipboardBusy(view)) return;
+    self.display.input.cancelActiveRepeat();
     const reload = clip.status == .draft_unconfirmed;
     view.clearDraft();
     clip.status = .ready;
@@ -907,6 +911,7 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
             if (!clipboardReady(clip.status) or id < clip.base or id - clip.base >= clip.page.len) return true;
             const entry = clip.page.items[id - clip.base];
             if (entry.image or entry.bytes > Draft.capacity) return true;
+            self.display.input.cancelActiveRepeat();
             if (self.clipboard_request) |request| {
                 if (request != .preview) return true;
                 clip.after_preview = .{ .draft = entry.key };
@@ -936,6 +941,7 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
     const index = handle - clip.base;
     const key = clip.page.items[index].key;
     if ((kind == .pin and key.pinned) or (kind == .unpin and !key.pinned)) return true;
+    self.display.input.cancelActiveRepeat();
     const edit: ClipboardEdit = .{ .kind = kind, .key = key, .index = index };
     if (self.clipboard_request) |request| {
         if (request != .preview) return true;
@@ -967,7 +973,7 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
     switch (request) {
         .restore => {
             if (same(packet, "ok\n")) {
-                try leaveKeyboard(live.keyboard, null, now);
+                try self.leaveKeyboard(live.keyboard, null, now);
                 return;
             }
             clip.status = .refused;
@@ -1066,10 +1072,42 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
     self.refreshTransient(live.view);
 }
 
+fn admitsRepeat(policy: Shell.Repeat, key: wattle.input.Key) bool {
+    if (policy == .off or key.modifiers.control or key.modifiers.alt or key.modifiers.logo or key.compose_consumed) return false;
+    const xkb = wattle.keysyms;
+    return switch (key.symbol) {
+        xkb.XKB_KEY_Left, xkb.XKB_KEY_Right, xkb.XKB_KEY_Up, xkb.XKB_KEY_Down, xkb.XKB_KEY_Home, xkb.XKB_KEY_End => true,
+        xkb.XKB_KEY_BackSpace, xkb.XKB_KEY_Delete => policy == .text,
+        else => policy == .text and key.utf8().len != 0 and key.utf8()[0] >= 32 and key.utf8()[0] != 127,
+    };
+}
+
+fn repeatAllowed(key: wattle.input.Key) bool {
+    return admitsRepeat(.text, key);
+}
+
+/// Admit a due repeat only after the resident has serviced real descriptor readiness.
+pub fn advanceRepeat(self: *Self, io: std.Io) !void {
+    if (self.display.repeatDeadline() == null) return;
+    // zig-audit: acknowledge discard
+    // reason: An admitted repeat is delivered by the normal next panel turn.
+    _ = try self.display.advanceRepeat(@intCast(std.Io.Clock.awake.now(io).nanoseconds), repeatAllowed);
+}
+
+fn armRepeat(self: *Self, event: wattle.input.Event, now: u64) !void {
+    // zig-audit: acknowledge discard
+    // reason: A released, superseded, or compositor-disabled press is not repeatable.
+    _ = try self.display.armRepeat(event, now *| std.time.ns_per_ms, 60);
+}
+
 /// Next bounded startup or action wait, or immediate queued input.
 pub fn wait(self: *const Self, now: u64) ?u64 {
     var timeout: ?u64 = self.startup_deadline orelse self.deadline;
     if (self.clipboard_deadline) |end| timeout = @min(timeout orelse end, end);
+    if (self.display.repeatDeadline()) |ns| {
+        const end = (ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms;
+        timeout = @min(timeout orelse end, end);
+    }
     if (self.overlay) |*live| {
         if (live.retire or self.display.input.hasFor(live.panel.surface.surface)) return 0;
         if (live.panel.surface.presents == 0) timeout = @min(timeout orelse live.ready_by, live.ready_by);
@@ -1180,7 +1218,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
                 if (self.popupPanel(panel) != null) {
                     panel.after_leave = null;
                     self.closePopup();
-                    try leaveKeyboard(panel, null, now);
+                    try self.leaveKeyboard(panel, null, now);
                 }
                 panel.refresh(self.vm);
             }
@@ -1272,8 +1310,9 @@ fn requestKeyboard(self: *Self, panel: *Panel, mode: ?Shell.Capture, now: u64) !
     panel.keyboard_deadline = now + 1000;
 }
 
-fn leaveKeyboard(panel: *Panel, target: ?Shell.Action, now: u64) !void {
+fn leaveKeyboard(self: *Self, panel: *Panel, target: ?Shell.Action, now: u64) !void {
     if (panel.keyboard == .idle or panel.keyboard == .releasing) return;
+    self.display.input.cancelActiveRepeat();
     try panel.surface.setLayerKeyboard(false);
     panel.after_leave = if (panel.keyboard == .focused) target else null;
     panel.after_paint = null;
@@ -1287,7 +1326,7 @@ pub fn togglePopup(self: *Self, now: u64) !void {
     if (self.overlay != null) return error.SurfaceKeyboardBusy;
     if (self.popup) |*live| {
         if (clipboardBusy(&live.panel)) return error.ClipboardActionPending;
-        return leaveKeyboard(live.parent, null, now);
+        return self.leaveKeyboard(live.parent, null, now);
     }
     const Anchor = struct { panel: *Panel, bounds: render.Rect };
     var best: ?Anchor = null;
@@ -1349,7 +1388,7 @@ fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
     }
     self.popup = .{ .parent = parent, .panel = .{
         .allocator = self.allocator,
-        .config = .{ .width = spec.width, .height = spec.height, .view = spec.view, .on_key = spec.on_key },
+        .config = .{ .width = spec.width, .height = spec.height, .view = spec.view, .on_key = spec.on_key, .key_repeat = spec.key_repeat },
         .output_len = parent.output_len,
         .surface = surface,
         .renderer = self.renderer,
@@ -1369,7 +1408,7 @@ fn turnPopup(self: *Self, now: u64) !void {
     if (surface.closed) {
         self.closePopup();
         parent.after_leave = null;
-        try leaveKeyboard(parent, null, now);
+        try self.leaveKeyboard(parent, null, now);
         return;
     }
     if (surface.logical) |extent| {
@@ -1402,7 +1441,7 @@ fn turnPopup(self: *Self, now: u64) !void {
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target) or target == .keyboard_capture) continue;
                 if (!self.activateClipboard(panel, parent, target, now, now))
-                    try leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
+                    try self.leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
             },
             else => {},
         }
@@ -1411,7 +1450,7 @@ fn turnPopup(self: *Self, now: u64) !void {
         .closed => {
             self.closePopup();
             parent.after_leave = null;
-            try leaveKeyboard(parent, null, now);
+            try self.leaveKeyboard(parent, null, now);
         },
         .presented => {
             try self.afterPresent(panel, parent, now);
@@ -1429,7 +1468,7 @@ fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
     if (keyboard.keyboard != .focused or !view.painted.contains(pending.action) or
         !currentAction(&view.view, pending.action)) return;
     if (!self.activateClipboard(view, keyboard, pending.action, pending.at, now))
-        try leaveKeyboard(keyboard, pending.action, now);
+        try self.leaveKeyboard(keyboard, pending.action, now);
 }
 
 fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
@@ -1477,7 +1516,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 return;
             }
             if (self.popupPanel(panel) != null) self.closePopup() else panel.refresh(self.vm);
-        } else try leaveKeyboard(panel, null, now);
+        } else try self.leaveKeyboard(panel, null, now);
     };
     for (0..64) |_| {
         const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
@@ -1495,8 +1534,19 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             .key => |key| {
                 if (panel.keyboard != .focused) continue;
                 const view = self.popupPanel(panel) orelse panel;
-                if (clipboardBusy(view)) continue;
-                const input = if (key.pressed and (panel.keyboard_mode != null or view != panel or panel.standalone)) key.utf8() else "";
+                if (key.pressed and !key.repeated) self.display.input.cancelActiveRepeat();
+                if (clipboardBusy(view)) {
+                    self.display.input.cancelActiveRepeat();
+                    continue;
+                }
+                const in_draft = if (view.clipboard) |clip| clip.draft != null else false;
+                const policy: Shell.Repeat = if (in_draft) .text else view.config.key_repeat;
+                const repeatable = admitsRepeat(policy, key);
+                if (key.repeated and !repeatable) {
+                    self.display.input.cancelActiveRepeat();
+                    continue;
+                }
+                const input = if (key.pressed and (panel.keyboard_mode != null or view != panel or panel.standalone or policy == .text)) key.utf8() else "";
                 // A popup may recognize a modifier chord on press, but decide
                 // to release its lease only after the chord's key has gone up.
                 const shortcut_press = key.pressed and (view != panel or panel.standalone) and key.modifiers.logo;
@@ -1512,9 +1562,11 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         .alt = key.modifiers.alt,
                         .logo = key.modifiers.logo,
                     }, now);
+                    if (key.pressed and !key.repeated and repeatable and clip.status == .draft_ready)
+                        try self.armRepeat(event.input, now);
                     continue;
                 };
-                if (key.repeated or ((key.pressed or key.compose_consumed) and input.len == 0 and !shortcut_press)) continue;
+                if ((key.pressed or key.compose_consumed) and !repeatable and input.len == 0 and !shortcut_press) continue;
                 const handler = view.config.on_key orelse continue;
                 var storage: [64]u8 = undefined;
                 const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse if (input.len != 0) "" else continue;
@@ -1523,15 +1575,21 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     .name = name,
                     .text = input,
                     .pressed = key.pressed,
+                    .repeated = key.repeated,
                     .shift = key.modifiers.shift,
                     .control = key.modifiers.control,
                     .alt = key.modifiers.alt,
                     .logo = key.modifiers.logo,
                 }) catch |err| {
                     std.log.warn("Lua layer key rejected: {t} {s}", .{ err, self.vm.vm.lastDiagnostic() });
-                    try leaveKeyboard(panel, null, now);
+                    try self.leaveKeyboard(panel, null, now);
                     continue;
                 };
+                if (key.repeated and effect == .none) {
+                    // Stop repeating once the authored view has no more work.
+                    self.display.input.cancelActiveRepeat();
+                    continue;
+                }
                 switch (effect) {
                     .none => {},
                     .redraw => {
@@ -1539,13 +1597,15 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                             panel.after_paint = null;
                         };
                         view.refresh(self.vm);
+                        if (key.pressed and !key.repeated and repeatable)
+                            try self.armRepeat(event.input, now);
                     },
-                    .leave => try leaveKeyboard(panel, null, now),
+                    .leave => try self.leaveKeyboard(panel, null, now),
                     .activate => |target| {
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
                         if (view.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
                             if (!self.activateClipboard(view, panel, target, now, now))
-                                try leaveKeyboard(panel, target, now);
+                                try self.leaveKeyboard(panel, target, now);
                         } else if (target == .app_launch or target == .clipboard_restore) {
                             // Fast Enter waits for the matching result to actually be presented.
                             panel.after_paint = .{ .action = target, .at = now };
@@ -1573,7 +1633,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         const pressed_inside = panel.right_pressed;
                         panel.right_pressed = false;
                         if (inside and pressed_inside) {
-                            if (panel.keyboard == .idle) try self.requestKeyboard(panel, null, now) else try leaveKeyboard(panel, null, now);
+                            if (panel.keyboard == .idle) try self.requestKeyboard(panel, null, now) else try self.leaveKeyboard(panel, null, now);
                         }
                     }
                     continue;
@@ -1600,7 +1660,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     continue;
                 } else if (target == .popup_toggle) {
                     if (self.popupPanel(panel) != null) {
-                        try leaveKeyboard(panel, null, now);
+                        try self.leaveKeyboard(panel, null, now);
                     } else self.openPopup(panel, hit.?.bounds, now) catch |err| {
                         std.log.warn("anchored popup unavailable: {t}", .{err});
                     };
@@ -1610,8 +1670,8 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     }
                 } else if (panel.keyboard == .focused) {
                     if (self.popupPanel(panel) != null) {
-                        try leaveKeyboard(panel, null, now);
-                    } else try leaveKeyboard(panel, target, now);
+                        try self.leaveKeyboard(panel, null, now);
+                    } else try self.leaveKeyboard(panel, target, now);
                 } else if (panel.keyboard == .idle) self.sendAction(panel, target, now);
             },
             else => {},
@@ -1848,4 +1908,36 @@ test "ellipsis is shaped as part of a fitting prefix and never splits a grapheme
         try t.expectEqualStrings("", try ellipsize(painter, sample, 0, &scratch));
         try t.expectEqualStrings(sample, try ellipsize(painter, sample, try painter.width(sample), &scratch));
     }
+}
+
+test "repeat policy admits navigation and text without arming history mutation or shortcuts" {
+    const t = std.testing;
+    const xkb = wattle.keysyms;
+    var key: wattle.input.Key = .{
+        .code = 0,
+        .symbol = xkb.XKB_KEY_Down,
+        .serial = null,
+        .time = null,
+        .pressed = true,
+        .repeatable = true,
+        .modifiers = .{},
+    };
+    try t.expect(!admitsRepeat(.off, key) and admitsRepeat(.navigation, key));
+    for ([_]u32{ xkb.XKB_KEY_BackSpace, xkb.XKB_KEY_Delete }) |symbol| {
+        key.symbol = symbol;
+        try t.expect(!admitsRepeat(.navigation, key) and admitsRepeat(.text, key));
+    }
+    for ([_]u32{ xkb.XKB_KEY_Return, xkb.XKB_KEY_Escape, xkb.XKB_KEY_Tab }) |symbol| {
+        key.symbol = symbol;
+        try t.expect(!admitsRepeat(.text, key));
+    }
+    key.symbol = xkb.XKB_KEY_s;
+    key.text[0] = 's';
+    key.text_len = 1;
+    try t.expect(admitsRepeat(.text, key) and !admitsRepeat(.navigation, key));
+    key.modifiers.control = true;
+    try t.expect(!admitsRepeat(.text, key));
+    key.modifiers.control = false;
+    key.compose_consumed = true;
+    try t.expect(!admitsRepeat(.text, key));
 }

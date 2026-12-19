@@ -55,18 +55,31 @@ pub const AppQuery = struct {
 const SurfaceName = @import("surface_name.zig");
 const MenuTarget = struct { item: u32, generation: u64, row: i32 };
 
-/// One anchored view hosted by its parent layer; geometry is in logical units.
+/// Opt-in repeat policy for authored navigation and text fields.
+pub const Repeat = enum {
+    off,
+    navigation,
+    text,
+
+    fn parse(value: Lua.Value) !Repeat {
+        return std.meta.stringToEnum(Repeat, value.string() orelse return error.ExpectedString) orelse error.LayerConfig;
+    }
+};
+
+/// Authored anchored surface with bounded dimensions and its own key policy.
 pub const Popup = struct {
     width: u32,
     height: u32,
     view: Lua.Callback,
     on_key: Lua.Callback,
+    key_repeat: Repeat = .off,
 
     fn parse(vm: *Lua, value: Lua.Value) !Popup {
         var width: ?u32 = null;
         var height: ?u32 = null;
         var view: ?Lua.Callback = null;
         var on_key: ?Lua.Callback = null;
+        var key_repeat: Repeat = .off;
         var fields = try value.table();
         defer fields.deinit();
         while (fields.next()) |entry| {
@@ -79,12 +92,14 @@ pub const Popup = struct {
                 view = try vm.retain(entry.value);
             } else if (eq(key, "on_key")) {
                 on_key = try vm.retain(entry.value);
+            } else if (eq(key, "key_repeat")) {
+                key_repeat = try Repeat.parse(entry.value);
             } else return error.UnknownField;
         }
         const w = width orelse return error.PopupConfig;
         const h = height orelse return error.PopupConfig;
         if (w == 0 or h == 0 or @as(u64, w) * h > 512 * 1024) return error.PopupConfig;
-        return .{ .width = w, .height = h, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig };
+        return .{ .width = w, .height = h, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .key_repeat = key_repeat };
     }
 };
 
@@ -110,6 +125,7 @@ pub const Layer = struct {
     reserve: bool = true,
     view: Lua.Callback,
     on_key: ?Lua.Callback = null,
+    key_repeat: Repeat = .off,
     popup: ?Popup = null,
 
     /// Copy the layer options while the startup result is borrowed.
@@ -132,13 +148,15 @@ pub const Layer = struct {
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font")))
+            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat")))
                 return error.SurfaceConfig;
             if (eq(key, "view")) {
                 config.view = try vm.retain(entry.value);
                 has_render = true;
             } else if (eq(key, "on_key")) {
                 config.on_key = try vm.retain(entry.value);
+            } else if (eq(key, "key_repeat")) {
+                config.key_repeat = try Repeat.parse(entry.value);
             } else if (eq(key, "popup")) {
                 config.popup = try Popup.parse(vm, entry.value);
             } else if (eq(key, "output")) {
@@ -165,7 +183,7 @@ pub const Layer = struct {
             } else return error.UnknownField;
         }
         const horizontal = config.edge == .top or config.edge == .bottom;
-        if (!has_render or config.width == 0 or config.height == 0 or
+        if (!has_render or (config.key_repeat != .off and config.on_key == null) or config.width == 0 or config.height == 0 or
             @as(u64, config.width) * config.height > 4 * 1024 * 1024 or
             (config.fill_width and !horizontal) or (config.fill_height and horizontal))
             return error.LayerConfig;
@@ -679,11 +697,12 @@ fn writeAppIcon(out: *std.Io.Writer, name: ?[]const u8, cache: ?*const AppIcons)
 /// The authored key callback can redraw, leave, or return a normal focus action.
 pub const KeyEffect = union(enum) { none, redraw, leave, activate: Action };
 
-/// Stable Lua key data for one real key release on an entered layer.
+/// Stable Lua key data for a physical transition or admitted repeat.
 pub const Key = struct {
     name: []const u8,
     text: []const u8 = "",
     pressed: bool = false,
+    repeated: bool = false,
     shift: bool = false,
     control: bool = false,
     alt: bool = false,
@@ -701,7 +720,7 @@ pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
         try out.writeAll(",text=");
         try literal(&out, key.text);
     }
-    try out.print(",pressed={},shift={},control={},alt={},logo={}}}", .{ key.pressed, key.shift, key.control, key.alt, key.logo });
+    try out.print(",pressed={},repeated={},shift={},control={},alt={},logo={}}}", .{ key.pressed, key.repeated, key.shift, key.control, key.alt, key.logo });
     // zig-audit: acknowledge discard
     // reason: The bounded callback consumes this protected chunk's result.
     _ = try vm.run(out.buffered());
@@ -719,7 +738,7 @@ pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
             effect = if (eq(name, "redraw")) .redraw else if (eq(name, "leave")) .leave else return error.UnknownField;
         } else return error.InvalidKeyEffect;
     }
-    return effect;
+    return if (key.repeated and effect != .redraw) .none else effect;
 }
 
 fn eq(a: []const u8, b: []const u8) bool {

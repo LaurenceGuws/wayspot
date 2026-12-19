@@ -181,7 +181,7 @@ end
 return function()
     local selected, entries, page_handle, capacity = 1, {}, nil, 0
     return layer.new {
-        width = 684, height = 426, monospace_font = theme.monospace_font,
+        width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "navigation",
         view = function()
             local page, status, preferred = clipboard.list()
             entries = page or {}
@@ -240,16 +240,18 @@ return function()
             }
         end,
         on_key = function(key)
-            if key.pressed or key.control or key.alt or key.logo then return end
+            if key.control or key.alt or key.logo then return end
+            if key.name == "Up" or key.name == "Down" then
+                if not key.pressed or capacity == 0 then return end
+                local next_row = selected + (key.name == "Down" and 1 or -1)
+                if next_row < 1 or next_row > #entries then return end
+                selected = next_row
+                return true
+            end
+            if key.pressed then return end
             if key.name == "Escape" then return keyboard.leave() end
             if capacity == 0 then return end
-            if key.name == "Down" and selected < #entries then
-                selected = selected + 1
-                return true
-            elseif key.name == "Up" and selected > 1 then
-                selected = selected - 1
-                return true
-            elseif key.name == "Return" then
+            if key.name == "Return" then
                 return clipboard.restore(entries[selected])
             elseif key.name == "p" or key.name == "P" then
                 return pin_action(entries[selected])

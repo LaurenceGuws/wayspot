@@ -205,6 +205,13 @@ Enter focuses it, and Escape or another right-click leaves keyboard mode.
 Selection is per bar, and ordinary left-click still works. Keyboard mode
 expires after 15 seconds of inactivity.
 
+Authored surfaces can opt into `key_repeat = "navigation"` for arrows and
+Home/End, or `"text"` to also repeat printable input, Backspace and Delete
+in a text field. Read navigation on `key.pressed`; repeated presses carry
+`key.repeated` and may only request a redraw. Enter, Escape and modified
+shortcuts do not repeat. Timing comes from Wayland's keyboard settings;
+releasing the key or losing keyboard focus ends the repeat.
+
 The bar uses three resident modules:
 
 - `wayspot.notifications.active()` returns the current notification, with its

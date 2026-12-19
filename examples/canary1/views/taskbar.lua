@@ -22,10 +22,14 @@ local function taskbar(output)
     return layer.new {
         output = output.name,
         edge = "bottom", width = "fill", height = bar_height, margin = 8, reserve = true,
+        key_repeat = "navigation",
         on_key = function(key)
             if key.control or key.alt or key.logo then return end
-            if key.name == "Escape" then return keyboard.leave() end
-            if key.name == "Return" and selected then return focus.workspace(selected) end
+            if not key.pressed then
+                if key.name == "Escape" then return keyboard.leave() end
+                if key.name == "Return" and selected then return focus.workspace(selected) end
+                return
+            end
             local delta = key.name == previous_key and -1 or key.name == next_key and 1
             if not delta then return end
             for index, workspace_id in ipairs(visible_workspaces) do

@@ -492,8 +492,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .layer_focus = pollFd(if (layer) |panel| panel.receipt else -1),
             .layer_clipboard = pollFd(if (layer) |panel| panel.clipboard_fd else -1),
         });
-        const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;
-        if (ready == 0) continue;
+        if ((try pollTurn(init.io, &fds.values, timeout)) == null) continue;
         if (fds.get(.stop).revents != 0) {
             try Stop.consume(init.io, stop.fd);
             if (notifications) |*service| try service.flush();
@@ -515,6 +514,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             panel.receiveClipboard(init.io, now(init.io)) catch |err| retireLayer(&layer, err);
         if (layer) |panel| if (fds.get(.layer_focus).revents != 0)
             panel.receiveFocus() catch |err| std.log.warn("layer focus: {t}", .{err});
+        if (layer) |panel| panel.advanceRepeat(init.io) catch |err| retireLayer(&layer, err);
     }
 }
 
@@ -928,6 +928,9 @@ test "Lua key can return the same focus target as a painted button" {
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Escape" })) == .leave);
     const intent = try Shell.onKey(&vm, on_key, .{ .name = "Return" });
     try t.expectEqual(view.nodes[0].action.?, intent.activate);
+    try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Return", .pressed = true, .repeated = true })) == .none);
+    try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Escape", .pressed = true, .repeated = true })) == .none);
+    try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Tab", .pressed = true, .repeated = true })) == .redraw);
 }
 
 test "notification count is demand tracked and distinguishes zero from unavailable" {
@@ -1358,7 +1361,7 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     const layer = config.layer.?;
     try t.expectEqual(@as(?u64, 100), (try Shell.render(&vm, layer, state)).clipboard_preview);
     for (0..6) |_| {
-        try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Down" })) == .redraw);
+        try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Down", .pressed = true })) == .redraw);
         const frame = try Shell.render(&vm, layer, state);
         try t.expect(frame.clipboard_preview != null);
     }

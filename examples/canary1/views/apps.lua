@@ -21,40 +21,38 @@ return function()
             end
         end
         if key.control or key.alt or key.logo then return end
-        if key.text then
+        if key.name == "BackSpace" then
+            if not key.pressed or #query == 0 then return end
+            local index = #query
+            -- Skip UTF-8 continuation bytes so Backspace never splits a codepoint.
+            while index > 1 and (string.byte(query, index) & 0xc0) == 0x80 do index = index - 1 end
+            query, app_index = string.sub(query, 1, index - 1), 1
+            return true
+        elseif key.text then
             local input = string.gsub(key.text, "%c", "")
             if input ~= "" and #query + #input <= 80 then
                 query, app_index = query .. input, 1
                 return true
             end
             return
-        end
-        if key.name == "Escape" then return keyboard.leave() end
-        if key.name == "BackSpace" and #query > 0 then
-            local index = #query
-            -- Skip UTF-8 continuation bytes so Backspace never splits a codepoint.
-            while index > 1 and (string.byte(query, index) & 0xc0) == 0x80 do
-                index = index - 1
-            end
-            query, app_index = string.sub(query, 1, index - 1), 1
-            return true
-        end
-        if key.name == "Return" and visible_apps[app_index] then
+        elseif key.name == "Escape" and not key.pressed then
+            return keyboard.leave()
+        elseif key.name == "Return" and not key.pressed and visible_apps[app_index] then
             return apps.launch(visible_apps[app_index].id)
         end
         if #visible_apps == 0 then return end
-        local backwards = key.name == "Up" or key.name == "Left" or key.name == "ISO_Left_Tab"
-        local forwards = key.name == "Down" or key.name == "Right" or key.name == "Tab"
-        if backwards or forwards then
-            local delta = (backwards or key.name == "Tab" and key.shift) and -1 or 1
-            app_index = (app_index - 1 + delta) % #visible_apps + 1
-            return true
-        end
+        local arrows_back = key.name == "Up" or key.name == "Left"
+        local arrows_forward = key.name == "Down" or key.name == "Right"
+        local tab = not key.pressed and (key.name == "Tab" or key.name == "ISO_Left_Tab")
+        if not (key.pressed and (arrows_back or arrows_forward) or tab) then return end
+        local backwards = arrows_back or tab and (key.shift or key.name == "ISO_Left_Tab")
+        app_index = (app_index - 1 + (backwards and -1 or 1)) % #visible_apps + 1
+        return true
     end
 
     return layer.new {
         width = 360, height = 302,
-        on_key = launcher_key,
+        on_key = launcher_key, key_repeat = "text",
         view = function()
             local width, height = layer.size()
             local inset, gap, row_height = 10, 5, 35
