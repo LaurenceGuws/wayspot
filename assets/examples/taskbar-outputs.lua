@@ -9,10 +9,10 @@ local focus = require("snowman.focus")
 
 local function bar(output)
     -- A small example of sizing against logical output height, not mode pixels.
-    local height = output.logical and math.max(32, math.min(56, output.logical.height // 16)) or 44
+    local bar_height = output.logical and math.max(32, math.min(56, output.logical.height // 16)) or 44
     return layer.new {
         output = output.name,
-        edge = "bottom", width = "fill", height = height,
+        edge = "bottom", width = "fill", height = bar_height,
         margin = 8, reserve = true,
         view = function()
             local width, height = layer.size()
