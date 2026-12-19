@@ -9,7 +9,8 @@ const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/service.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
 const Watcher = @import("tray/watcher.zig").Watcher;
-const Taskbar = @import("taskbar.zig");
+const LayerSurface = @import("layer_surface.zig");
+const Shell = @import("shell.zig");
 
 const config_capacity = 16 * 1024;
 
@@ -22,9 +23,9 @@ const PollSet = std.enums.EnumArray(enum {
     notifications,
     tray,
     wallpaper,
-    taskbar_display,
-    taskbar_desktop,
-    taskbar_focus,
+    layer_display,
+    layer_desktop,
+    layer_focus,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
@@ -36,7 +37,7 @@ pub const Config = struct {
     tray: bool = true,
     wallpaper: ?[]const u8 = null,
     clipboard: ?Clipboard.Config = null,
-    panel: ?Taskbar.Config = null,
+    layer: ?Shell.Layer = null,
 };
 
 const LegacyConfig = struct {
@@ -66,8 +67,8 @@ pub fn request(init: std.process.Init, command: Control.Command) !void {
     } else if (!std.mem.eql(u8, reply, "ok\n")) return error.ControlReceiptInvalid;
 }
 
-fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, explicit: ?[]const u8) !Config {
-    if (explicit) |path| return readProfile(init.io, allocator, path);
+fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Lua, explicit: ?[]const u8) !Config {
+    if (explicit) |path| return readProfile(init.io, allocator, vm, path);
     const xdg = init.environ_map.get("XDG_CONFIG_HOME") orelse "";
     const root = if (std.fs.path.isAbsolute(xdg))
         try std.fs.path.join(init.gpa, &.{ xdg, "wayspot" })
@@ -92,7 +93,7 @@ fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, explicit: ?[
     for (profiles) |name| {
         const path = try std.fs.path.join(init.gpa, &.{ root, name });
         defer init.gpa.free(path);
-        return readProfile(init.io, allocator, path) catch |err| switch (err) {
+        return readProfile(init.io, allocator, vm, path) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
@@ -101,22 +102,19 @@ fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, explicit: ?[
     return error.FileNotFound;
 }
 
-fn readProfile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config {
+fn readProfile(io: std.Io, allocator: std.mem.Allocator, vm: *Lua, path: []const u8) !Config {
     var storage: [config_capacity]u8 = undefined;
     const bytes = try config_file.read(io, path, &storage);
-    if (std.mem.endsWith(u8, path, ".lua")) return parseLuaConfig(allocator, bytes);
+    if (std.mem.endsWith(u8, path, ".lua")) return parseLuaConfig(allocator, vm, bytes);
     const raw = try std.json.parseFromSliceLeaky(LegacyConfig, allocator, bytes, .{ .allocate = .alloc_always });
     return .{ .shell = raw.shell, .picker = raw.picker, .notifications = raw.notifications, .tray = raw.tray, .wallpaper = raw.wallpaper, .clipboard = raw.clipboard };
 }
 
-// No globals are needed to return a config table. Copy data while the VM
-// is alive, then retire it before acquiring any desktop capability.
-fn parseLuaConfig(allocator: std.mem.Allocator, source: []const u8) !Config {
-    var lua: Lua = undefined;
-    try lua.init(.{ .source_bytes = config_capacity - 1 });
-    defer lua.deinit();
-    const value = try lua.run(source);
+// The resident owns the VM; profiles without a view only use it at startup.
+fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Lua, source: []const u8) !Config {
+    const value = try Shell.configure(vm, allocator, source);
     var fields = try value.table();
+    defer vm.discardResult();
     defer fields.deinit();
     var config: Config = .{};
     while (fields.next()) |entry| {
@@ -131,8 +129,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, source: []const u8) !Config {
             config.wallpaper = try allocator.dupe(u8, path);
         } else if (std.mem.eql(u8, key, "clipboard")) {
             config.clipboard = try parseClipboardConfig(allocator, entry.value);
-        } else if (std.mem.eql(u8, key, "panel")) {
-            config.panel = try Taskbar.Config.parse(allocator, entry.value);
+        } else if (std.mem.eql(u8, key, "layer")) {
+            config.layer = try Shell.Layer.parse(allocator, entry.value);
         } else return error.UnknownField;
     }
     return config;
@@ -174,7 +172,10 @@ fn parseClipboardConfig(allocator: std.mem.Allocator, value: Lua.Value) !Clipboa
 pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
-    const config = try readConfig(init, arena.allocator(), path);
+    var vm: Lua = undefined;
+    try Shell.init(&vm);
+    defer vm.deinit();
+    const config = try readConfig(init, arena.allocator(), &vm, path);
     if (config.shell != null) std.log.warn("shell configuration is inactive in this service-only build", .{});
     if (config.wallpaper) |root| if (!std.fs.path.isAbsolute(root)) return error.WallpaperRootInvalid;
     if (config.clipboard) |capture| {
@@ -201,11 +202,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var clipboard: Clipboard.Resident = .{};
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
-    var taskbar: ?*Taskbar = if (config.panel) |panel| Taskbar.open(init, panel, now(init.io)) catch |err| blk: {
-        std.log.warn("taskbar unavailable: {t}", .{err});
+    var layer: ?*LayerSurface = if (config.layer) |panel| LayerSurface.open(init, &vm, panel, now(init.io)) catch |err| blk: {
+        std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
-    defer if (taskbar) |panel| panel.close();
+    defer if (layer) |panel| panel.close();
     var rotating = false;
     var tray_retry: ?u64 = null;
     var notification_ready = notifications != null;
@@ -273,7 +274,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         .wallpaper_outputs = if (wallpaper) |*service| service.count() else 0,
                         .tray = config.tray,
                         .tray_items = if (tray) |*service| service.count() else 0,
-                        .taskbar = if (taskbar) |panel| if (panel.hasPresented()) @as([]const u8, "visible") else "starting" else if (config.panel != null) "failed" else "disabled",
+                        .layer = if (layer) |panel| if (panel.hasPresented()) @as([]const u8, "visible") else "starting" else if (config.layer != null) "failed" else "disabled",
                     }, .{}, &writer);
                     try writer.writeByte('\n');
                     control.reply(writer.buffered());
@@ -300,18 +301,18 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
             }
         }
-        if (taskbar) |panel| panel.turn(init.environ_map, now(init.io)) catch |err| retireTaskbar(&taskbar, err);
+        if (layer) |panel| panel.turn(init.environ_map, now(init.io)) catch |err| retireLayer(&layer, err);
         const time = now(init.io);
         var timeout: ?u64 = if (notification_ready or tray_ready) 0 else null;
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
         if (control.deadline) |end| shorten(&timeout, end -| time);
-        const taskbar_display = if (taskbar) |panel| panel.displayPoll() catch |err| blk: {
-            retireTaskbar(&taskbar, err);
+        const layer_display = if (layer) |panel| panel.displayPoll() catch |err| blk: {
+            retireLayer(&layer, err);
             break :blk pollFd(-1);
         } else pollFd(-1);
-        if (taskbar) |panel| if (panel.wait(time)) |ms| shorten(&timeout, ms);
+        if (layer) |panel| if (panel.wait(time)) |ms| shorten(&timeout, ms);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
@@ -319,9 +320,9 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
-            .taskbar_display = taskbar_display,
-            .taskbar_desktop = pollFd(if (taskbar) |panel| panel.watch else -1),
-            .taskbar_focus = pollFd(if (taskbar) |panel| panel.receipt else -1),
+            .layer_display = layer_display,
+            .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
+            .layer_focus = pollFd(if (layer) |panel| panel.receipt else -1),
         });
         const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;
         if (ready == 0) continue;
@@ -334,21 +335,21 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         notification_ready = notification_ready or fds.get(.notifications).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
-        if (taskbar) |panel| if (fds.get(.taskbar_display).revents != 0)
-            panel.advanceDisplay(fds.get(.taskbar_display).revents) catch |err| retireTaskbar(&taskbar, err);
-        if (taskbar) |panel| if (fds.get(.taskbar_desktop).revents != 0)
-            panel.observe() catch |err| retireTaskbar(&taskbar, err);
-        if (taskbar) |panel| if (fds.get(.taskbar_focus).revents != 0)
-            panel.receiveFocus() catch |err| std.log.warn("taskbar focus: {t}", .{err});
+        if (layer) |panel| if (fds.get(.layer_display).revents != 0)
+            panel.advanceDisplay(fds.get(.layer_display).revents) catch |err| retireLayer(&layer, err);
+        if (layer) |panel| if (fds.get(.layer_desktop).revents != 0)
+            panel.observe() catch |err| retireLayer(&layer, err);
+        if (layer) |panel| if (fds.get(.layer_focus).revents != 0)
+            panel.receiveFocus() catch |err| std.log.warn("layer focus: {t}", .{err});
     }
 }
 
 // zig-audit: acknowledge anyerror
 // reason: An optional panel's transport or presentation error must not stop resident capabilities.
-fn retireTaskbar(taskbar: *?*Taskbar, err: anyerror) void {
-    std.log.warn("taskbar retired: {t}", .{err});
-    if (taskbar.*) |bar| bar.close();
-    taskbar.* = null;
+fn retireLayer(layer: *?*LayerSurface, err: anyerror) void {
+    std.log.warn("layer retired: {t}", .{err});
+    if (layer.*) |bar| bar.close();
+    layer.* = null;
 }
 
 // An interrupted wait belongs to the deadline owner, not a relative-timeout
@@ -474,13 +475,16 @@ test "clipboard capture requires explicit private path and validated limits" {
     try t.expectError(error.InvalidClipboardLimits, invalid.validate());
 }
 
-test "resident Lua config has the same policy and owns data after Lua closes" {
+test "resident Lua config has the copies its service policy out of Lua" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const off = try parseLuaConfig(arena.allocator(), "return { wallpaper = nil, clipboard = nil }");
+    var vm: Lua = undefined;
+    try Shell.init(&vm);
+    defer vm.deinit();
+    const off = try parseLuaConfig(arena.allocator(), &vm, "return { wallpaper = nil, clipboard = nil }");
     try t.expect(off.notifications and off.tray and off.wallpaper == null and off.clipboard == null);
-    const value = try parseLuaConfig(arena.allocator(),
+    const value = try parseLuaConfig(arena.allocator(), &vm,
         \\local home = "/fixture"
         \\return {
         \\    notifications = false, tray = true, wallpaper = home .. "/images",
@@ -500,14 +504,73 @@ test "resident Lua refuses unknown keys, wrong types and unbounded scripts" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try t.expectError(error.ExpectedTable, parseLuaConfig(a, "return false"));
-    try t.expectError(error.ExpectedConfigKey, parseLuaConfig(a, "return { true }"));
-    try t.expectError(error.ExpectedBoolean, parseLuaConfig(a, "return { notifications = 1 }"));
-    try t.expectError(error.UnknownField, parseLuaConfig(a, "return { notification = true }"));
-    try t.expectError(error.UnknownField, parseLuaConfig(a, "return { clipboard = { directory = '/private', limits = { day = 3 } } }"));
-    try t.expectError(error.MissingField, parseLuaConfig(a, "return { clipboard = {} }"));
-    try t.expectError(error.ExpectedInteger, parseLuaConfig(a, "return { clipboard = { directory = '/private', limits = { entries = 1.5 } } }"));
-    try t.expectError(error.InvalidClipboardLimits, parseLuaConfig(a, "return { clipboard = { directory = '/private', limits = { days = -1 } } }"));
-    try t.expectError(error.ScriptRejected, parseLuaConfig(a, "return os.getenv('HOME')"));
-    try t.expectError(error.InstructionLimit, parseLuaConfig(a, "while true do end"));
+    var vm: Lua = undefined;
+    try Shell.init(&vm);
+    defer vm.deinit();
+    try t.expectError(error.ExpectedTable, parseLuaConfig(a, &vm, "return false"));
+    try t.expectError(error.ExpectedConfigKey, parseLuaConfig(a, &vm, "return { true }"));
+    try t.expectError(error.ExpectedBoolean, parseLuaConfig(a, &vm, "return { notifications = 1 }"));
+    try t.expectError(error.UnknownField, parseLuaConfig(a, &vm, "return { notification = true }"));
+    try t.expectError(error.UnknownField, parseLuaConfig(a, &vm, "return { clipboard = { directory = '/private', limits = { day = 3 } } }"));
+    try t.expectError(error.MissingField, parseLuaConfig(a, &vm, "return { clipboard = {} }"));
+    try t.expectError(error.ExpectedInteger, parseLuaConfig(a, &vm, "return { clipboard = { directory = '/private', limits = { entries = 1.5 } } }"));
+    try t.expectError(error.InvalidClipboardLimits, parseLuaConfig(a, &vm, "return { clipboard = { directory = '/private', limits = { days = -1 } } }"));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(a, &vm, "return os.getenv('HOME')"));
+    try t.expectError(error.InstructionLimit, parseLuaConfig(a, &vm, "while true do end"));
+}
+
+test "Lua modules author geometry and focus intent from the active desktop" {
+    const t = std.testing;
+    var vm: Lua = undefined;
+    try Shell.init(&vm);
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local ui = require("wayspot.ui")
+        \\local desktop = require("wayspot.desktop")
+        \\return { layer = ui.layer {
+        \\    width = 90, height = 80, edge = "left",
+        \\    view = function(state)
+        \\        local children = {}
+        \\        for _, window in ipairs(state.windows) do
+        \\            children[#children + 1] = ui.button {
+        \\                height = 20, text = window.title, fill = window.active and 0x123456 or 0x444444,
+        \\                action = desktop.focusWindow(window.id),
+        \\            }
+        \\        end
+        \\        return ui.column { children = children }
+        \\    end,
+        \\} }
+    );
+    const Desktop = @import("shell_desktop.zig");
+    var snapshot: Desktop.Snapshot = .{ .focused = 3, .window_count = 2 };
+    const title = "quote \" slash \\ braces {}";
+    snapshot.windows[0] = .{ .id = 2, .len = title.len };
+    @memcpy(snapshot.windows[0].bytes[0..title.len], title);
+    snapshot.windows[1] = .{ .id = 3, .len = 1 };
+    snapshot.windows[1].bytes[0] = '3';
+    const first = try Shell.renderFrame(&vm, config.layer.?, &snapshot);
+    try t.expectEqual(2, first.count);
+    try t.expectEqualStrings(title, first.nodes[0].bytes[0..first.nodes[0].len]);
+    try t.expectEqual(20, first.nodes[1].y);
+    try t.expectEqual(3, first.nodes[1].action.?.id);
+    try t.expectEqual(0x123456, first.nodes[1].fill.?);
+    snapshot.focused = 2;
+    const next = try Shell.renderFrame(&vm, config.layer.?, &snapshot);
+    try t.expectEqual(0x123456, next.nodes[0].fill.?);
+    try t.expectEqual(0x444444, next.nodes[1].fill.?);
+}
+
+test "Lua shell rejects a filesystem import, old taskbar schema and invalid views" {
+    const t = std.testing;
+    var vm: Lua = undefined;
+    try Shell.init(&vm);
+    defer vm.deinit();
+    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('os')"));
+    try t.expectError(error.UnknownField, parseLuaConfig(t.allocator, &vm, "return { panel = {} }"));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return { layer = { view = true } }"));
+    const bad = try parseLuaConfig(t.allocator, &vm,
+        \\return { layer = { view = function(_) while true do end end } }
+    );
+    const Desktop = @import("shell_desktop.zig");
+    try t.expectError(error.InstructionLimit, Shell.renderFrame(&vm, bad.layer.?, &@as(Desktop.Snapshot, .{})));
 }

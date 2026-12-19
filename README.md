@@ -59,17 +59,22 @@ return a table with known keys. Set `wallpaper` to an absolute image directory
 to enable it; omit it or use `nil` to leave it off. The old JSON-only
 `picker` and `shell` keys do not enable a UI.
 
-## Taskbar canary
+## Lua shell canary
 
-[The example](assets/examples/taskbar.lua) is an ordinary resident Lua config.
-It shows one taskbar on Snowman. Click a workspace to switch to it or a task
-to focus its window. The task list follows the visible workspace on that
-output. A bar failure leaves configured services running.
+The [taskbar](assets/examples/taskbar.lua) is an ordinary resident config.
+It imports two built-in modules. They do not search the filesystem:
 
-Copy the `panel` table into your normal resident config, or use the example as
-your test session's resident config. It controls the edge, dimensions, colors,
-spacing, and order of label, workspace, and window groups. Edit and restart
-the resident to change it. There is no hot reload yet.
+- **\`wayspot.ui\`**: \`layer\` declares the surface; \`row\`, \`column\`,
+  \`text\`, and \`button\` compose its contents.
+- **\`wayspot.desktop\`**: \`focusWorkspace(id)\` and \`focusWindow(id)\`
+  make action values. The host sends them only on a matching click.
+
+The layer's \`view(state)\` gets the current output's \`workspaces\` and
+\`windows\` arrays. The example uses ordinary Lua loops to choose which
+buttons to render and ordinary expressions to style the active item.
+Zig owns neither the taskbar layout nor its item templates. This canary
+supports one layer and runs the view when the desktop changes, not per
+paint. Edit the config and restart the resident to change the view.
 
 ## Clipboard history
 

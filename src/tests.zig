@@ -17,7 +17,7 @@ test {
         @import("notifications/root.zig"),
         @import("notifications/sound.zig"),
         @import("resident.zig"),
-        @import("taskbar.zig"),
+        @import("layer_surface.zig"),
         @import("shell_desktop.zig"),
         @import("config_file.zig"),
         @import("stop.zig"),
