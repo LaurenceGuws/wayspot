@@ -25,6 +25,28 @@ pub const AppId = struct {
     }
 };
 
+/// Name of an opt-in keyboard capture, supplied by the authored view.
+pub const Capture = struct {
+    bytes: [24]u8 = @splat(0),
+    len: u8 = 0,
+
+    /// Borrow the active name for the view's keyboard state.
+    pub fn text(self: *const Capture) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// One validated application search string, owned independently of Lua.
+pub const AppQuery = struct {
+    bytes: [256]u8 = @splat(0),
+    len: u16 = 0,
+
+    /// Borrow the query for the existing native ranker.
+    pub fn text(self: *const AppQuery) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 const MenuTarget = struct { item: u32, generation: u64, row: i32 };
 
 /// Placement and reservation policy for one authored surface.
@@ -89,6 +111,7 @@ pub const Action = union(enum) {
     tray_invoke: MenuTarget,
     notification_dismiss: u64,
     app_launch: AppId,
+    keyboard_capture: Capture,
 };
 
 /// One copied rectangle with optional paint, text, and click action.
@@ -116,6 +139,7 @@ pub const Frame = struct {
     notifications: bool = false,
     active_notification: bool = false,
     apps: bool = false,
+    apps_query: ?AppQuery = null,
     tray: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
@@ -139,6 +163,18 @@ pub const Frame = struct {
             var use = try value.field("tray");
             defer use.deinit();
             frame.tray = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
+        }
+        {
+            var field = try value.field("apps_query");
+            defer field.deinit();
+            if (field.value) |raw| {
+                var query: AppQuery = .{};
+                const bytes = raw.string() orelse return error.ExpectedString;
+                if (bytes.len > query.bytes.len or !std.unicode.utf8ValidateSlice(bytes)) return error.ViewTextBounds;
+                @memcpy(query.bytes[0..bytes.len], bytes);
+                query.len = @intCast(bytes.len);
+                frame.apps_query = query;
+            }
         }
         var nodes = try value.field("nodes");
         defer nodes.deinit();
@@ -309,11 +345,14 @@ pub const ViewState = struct {
     height: u32,
     desktop: ?*const Snowman.Snapshot = null,
     keyboard_focused: bool = false,
+    keyboard_mode: ?[]const u8 = null,
     notification_count: ?u8 = null,
     active_notification: ?*const Notice = null,
     tray: ?*const Tray.Snapshot = null,
     tray_feed: ?*const TrayFeed = null,
     apps: ?[]const App = null,
+    apps_query: []const u8 = "",
+    apps_matches: []const App = &.{},
 };
 
 /// Render from the current Wayland and resident-owned facts.
@@ -322,6 +361,10 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     var storage: [snapshot_bytes]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
     try out.print("return {{width={d},height={d},keyboard_focused={}", .{ state.width, state.height, state.keyboard_focused });
+    if (state.keyboard_mode) |mode| {
+        try out.writeAll(",keyboard_mode=");
+        try literal(&out, mode);
+    }
     if (state.notification_count) |count| try out.print(",notification_count={d}", .{count});
     if (state.active_notification) |notice| {
         try out.print(",active_notification={{generation={d},received_at={d},summary=", .{ notice.generation, notice.received_at });
@@ -336,16 +379,14 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try out.writeByte('}');
     }
     if (state.apps) |apps| {
-        try out.writeAll(",apps={");
-        for (apps[0..@min(apps.len, 16)]) |app| {
-            if (app.id.len == 0 or app.id.len > @sizeOf(@FieldType(AppId, "bytes"))) continue;
-            try out.writeAll("{id=");
-            try literal(&out, app.id);
-            try out.writeAll(",name=");
-            try literal(&out, utf8Prefix(app.name, 96));
-            try out.writeAll("},");
+        try out.writeAll(",apps_query=");
+        try literal(&out, state.apps_query);
+        try out.writeAll(",apps=");
+        try writeApps(&out, apps);
+        if (state.apps_query.len != 0) {
+            try out.writeAll(",apps_matches=");
+            try writeApps(&out, state.apps_matches);
         }
-        try out.writeByte('}');
     }
     if (state.tray) |data| {
         try out.writeAll(",tray_items={");
@@ -390,12 +431,26 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     return Frame.read(value, state.width, state.height);
 }
 
+fn writeApps(out: *std.Io.Writer, apps: []const App) !void {
+    try out.writeByte('{');
+    for (apps[0..@min(apps.len, 16)]) |app| {
+        if (app.id.len == 0 or app.id.len > Applications.id_capacity) continue;
+        try out.writeAll("{id=");
+        try literal(out, app.id);
+        try out.writeAll(",name=");
+        try literal(out, utf8Prefix(app.name, 96));
+        try out.writeAll("},");
+    }
+    try out.writeByte('}');
+}
+
 /// The authored key callback can redraw, leave, or return a normal focus action.
 pub const KeyEffect = union(enum) { none, redraw, leave, activate: Action };
 
 /// Stable Lua key data for one real key release on an entered layer.
 pub const Key = struct {
     name: []const u8,
+    text: []const u8 = "",
     shift: bool = false,
     control: bool = false,
     alt: bool = false,
@@ -405,10 +460,14 @@ pub const Key = struct {
 /// Dispatch a key to the private callback, without lending out host state.
 pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
     const vm = &runtime.vm;
-    var storage: [384]u8 = undefined;
+    var storage: [640]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
     try out.writeAll("return {name=");
     try literal(&out, key.name);
+    if (key.text.len != 0) {
+        try out.writeAll(",text=");
+        try literal(&out, key.text);
+    }
     try out.print(",shift={},control={},alt={},logo={}}}", .{ key.shift, key.control, key.alt, key.logo });
     // zig-audit: acknowledge discard
     // reason: The bounded callback consumes this protected chunk's result.
@@ -450,12 +509,13 @@ fn checkedText(value: Lua.Value, max: usize) ![]const u8 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
     var row: ?i32 = null;
     var desktop_id: ?AppId = null;
+    var mode: ?Capture = null;
     while (fields.next()) |entry| {
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
         if (eq(key, "kind")) {
@@ -477,10 +537,16 @@ fn action(value: Lua.Value) !Action {
             @memcpy(target.bytes[0..bytes.len], bytes);
             target.len = @intCast(bytes.len);
             desktop_id = target;
+        } else if (eq(key, "mode")) {
+            var capture: Capture = .{};
+            const bytes = try checkedText(entry.value, capture.bytes.len);
+            @memcpy(capture.bytes[0..bytes.len], bytes);
+            capture.len = @intCast(bytes.len);
+            mode = capture;
         } else return error.UnknownField;
     }
     const tag = kind orelse return error.ViewAction;
-    if (tag != .app_launch and id == null) return error.ViewAction;
+    if (tag != .app_launch and tag != .keyboard_capture and id == null) return error.ViewAction;
     const target = id orelse 0;
     return switch (tag) {
         .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
@@ -494,5 +560,6 @@ fn action(value: Lua.Value) !Action {
         } },
         .notification_dismiss => .{ .notification_dismiss = target },
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
+        .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
     };
 }

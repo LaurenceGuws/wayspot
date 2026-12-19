@@ -343,7 +343,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     };
                     if (apps) |*catalogue| {
                         app_rows = try catalogue.search("", Applications.SearchResults.capacity);
-                        mounted.setApps(app_rows.slice());
+                        mounted.setApps(catalogue, app_rows.slice());
                     }
                 }
                 if (mounted.launch_app) |id| {
@@ -863,4 +863,49 @@ test "active notification and application reads copy data, not authority" {
     try t.expectEqualStrings("First Title", frame.nodes[0].bytes[0..frame.nodes[0].len]);
     try t.expectEqual(12, frame.nodes[0].action.?.notification_dismiss);
     try t.expectEqualStrings("test.desktop", frame.nodes[1].action.?.app_launch.text());
+}
+
+test "a Lua keyboard capture requests one exact catalogue query" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const cfg = try parseLuaConfig(t.allocator, &vm,
+        \\local apps = require("wayspot.apps")
+        \\local keyboard = require("wattle.keyboard")
+        \\local button = require("wattle.button")
+        \\local text = require("wattle.text")
+        \\local query = ""
+        \\return {layer = {
+        \\    view = function()
+        \\        if keyboard.mode() ~= "find" then
+        \\            return button.new {text = "Apps", action = keyboard.capture("find")}
+        \\        end
+        \\        local rows, status = apps.search(query)
+        \\        if not rows or #rows == 0 then return text.new {text = status or "empty"} end
+        \\        return button.new {text = rows[1].name, action = apps.launch(rows[1].id)}
+        \\    end,
+        \\    on_key = function(key)
+        \\        if key.text then query = query .. key.text; return true end
+        \\    end,
+        \\}}
+    );
+    const spec = cfg.layer.?;
+    var state: Shell.ViewState = .{ .width = 200, .height = 45 };
+    const idle = try Shell.render(&vm, spec, state);
+    try t.expectEqualStrings("find", idle.nodes[0].action.?.keyboard_capture.text());
+    try t.expect(!idle.apps);
+    const effect = try Shell.onKey(&vm, spec.on_key.?, .{ .name = "", .text = "é" });
+    try t.expect(effect == .redraw);
+    state.keyboard_focused = true;
+    state.keyboard_mode = "find";
+    state.apps = &.{.{ .id = "old.desktop", .name = "Old result" }};
+    const pending = try Shell.render(&vm, spec, state);
+    try t.expectEqualStrings("é", pending.apps_query.?.text());
+    try t.expectEqualStrings("pending", pending.nodes[0].bytes[0..pending.nodes[0].len]);
+    try t.expect(pending.nodes[0].action == null);
+    state.apps_query = "é";
+    state.apps_matches = &.{.{ .id = "new.desktop", .name = "New result" }};
+    const ready = try Shell.render(&vm, spec, state);
+    try t.expectEqualStrings("new.desktop", ready.nodes[0].action.?.app_launch.text());
 }

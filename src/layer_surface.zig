@@ -6,6 +6,7 @@ const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
+const Applications = @import("apps/desktop_files.zig");
 const Notification = @import("notifications/root.zig").Service;
 const TrayFeed = @import("tray/feed.zig").Feed;
 const TrayWatcher = @import("tray/watcher.zig").Watcher;
@@ -63,6 +64,9 @@ const Panel = struct {
     snapshot: ?Snowman.Snapshot = null,
     notifications: ?*const Notification = null,
     apps: ?[]const Shell.App = null,
+    catalogue: ?*const Applications.Discovery = null,
+    apps_query: Shell.AppQuery = .{},
+    apps_matches: Applications.SearchResults = .{},
     tray_feed: ?*const TrayFeed = null,
     tray_snapshot: ?*const Tray.Snapshot = null,
     staged: Hits = .{},
@@ -71,27 +75,48 @@ const Panel = struct {
     right_pressed: bool = false,
     keyboard: enum { idle, requesting, focused, releasing } = .idle,
     keyboard_deadline: ?u64 = null,
+    keyboard_mode: ?Shell.Capture = null,
     after_leave: ?Shell.Action = null,
+    after_paint: ?Shell.Action = null,
     pointer: ?[2]f64 = null,
 
     fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
         const extent = panel.extent orelse return;
         const snapshot = if (panel.snapshot) |*value| value else null;
-        panel.view = Shell.render(vm, panel.config, .{
-            .width = extent.width,
-            .height = extent.height,
-            .desktop = snapshot,
-            .keyboard_focused = panel.keyboard == .focused,
-            .notification_count = if (panel.notifications) |service| service.activeCount() else null,
-            .active_notification = if (panel.notifications) |service| service.active() else null,
-            .apps = panel.apps,
-            .tray = panel.tray_snapshot,
-            .tray_feed = panel.tray_feed,
-        }) catch |err| {
-            std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
+        for (0..2) |_| {
+            const focused = panel.keyboard == .focused;
+            const frame = Shell.render(vm, panel.config, .{
+                .width = extent.width,
+                .height = extent.height,
+                .desktop = snapshot,
+                .keyboard_focused = focused,
+                .keyboard_mode = if (focused) if (panel.keyboard_mode) |*mode| mode.text() else null else null,
+                .notification_count = if (panel.notifications) |service| service.activeCount() else null,
+                .active_notification = if (panel.notifications) |service| service.active() else null,
+                .apps = panel.apps,
+                .apps_query = panel.apps_query.text(),
+                .apps_matches = panel.apps_matches.slice(),
+                .tray = panel.tray_snapshot,
+                .tray_feed = panel.tray_feed,
+            }) catch |err| {
+                std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
+                return;
+            };
+            if (panel.catalogue) |catalogue| if (frame.apps_query) |query| {
+                if (!same(panel.apps_query.text(), query.text())) {
+                    panel.apps_matches = catalogue.search(query.text(), Applications.SearchResults.capacity) catch |err| {
+                        std.log.warn("application search rejected: {t}", .{err});
+                        return;
+                    };
+                    panel.apps_query = query;
+                    continue;
+                }
+            };
+            panel.view = frame;
+            panel.surface.invalidate();
             return;
-        };
-        panel.surface.invalidate();
+        }
+        std.log.warn("application query changed again during one view render", .{});
     }
 
     fn movePointer(panel: *Panel, point: ?[2]f64) void {
@@ -122,6 +147,7 @@ notification_generation: ?u64 = null,
 dismiss_generation: ?u64 = null,
 launch_app: ?Shell.AppId = null,
 apps: ?[]const Shell.App = null,
+catalogue: ?*const Applications.Discovery = null,
 tray_snapshot: ?*const Tray.Snapshot = null,
 tray_revision: ?u64 = null,
 tray_feed: ?*TrayFeed = null,
@@ -235,10 +261,12 @@ pub fn wantsApps(self: *const Self) bool {
 }
 
 /// Publish stable borrowed catalogue rows and refresh its consumers.
-pub fn setApps(self: *Self, apps: []const Shell.App) void {
+pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []const Shell.App) void {
+    self.catalogue = catalogue;
     self.apps = apps;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         panel.apps = apps;
+        panel.catalogue = catalogue;
         if (panel.view.apps) panel.refresh(self.vm);
     };
 }
@@ -385,6 +413,7 @@ fn mount(self: *Self) !bool {
             .output_len = name.len,
             .notifications = self.notifications,
             .apps = self.apps,
+            .catalogue = self.catalogue,
             .tray_snapshot = self.tray_snapshot,
             .tray_feed = if (self.tray_snapshot != null) self.tray_feed else null,
         };
@@ -472,38 +501,56 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
         },
+        .keyboard_capture => {}, // The pointer path acquires capture before dispatch.
+
     }
 }
 
-fn requestKeyboard(self: *Self, panel: *Panel, now: u64) !void {
+fn currentAction(frame: *const Shell.Frame, action: Shell.Action) bool {
+    for (frame.nodes[0..frame.count]) |*node| {
+        if (node.action) |candidate| if (std.meta.eql(candidate, action)) return true;
+    }
+    return false;
+}
+
+fn requestKeyboard(self: *Self, panel: *Panel, mode: ?Shell.Capture, now: u64) !void {
     for (&self.panels) |*slot| if (slot.*) |*other| {
         if (other.keyboard != .idle) return;
     };
     if (panel.surface.presents == 0 or self.receipt >= 0) return;
     try panel.surface.setLayerKeyboard(true);
     panel.keyboard = .requesting;
+    panel.keyboard_mode = mode;
     panel.keyboard_deadline = now + 1000;
 }
 
-fn leaveKeyboard(self: *Self, panel: *Panel, target: ?Shell.Action, now: u64) !void {
+fn leaveKeyboard(panel: *Panel, target: ?Shell.Action, now: u64) !void {
     if (panel.keyboard == .idle or panel.keyboard == .releasing) return;
     try panel.surface.setLayerKeyboard(false);
     panel.after_leave = if (panel.keyboard == .focused) target else null;
+    panel.after_paint = null;
     panel.keyboard = .releasing;
     panel.keyboard_deadline = now + 1000;
-    panel.refresh(self.vm);
 }
 
 fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
     const target = if (panel.keyboard == .releasing) panel.after_leave else null;
     if (panel.keyboard == .focused or panel.keyboard == .requesting) try panel.surface.setLayerKeyboard(false);
     panel.keyboard = .idle;
+    panel.keyboard_mode = null;
     panel.after_leave = null;
+    panel.after_paint = null;
     panel.keyboard_deadline = null;
     panel.refresh(self.vm);
     // Delivery after the compositor's actual leave keeps focus IPC out of
     // the exclusive-layer interval, and checks the latest desktop snapshot.
-    if (target) |action| self.sendAction(panel, action, now);
+    if (target) |action| {
+        // Launch was validated against the painted search result before requesting
+        // leave. That view can disappear during handoff; the catalogue still verifies the ID.
+        if (action == .app_launch) {
+            if (self.launch_app == null) self.launch_app = action.app_launch;
+        } else self.sendAction(panel, action, now);
+    }
 }
 
 fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
@@ -512,9 +559,12 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
     if (panel.keyboard_deadline) |end| if (now >= end) {
         if (panel.keyboard == .releasing) {
             panel.keyboard = .idle;
+            panel.keyboard_mode = null;
             panel.after_leave = null;
+            panel.after_paint = null;
             panel.keyboard_deadline = null;
-        } else try self.leaveKeyboard(panel, null, now);
+            panel.refresh(self.vm);
+        } else try leaveKeyboard(panel, null, now);
     };
     for (0..64) |_| {
         const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
@@ -527,28 +577,37 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             },
             .keyboard_leave => if (panel.keyboard != .idle) try self.keyboardLeft(panel, now),
             .key => |key| {
-                if (panel.keyboard != .focused or key.pressed or key.repeated or key.compose_consumed) continue;
+                if (panel.keyboard != .focused or key.repeated) continue;
+                const input = if (key.pressed and panel.keyboard_mode != null) key.utf8() else "";
+                if ((key.pressed or key.compose_consumed) and input.len == 0) continue;
                 const handler = panel.config.on_key orelse continue;
                 var storage: [64]u8 = undefined;
-                const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse continue;
+                const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse if (input.len != 0) "" else continue;
                 panel.keyboard_deadline = now + 15000;
                 const effect = Shell.onKey(self.vm, handler, .{
                     .name = name,
+                    .text = input,
                     .shift = key.modifiers.shift,
                     .control = key.modifiers.control,
                     .alt = key.modifiers.alt,
                     .logo = key.modifiers.logo,
                 }) catch |err| {
                     std.log.warn("Lua layer key rejected: {t} {s}", .{ err, self.vm.vm.lastDiagnostic() });
-                    try self.leaveKeyboard(panel, null, now);
+                    try leaveKeyboard(panel, null, now);
                     continue;
                 };
                 switch (effect) {
                     .none => {},
                     .redraw => panel.refresh(self.vm),
-                    .leave => try self.leaveKeyboard(panel, null, now),
+                    .leave => try leaveKeyboard(panel, null, now),
                     .activate => |target| {
-                        if (panel.painted.contains(target)) try self.leaveKeyboard(panel, target, now);
+                        if (target == .keyboard_capture or !currentAction(&panel.view, target)) continue;
+                        if (panel.painted.contains(target)) {
+                            try leaveKeyboard(panel, target, now);
+                        } else if (target == .app_launch) {
+                            // Fast Enter waits for the matching result to actually be presented.
+                            panel.after_paint = target;
+                        }
                     },
                 }
             },
@@ -572,7 +631,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         const pressed_inside = panel.right_pressed;
                         panel.right_pressed = false;
                         if (inside and pressed_inside) {
-                            if (panel.keyboard == .idle) try self.requestKeyboard(panel, now) else try self.leaveKeyboard(panel, null, now);
+                            if (panel.keyboard == .idle) try self.requestKeyboard(panel, null, now) else try leaveKeyboard(panel, null, now);
                         }
                     }
                     continue;
@@ -586,14 +645,28 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 const pressed = panel.pressed;
                 panel.pressed = null;
                 if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
-                if (panel.keyboard == .focused) try self.leaveKeyboard(panel, hit.?, now) else if (panel.keyboard == .idle) self.sendAction(panel, hit.?, now);
+                if (!currentAction(&panel.view, hit.?)) continue;
+                if (hit.? == .keyboard_capture) {
+                    if (panel.config.on_key != null and panel.keyboard == .idle) {
+                        try self.requestKeyboard(panel, hit.?.keyboard_capture, now);
+                    }
+                } else if (panel.keyboard == .focused) {
+                    try leaveKeyboard(panel, hit.?, now);
+                } else if (panel.keyboard == .idle) self.sendAction(panel, hit.?, now);
             },
             else => {},
         }
     }
     switch (try surface.draw(panel, paint)) {
         .closed => return error.LayerClosed,
-        .presented => panel.painted = panel.staged,
+        .presented => {
+            panel.painted = panel.staged;
+            if (panel.after_paint) |target| {
+                panel.after_paint = null;
+                if (panel.keyboard == .focused and panel.painted.contains(target) and currentAction(&panel.view, target))
+                    try leaveKeyboard(panel, target, now);
+            }
+        },
         else => {},
     }
 }

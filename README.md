@@ -115,17 +115,20 @@ The bar uses three resident modules:
   entries with `invoke_menu(item, generation, row)`. Disabled entries and
   submenus are not actions in the canary. Right-click still controls keyboard
   focus; there is no separate menu popup.
-- `wayspot.apps.list()` shows up to 16 names and desktop IDs from the catalogue
-  loaded on first use. The canary offers one labelled launch button, which
-  returns `apps.launch(desktop_id)`. The resident resolves the exact ID
-  through its existing launcher; Lua never supplies an executable or argv.
-  Restart to reread installed desktop entries.
+- Click **Apps**, then type to rank installed applications using the same
+  catalogue as the CLI. Arrows or Tab select, Enter or a click launches, and
+  Escape hands focus back to the last app. The bar is the whole canary: the
+  query and results are composed in Lua, with no popup or binding installed.
+  `wayspot.apps.search(query)` returns up to 16 matches from the in-memory
+  catalogue; `apps.list()` is the unfiltered preview. The launch action passes
+  an exact desktop ID, never an executable or argv. Restart the resident to
+  reread desktop entries.
 
 Importing a module does not start its service. Reads use resident snapshots
 and available-but-empty differs from unavailable. Views run on configure and
 watched data changes, not per paint.
 
-The WAYSPOT chip uses `radius = 14, corner_style = "continuous"`. Leave the
+The Apps chip uses `radius = 14, corner_style = "continuous"`. Leave the
 field out for circular corners at the same radius.
 
 ## Clipboard history

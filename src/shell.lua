@@ -28,7 +28,7 @@ local function list(name)
 end
 
 local leave_keyboard = {}
-local notification_allowed, apps_allowed
+local notification_allowed, apps_allowed, keyboard_allowed
 local modules = {
     ["wayspot.tray"] = {
         items = function()
@@ -71,6 +71,15 @@ local modules = {
             if extent.apps == nil then return nil, "unavailable" end
             return extent.apps
         end,
+        search = function(query)
+            assert(extent, "apps.search() is only available while rendering a layer")
+            assert(type(query) == "string" and #query <= 256, "invalid application query")
+            assert(extent.requested_query == nil or extent.requested_query == query, "one application query per view")
+            extent.needs_apps, extent.requested_query = true, query
+            if extent.apps == nil then return nil, "unavailable" end
+            if extent.apps_query ~= query then return nil, "pending" end
+            return query == "" and extent.apps or extent.apps_matches
+        end,
         launch = function(desktop_id)
             apps_allowed = true
             return { kind = "app_launch", desktop_id = desktop_id }
@@ -96,6 +105,11 @@ local modules = {
     },
     ["wattle.keyboard"] = {
         focused = function() return extent ~= nil and extent.keyboard_focused end,
+        mode = function() return extent and extent.keyboard_mode end,
+        capture = function(mode)
+            keyboard_allowed = true
+            return { kind = "keyboard_capture", mode = mode }
+        end,
         leave = function() return leave_keyboard end,
     },
     ["wattle.outputs"] = {
@@ -159,6 +173,7 @@ local function action_available(action)
     if action.kind == "tray_activate" or action.kind == "tray_menu" or action.kind == "tray_invoke" then return tray_allowed end
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
+    if action.kind == "keyboard_capture" then return keyboard_allowed end
     return focus_allowed
 end
 
@@ -230,7 +245,8 @@ local function wrap(spec)
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
-                 active_notification = frame.needs_active or false, apps = frame.needs_apps or false, tray = needs_tray }
+                 active_notification = frame.needs_active or false, apps = frame.needs_apps or false,
+                 apps_query = frame.requested_query, tray = needs_tray }
     end
     return spec
 end
