@@ -6,6 +6,7 @@ function Column(t) t.kind=4;return t end
 function Label(t) t.kind=1;return t end
 function Button(t) t.kind=2;return t end
 function Picker(t) t.kind=4;return t end
+function Clipboard(t) return t end
 function Toolbar(t) t.kind=5;return t end
 function Query(t) t.kind=6;return t end
 function Results(t) t.kind=7;return t end

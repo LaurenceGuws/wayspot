@@ -58,10 +58,11 @@ scope:
       session_lock: restricted Snowman headless trial only, clear both selections and close picker, explicit restore after unlock
       repeats: exact MIME and bytes, preserve first expiry and pin
       picker: on-demand /clipboard snapshot via resident directory or WAYSPOT_CLIPBOARD_DIR
+      overlay: clipboard show on the resident with opt-in Shell.clipboard layout; one keyboard overlay, bounded selected-row preview, acknowledged restore only
       actions: [search previews, refresh, pin, unpin, confirm deletion, explicit restore]
       ordering: pinned first, newest first within each group, ordinary entries evicted first
       pins: same age, count and payload limits
-      publication: explicit picker action only, watcher owns regular selection until replaced, cleared or stopped
+      publication: explicit restore action only, watcher owns regular selection until replaced, cleared or stopped
       restore: per-publication echo suppression, no automatic retry, no simulated paste
     apps:
       default: true

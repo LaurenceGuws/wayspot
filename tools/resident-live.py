@@ -9,7 +9,8 @@ import json, os, re, shutil, statistics, struct, subprocess, tempfile, time, zli
 import sys
 
 clipboard_only = len(sys.argv) == 3 and sys.argv[2] == "--clipboard-only"
-assert len(sys.argv) == 2 or clipboard_only or (len(sys.argv) == 4 and sys.argv[2] == "--tray-canary")
+clipboard_view = len(sys.argv) == 3 and sys.argv[2] == "--clipboard-view"
+assert len(sys.argv) == 2 or clipboard_only or clipboard_view or (len(sys.argv) == 4 and sys.argv[2] == "--tray-canary")
 canary = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
 candidate = Path(sys.argv[1]).resolve()
 repo = Path(__file__).resolve().parent.parent
@@ -931,6 +932,130 @@ def verify_clipboard():
     }
 
 
+def verify_clipboard_view(names):
+    """Witness actual pixels and keyboard input without touching the login clipboard."""
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    assert actor is not None
+    directory = root / "view-history"
+    directory.mkdir(mode=0o700)
+    lua = root / "clipboard.lua"
+    lua.write_text("return Shell { clipboard = Clipboard { width=840, height=440, list_width=300, background=0x233345, pane=0x332531, selected=0x356458 } }")
+    config = root / "clipboard-view.json"
+    config.write_text(json.dumps({"picker": True, "clipboard": {"directory": str(directory)}, "shell": str(lua)}))
+    proc = start([candidate, "resident", config], "clipboard-view")
+    wait(lambda: status()["clipboard_state"] == "ready", "capture owner ready")
+    assert status()["shell_lua_bytes"] == 0
+    keys = start([actor, "clipboard-input", "662255"], "clipboard-input", control=True)
+    wait(lambda: '"event":"frame_done"' in log("clipboard-input"), "virtual keyboard actor mapped")
+
+    def send(command, name="key_processed"):
+        marker = '"event":"' + name + '"'
+        before = log("clipboard-input").count(marker)
+        keys.stdin.write((command + "\n").encode())
+        keys.stdin.flush()
+        wait(lambda: log("clipboard-input").count(marker) > before, command)
+
+    send("input", "input_ready")
+
+    def publish(payload, label):
+        start(["wl-copy", "--foreground", "--seat", "seat0", "--type", "text/plain", payload], label)
+        wait(lambda: paste() == payload, label + " exact clipboard")
+
+    def paste():
+        return run("wl-paste", "--seat", "seat0", "--no-newline", "--type", "text/plain", check=False).stdout
+
+    def rows():
+        with closing(sqlite3.connect(directory / "clipboard.sqlite3")) as db:
+            return [data for (data,) in db.execute("SELECT data FROM chunks ORDER BY copy")]
+
+    older, latest = "prefix\nALPHA\nfirst", "prefix\nOTHER\nsecond"
+    publish(older, "older")
+    wait(lambda: rows() == [older.encode()], "older captured")
+    publish(latest, "latest")
+    expected_rows = [older.encode(), latest.encode()]
+    wait(lambda: rows() == expected_rows, "both clips captured")
+
+    def frame(image_clip=False):
+        for output in names:
+            raw = subprocess.check_output(["grim", "-o", output, "-t", "ppm", "-"], env=env, timeout=5)
+            magic, dims, maximum, pixels = raw.split(b"\n", 3)
+            assert magic == b"P6" and maximum == b"255"
+            w, h = map(int, dims.split())
+            x0, y0 = (w - 840) // 2, (h - 440) // 2
+
+            def color(x, y):
+                offset = ((y0 + y) * w + x0 + x) * 3
+                return pixels[offset : offset + 3]
+
+            if color(4, 4) != b"\x23\x33\x45" or color(821, 90) != b"\x33\x25\x31":
+                continue
+            selected = [i for i in range(2) if color(301, 90 + 30*i) == b"\x35\x64\x58"]
+            if len(selected) != 1:
+                continue
+            # Second-line glyphs, below the fallback single-line title.
+            body = b"".join(color(x, y) for y in range(126, 175) for x in range(337, 620))
+            if image_clip:
+                if color(338, 119) != bytes((70, 30, 130)):
+                    continue
+            elif not any(v > 180 for v in body):
+                continue
+            return {"row": selected[0], "preview_sha": hashlib.sha256(body).hexdigest(), "image": raw}
+        return None
+
+    opened = run(candidate, "clipboard", "show", check=False)
+    assert opened.returncode == 0, opened.stderr
+    assert status()["clipboard_visible"] and not status()["picker_visible"]
+    first = wait(lambda: frame(), "Lua-sized overlay and multiline preview")
+    assert first["row"] == 0
+    send("key-down")
+    def second():
+        drawn = frame()
+        return drawn if drawn and drawn["row"] == 1 and drawn["preview_sha"] != first["preview_sha"] else None
+    changed = wait(second, "Down changes highlight and preview")
+    assert paste() == latest and rows() == expected_rows
+    send("key-escape")
+    wait(lambda: not status()["clipboard_visible"], "Escape closes without restore")
+    assert paste() == latest
+
+    run(candidate, "clipboard", "show")
+    wait(frame, "open again")
+    send("key-a")
+    def filtered():
+        drawn = frame()
+        return drawn if drawn and drawn["row"] == 0 and drawn["preview_sha"] == changed["preview_sha"] else None
+    found = wait(filtered, "search displays the older matching clip")
+    (out / "clipboard-view-private.ppm").write_bytes(found["image"])
+    assert paste() == latest and rows() == expected_rows
+    send("key-enter")
+    wait(lambda: not status()["clipboard_visible"] and paste() == older, "Enter restores byte-exact clip and dismisses")
+    assert rows() == expected_rows
+    png_path = root / "wallpapers/1.png"
+    png = png_path.read_bytes()
+    with png_path.open("rb") as source:
+        image_source = subprocess.Popen(
+            ["wl-copy", "--foreground", "--seat", "seat0", "--type", "image/png"],
+            env=env, stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    children.append(image_source)
+    wait(lambda: rows() == expected_rows + [png], "PNG captured for the image preview")
+    run(candidate, "clipboard", "show")
+    wait(lambda: frame(image_clip=True), "actual synthetic PNG pixels in right pane")
+    send("key-escape")
+    wait(lambda: not status()["clipboard_visible"], "image preview retired")
+    assert status()["native_ui_users"] == 0 and status()["shell_lua_bytes"] == 0
+    assert stop(proc) == 0
+    receipt = {"candidate_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
+               "private_runtime": True, "lua_layout_pixels": True, "multiline_preview_pixels": True, "png_preview_pixels": True,
+               "navigation_and_escape_never_publish": True, "search": True,
+               "explicit_byte_exact_restore_and_dismiss": True, "no_restore_recapture": True,
+               "transient_surface_retired": True}
+    (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print("CLIPBOARD_VIEW_PASS", json.dumps(receipt), flush=True)
+
+
 def verify_window_finder(resident):
     # Real native Wayland clients and a private virtual seat0 device pair.
     # Native Wayland input only, no mutation of a physical seat.
@@ -1551,6 +1676,9 @@ try:
     if canary:
         verify_tray_canary(names)
         sys.exit(0)
+    if clipboard_view:
+        verify_clipboard_view(names)
+        sys.exit(0)
     if clipboard_only:
         result = verify_clipboard()
         assert result.get("restore_exact_without_recapture") and result["sensitive"].get("requests") == 0
@@ -1756,6 +1884,7 @@ try:
         "tray_items": 0,
         "video_users": 0,
         "native_ui_users": 0,
+        "clipboard_visible": False,
         "panel_registry": False,
         "shell_panels": 0,
         "shell_panel_state": "disabled",

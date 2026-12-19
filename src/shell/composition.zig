@@ -88,6 +88,16 @@ pub const Property = struct {
     min: i32,
     max: i32,
 };
+/// Bounded clipboard view geometry and palette; never holds clip data.
+pub const ClipboardPlan = struct {
+    width: u32,
+    height: u32,
+    list_width: u32,
+    background: u32,
+    pane: u32,
+    selected: u32,
+};
+
 /// One parsed shell, including optional surface role declarations.
 pub const ShellConfig = struct {
     count: u32,
@@ -96,6 +106,7 @@ pub const ShellConfig = struct {
     has_notification: u32,
     picker: Template,
     notification: Template,
+    clipboard: ?ClipboardPlan,
     property_count: u32,
     properties: [max_properties]Property,
 };

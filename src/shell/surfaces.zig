@@ -5,7 +5,7 @@ const Self = @This();
 const shm = @import("surface.zig");
 
 /// A transient shell role has at most one live occurrence.
-pub const Role = enum { picker, notification };
+pub const Role = enum { picker, clipboard, notification };
 const Transient = struct {
     leased: bool = false,
     surface: ?*shm.Surface = null,
@@ -22,6 +22,8 @@ panel_registry: bool = false,
 pub fn acquireTransient(self: *Self, role: Role, allocator: std.mem.Allocator, io: std.Io) !void {
     const slot = self.transient.getPtr(role);
     if (slot.leased) return error.TransientRoleAlreadyOwned;
+    if ((role == .picker and self.transient.get(.clipboard).leased) or
+        (role == .clipboard and self.transient.get(.picker).leased)) return error.ExclusiveShellRoleActive;
     try self.ensureDisplay(allocator, io);
     slot.leased = true;
 }
@@ -29,7 +31,8 @@ pub fn acquireTransient(self: *Self, role: Role, allocator: std.mem.Allocator, i
 /// Count leases for the existing resident status interface.
 pub fn transientCount(self: *const Self) u8 {
     return @as(u8, @intFromBool(self.transient.get(.picker).leased)) +
-        @intFromBool(self.transient.get(.notification).leased);
+        @as(u8, @intFromBool(self.transient.get(.notification).leased)) +
+        @intFromBool(self.transient.get(.clipboard).leased);
 }
 
 /// Borrow this role's surface until it retires.
@@ -44,6 +47,7 @@ pub fn createTransient(self: *Self, role: Role, extent: shm.Extent) !*shm.Surfac
     if (slot.surface != null) return error.TransientSurfaceAlreadyOpen;
     const layer: shm.Role = switch (role) {
         .picker => .picker,
+        .clipboard => .clipboard,
         .notification => .notification,
     };
     const window = try shm.Surface.create(self.connection.?, layer, extent, null);
@@ -57,7 +61,7 @@ pub fn retireTransient(self: *Self, role: Role) void {
     const window = slot.surface orelse return;
     slot.surface = null;
     window.destroy() catch |err| {
-        if (role == .picker) self.connection.?.failed = true;
+        if (role == .picker or role == .clipboard) self.connection.?.failed = true;
         std.log.warn("{s} surface retirement failed: {s}", .{ @tagName(role), @errorName(err) });
     };
     std.log.info("{s} surface retired", .{@tagName(role)});

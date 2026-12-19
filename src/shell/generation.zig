@@ -129,6 +129,7 @@ pub const Generation = struct {
     tray_limit: usize,
     picker_plan: ?PickerLayout,
     notification_plan: ?NotificationPlan,
+    clipboard_plan: ?abi.ClipboardPlan,
 
     /// Read and admit one bounded regular configuration file.
     pub fn load(init: std.process.Init, path: []const u8) !Generation {
@@ -180,7 +181,7 @@ pub const Generation = struct {
         const picker_plan = if (config.has_picker != 0) try picker.fromTemplate(&config.picker) else null;
         const notification_plan = if (config.has_notification != 0) try NotificationPlan.fromTemplate(&config.notification) else null;
         if (!needs_vm) admission.close(allocator, lua);
-        return .{ .allocator = allocator, .lua = if (needs_vm) lua else null, .panels = panels, .properties = properties, .window_limit = window_limit, .workspace_limit = workspace_limit, .tray_limit = tray_limit, .picker_plan = picker_plan, .notification_plan = notification_plan };
+        return .{ .allocator = allocator, .lua = if (needs_vm) lua else null, .panels = panels, .properties = properties, .window_limit = window_limit, .workspace_limit = workspace_limit, .tray_limit = tray_limit, .picker_plan = picker_plan, .notification_plan = notification_plan, .clipboard_plan = config.clipboard };
     }
 
     /// Release templates and the optional retained interpreter.
@@ -658,4 +659,14 @@ test "tray collection is bounded and independent of the desktop watch" {
     try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, prefix ++ "{TrayItem{id=2,width=32,height=32,color=0}}" ++ suffix));
     try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, prefix ++ "TrayItems{limit=1,item=function(i)return WindowItem{id=i+1,width=32,height=32,color=0} end}" ++ suffix));
     try std.testing.expectError(error.ConfigRefused, Generation.fromSource(std.testing.allocator, prefix ++ "TrayItems{limit=1,item=function(i)return TrayItem{id=i+1,width='fit',max_width=32,height=32,color=0} end}" ++ suffix));
+}
+
+test "clipboard is an optional value-only shell view with bounded geometry" {
+    const t = std.testing;
+    var generation = try Generation.fromSource(t.allocator, "return Shell { clipboard = Clipboard { width=840, height=440, list_width=300 } }");
+    defer generation.close();
+    try t.expectEqual(300, generation.clipboard_plan.?.list_width);
+    try t.expectEqual(0, generation.liveBytes());
+    try t.expectError(error.ConfigRefused, Generation.fromSource(t.allocator, "return Shell { clipboard = Clipboard { width=840, height=440, list_width=700 } }"));
+    try t.expectError(error.ConfigRefused, Generation.fromSource(t.allocator, "return Shell { clipboard = Clipboard { width=840, height=440, list_width=300, on_restore=function()end } }"));
 }

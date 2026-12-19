@@ -9,6 +9,7 @@ const picker = @import("picker/root.zig");
 const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/service.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
+const ClipboardView = @import("shell/clipboard.zig");
 const Shell = @import("shell/generation.zig");
 const PanelHost = @import("shell/panels.zig").Host;
 const Watcher = @import("tray/watcher.zig").Watcher;
@@ -32,6 +33,7 @@ const PollSet = std.enums.EnumArray(enum {
     tray_worker,
     menu_watch,
     clipboard_worker,
+    clipboard_view,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
@@ -82,7 +84,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     } else null;
     defer if (generation) |*g| g.close();
     if (generation) |*g| {
-        if ((g.picker_plan != null and !config.picker) or (g.notification_plan != null and !config.notifications) or (g.tray_limit != 0 and !config.tray)) return error.ShellRoleDisabled;
+        if ((g.picker_plan != null and !config.picker) or (g.notification_plan != null and !config.notifications) or (g.tray_limit != 0 and !config.tray) or (g.clipboard_plan != null and config.clipboard == null)) return error.ShellRoleDisabled;
         std.log.info("shell generation admitted panels={d} picker={} notification={} lua_bytes={d}", .{ g.panels.len, g.picker_plan != null, g.notification_plan != null, g.liveBytes() });
     }
     const picker_layout = if (generation) |*g| g.picker_plan orelse @import("picker/geometry.zig").Layout{} else @import("picker/geometry.zig").Layout{};
@@ -118,6 +120,8 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
     const picker_directory = if (config.clipboard) |capture| capture.directory else init.environ_map.get("WAYSPOT_CLIPBOARD_DIR");
     var current: ?*Picker = null;
     defer closePicker(&current, .dismiss);
+    var history_view: ?*ClipboardView = null;
+    defer closeClipboard(&history_view);
     var rotating = false;
     var tray_retry: ?u64 = null;
     var notification_ready = notifications != null;
@@ -172,6 +176,8 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 .summon => {
                     if (!config.picker) {
                         control.reject(error.PickerDisabled);
+                    } else if (history_view != null) {
+                        control.reject(error.ClipboardViewActive);
                     } else if (current != null) {
                         control.reply("ok\n");
                     } else if (Picker.open(init, &surfaces, config.tray, picker_directory, picker_layout)) |session| {
@@ -184,6 +190,20 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         control.reject(error.PickerDisabled);
                     } else {
                         if (finishPicker(&current, .dismiss)) |_| control.reply("ok\n") else |err| control.reject(err);
+                    }
+                },
+                .clipboard => {
+                    const plan = if (generation) |g| g.clipboard_plan else null;
+                    if (plan == null or config.clipboard == null) {
+                        control.reject(error.ClipboardViewDisabled);
+                    } else if (history_view != null) {
+                        control.reply("ok\n");
+                    } else {
+                        closePicker(&current, .dismiss);
+                        if (ClipboardView.open(init, &surfaces, plan.?, config.clipboard.?.directory)) |view| {
+                            history_view = view;
+                            control.reply("ok\n");
+                        } else |err| control.reject(err);
                     }
                 },
                 .rotate => {
@@ -204,6 +224,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                         .picker_visible = current != null,
                         .clipboard = config.clipboard != null,
                         .clipboard_state = clipboard.status(),
+                        .clipboard_visible = history_view != null,
                         .notifications = config.notifications,
                         .notification_visible = if (notifications) |*service| service.visible() else false,
                         .wallpaper = wallpaper != null,
@@ -250,6 +271,13 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             }
         }
         const picker_more = pump(&current);
+        if (history_view) |view| {
+            const alive = view.turn() catch |err| blk: {
+                std.log.warn("clipboard view stopped: {t}", .{err});
+                break :blk false;
+            };
+            if (!alive) closeClipboard(&history_view);
+        }
         if (notifications) |*service| {
             // Picker startup and focus fences can dispatch events for the banner.
             if (try service.bannerTurn(now(init.io))) notification_ready = true;
@@ -262,7 +290,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
                 break :blk false;
             };
             if (panel_summon) {
-                if (config.picker and current == null) {
+                if (config.picker and current == null and history_view == null) {
                     current = Picker.open(init, &surfaces, config.tray, picker_directory, picker_layout) catch |err| blk: {
                         std.log.warn("panel picker request failed: {s}", .{@errorName(err)});
                         break :blk null;
@@ -276,6 +304,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         }
         if (surfaces.connection) |display| if (display.failed) {
             closePicker(&current, .dismiss);
+            closeClipboard(&history_view);
             if (notifications) |*service| service.displayLost();
             retirePanels(&panel_host, &generation);
         };
@@ -286,6 +315,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         if (tray_retry) |end| shorten(&timeout, end -| time);
         if (control.deadline) |end| shorten(&timeout, end -| time);
         if (current) |session| shorten(&timeout, session.view.waitTimeout());
+        if (history_view) |view| if (view.waitTimeout(time)) |ms| shorten(&timeout, ms);
         if (panel_host) |*host| if (host.desktopDeadline()) |end| shorten(&timeout, end -| time);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
@@ -300,6 +330,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
             .panel_menu = pollFd(if (panel_host) |*host| host.menuFd() else -1),
             .panel_tray = pollFd(if (panel_host) |*host| host.trayFd() else -1),
             .clipboard_worker = pollFd(if (current) |session| session.state.clipboardFd() else -1),
+            .clipboard_view = pollFd(if (history_view) |view| view.fd() else -1),
             .tray_worker = pollFd(if (current) |session| session.view.tray_wake_fd else -1),
             .menu_watch = pollFd(if (current) |session| session.view.menuFd() else -1),
         });
@@ -317,6 +348,7 @@ pub fn run(init: std.process.Init, path: []const u8) !void {
         surfaces.readDisplay(fds.get(.display).revents) catch |err| {
             std.log.warn("Wayland display failed: {s}", .{@errorName(err)});
             closePicker(&current, .dismiss);
+            closeClipboard(&history_view);
             if (notifications) |*service| service.displayLost();
             retirePanels(&panel_host, &generation);
         };
@@ -389,6 +421,11 @@ fn pump(current: *?*Picker) bool {
             return false;
         },
     }
+}
+
+fn closeClipboard(view: *?*ClipboardView) void {
+    if (view.*) |active| active.close();
+    view.* = null;
 }
 
 fn finishPicker(current: *?*Picker, selected: picker.Action) !void {

@@ -32,6 +32,7 @@ test {
         @import("resident.zig"),
         @import("config_file.zig"),
         @import("shell/composition.zig"),
+        @import("shell/clipboard.zig"),
         @import("shell/generation.zig"),
         @import("shell/panels.zig"),
         @import("shell/desktop.zig"),

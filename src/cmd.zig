@@ -36,6 +36,7 @@ pub const Action = enum {
     picker,
     dismiss,
     clipboard_watch,
+    clipboard_show,
     completion,
 };
 
@@ -70,7 +71,8 @@ pub const root: G.Command = .{
         .{ .name = "picker", .description = "Summon the resident picker", .action = .picker, .delimiter = .forbidden, .help_standalone = true, .children = &.{
             .{ .name = "dismiss", .description = "Dismiss the resident picker", .action = .dismiss, .delimiter = .forbidden },
         } },
-        .{ .name = "clipboard", .description = "Explicit clipboard history capture", .require_child = true, .children = &.{
+        .{ .name = "clipboard", .description = "Browse or capture private clipboard history", .require_child = true, .children = &.{
+            .{ .name = "show", .description = "Open the resident clipboard history view", .action = .clipboard_show },
             .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
                 .{ .name = "PRIVATE_DIRECTORY", .description = "Existing owner-only history directory" },
                 .{ .name = "LIMITS_JSON", .description = "Optional retention limits JSON object", .min = 0 },

@@ -359,7 +359,7 @@ fn parseTemplate(vm: *Owner, v: Value, shell: *const abi.ShellConfig, t: *abi.Te
     if ((root.kind != 3 and root.kind != 4) or root.width < 200 or root.height < 32) return error.InvalidRoot;
 }
 fn parseShell(vm: *Owner, v: Value, out: *abi.ShellConfig) !void {
-    try fields(v, &.{ "shell", "properties", "panels", "picker", "notification" });
+    try fields(v, &.{ "shell", "properties", "panels", "picker", "notification", "clipboard" });
     {
         var marker = try v.field("shell");
         defer marker.deinit();
@@ -396,6 +396,22 @@ fn parseShell(vm: *Owner, v: Value, out: *abi.ShellConfig) !void {
         if (picker.value) |item| {
             try parseTemplate(vm, item, out, &out.picker, false);
             out.has_picker = 1;
+        }
+    }
+    {
+        var clipboard = try v.field("clipboard");
+        defer clipboard.deinit();
+        if (clipboard.value) |item| {
+            try fields(item, &.{ "width", "height", "list_width", "background", "pane", "selected" });
+            const width = try integer(item, "width", 620, 1100);
+            out.clipboard = .{
+                .width = width,
+                .height = try integer(item, "height", 320, 600),
+                .list_width = try integer(item, "list_width", 225, width - 275),
+                .background = try optionalInteger(item, "background", 0x121218, 0xffffff),
+                .pane = try optionalInteger(item, "pane", 0x1d212b, 0xffffff),
+                .selected = try optionalInteger(item, "selected", 0x315070, 0xffffff),
+            };
         }
     }
     {

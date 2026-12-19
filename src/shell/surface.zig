@@ -9,7 +9,7 @@ pub const Input = @import("input.zig");
 pub const keysyms = wattle.keysyms;
 /// Number of available output slots, not the number of connected monitors.
 pub const max_outputs = Window.output_capacity;
-// One picker and one notification surface, in addition to panels and their popup.
+// One keyboard overlay (picker or clipboard) plus the notification banner.
 const transient_surface_capacity = 2;
 /// Wattle's fractional-scale units.
 pub const scale_unit = wattle.geometry.scale_unit;
@@ -58,7 +58,7 @@ pub const Frame = struct {
 /// The independent readiness fences that can postpone a paint.
 pub const Draw = Window.Draw;
 /// The product chooses a role, anchor, layer and interactivity; Wattle enforces it.
-pub const Role = enum { picker, notification, panel };
+pub const Role = enum { picker, clipboard, notification, panel };
 /// Borrowed output facts from a Wattle display turn.
 pub const Output = Window.OutputInfo;
 
@@ -195,7 +195,7 @@ pub const Surface = struct {
     output: ?Window.OutputId = null,
     scroll: Input.Scroll = .{},
     field: ?wattle.ime.Field = null,
-    picker: bool = false,
+    text_input: bool = false,
 
     /// Create the selected Wayspot layer using Wattle's buffer and input owners.
     pub fn create(d: *Display, role: Role, requested: Extent, output: ?Window.OutputId) !*Surface {
@@ -205,22 +205,23 @@ pub const Surface = struct {
             .output = target,
             .namespace = switch (role) {
                 .picker => "wayspot-picker",
+                .clipboard => "wayspot-clipboard",
                 .notification => "wayspot-notification",
                 .panel => "wayspot-shell-panel",
             },
-            .level = if (role == .picker) .overlay else .top,
+            .level = if (role == .picker or role == .clipboard) .overlay else .top,
             .anchor = switch (role) {
-                .picker => .{},
+                .picker, .clipboard => .{},
                 .notification => .{ .top = true, .right = true },
                 .panel => .{ .top = true },
             },
             .exclusive_zone = if (role == .panel) @intCast(requested.height) else -1,
-            .keyboard = if (role == .picker) .exclusive else .none,
+            .keyboard = if (role == .picker or role == .clipboard) .exclusive else .none,
             .margin = if (role == .notification) .{ 16, 16, 0, 0 } else .{ 0, 0, 0, 0 },
         } };
         const s = try d.allocator.create(Surface);
         errdefer d.allocator.destroy(s);
-        s.* = .{ .display = d, .window = try Window.Surface.create(d.window, requested.upstream(), layer), .output = output, .picker = role == .picker };
+        s.* = .{ .display = d, .window = try Window.Surface.create(d.window, requested.upstream(), layer), .output = output, .text_input = role == .picker or role == .clipboard };
         errdefer s.window.destroy() catch |err| std.log.warn("Wayspot failed surface retirement: {t}", .{err});
         try d.flush();
         return s;
@@ -300,7 +301,7 @@ pub const Surface = struct {
     pub fn nextEvent(s: *Surface) !?Input.Event {
         const d = s.display.window;
         while (d.input.popDeliveryFor(s.window.surface)) |delivery| {
-            if (s.picker and delivery == .input and delivery.input.value == .key) {
+            if (s.text_input and delivery == .input and delivery.input.value == .key) {
                 const key = delivery.input.value.key;
                 if (key.pressed and !key.repeated and Input.repeatEligible(key)) {
                     // zig-audit: acknowledge discard

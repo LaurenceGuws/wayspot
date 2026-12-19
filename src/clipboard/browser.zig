@@ -12,6 +12,7 @@ const heap = std.heap.page_allocator;
 const max_entries = 4096;
 const max_png = 16 * 1024 * 1024;
 const max_visible = 14;
+const detail_limit = 4096;
 const Restore = @import("restore.zig");
 const Control = @import("../control.zig");
 /// Identity shared by the displayed row and the watcher.
@@ -120,6 +121,32 @@ pub const Thumbnail = struct {
     }
 };
 
+// Keep indentation and newlines for comparison; reject control and bidi
+// commands and never produce a partial UTF-8 scalar in displayed text.
+fn cleanDetail(out: *[detail_limit]u8, raw: []const u8) usize {
+    var rest = raw[0..@min(raw.len, out.len)];
+    var len: usize = 0;
+    while (rest.len != 0) {
+        const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+        if (n > rest.len) break;
+        const scalar = if (n == 1 and rest[0] >= 128) 0 else std.unicode.utf8Decode(rest[0..n]) catch 0;
+        if (scalar == '\n') {
+            out[len] = '\n';
+            len += 1;
+        } else if (scalar >= 32 and !(scalar >= 127 and scalar <= 159) and
+            !(scalar >= 0x2028 and scalar <= 0x202e) and !(scalar >= 0x2066 and scalar <= 0x2069))
+        {
+            @memcpy(out[len..][0..n], rest[0..n]);
+            len += n;
+        } else if (scalar == '\t') {
+            out[len] = ' ';
+            len += 1;
+        }
+        rest = rest[n..];
+    }
+    return len;
+}
+
 fn blob(stmt: *sql.sqlite3_stmt, col: c_int) ![]const u8 {
     // zig-audit: acknowledge ptr_cast
     // reason: SQLite's borrowed blob has byte alignment and remains valid until the next step.
@@ -128,7 +155,7 @@ fn blob(stmt: *sql.sqlite3_stmt, col: c_int) ![]const u8 {
 }
 
 /// Changes are explicit and target the drawn row, never its position.
-pub const Request = union(enum) { list, pictures, pin: Key, remove: Key };
+pub const Request = union(enum) { list, pictures, detail: Key, pin: Key, remove: Key };
 const Snapshot = struct {
     entries: [max_entries]Entry = undefined,
     len: usize = 0,
@@ -206,6 +233,8 @@ const Job = struct {
     snapshot: ?*Snapshot = null,
     pictures: [max_visible]Thumbnail = undefined,
     count: usize = 0,
+    detail_bytes: [detail_limit]u8 = undefined,
+    detail_len: usize = 0,
 
     fn create(dir: []const u8, request: Request) !*Job {
         if (!std.fs.path.isAbsolute(dir) or dir.len + "/clipboard.sqlite3".len >= std.fs.max_path_bytes) return error.InvalidHistoryPath;
@@ -236,6 +265,7 @@ const Job = struct {
             heap.destroy(snapshot);
         }
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(job.pictures[0..job.count]));
+        std.crypto.secureZero(u8, job.detail_bytes[0..job.detail_len]);
         if (linux.errno(linux.close(job.fd)) != .SUCCESS) std.log.warn("clipboard wake close failed", .{});
         heap.destroy(job);
     }
@@ -275,7 +305,33 @@ const Job = struct {
         try history.check(result);
         try history.check(sql.sqlite3_busy_timeout(db, 150));
         try history.exec(db, "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;");
-        if (job.request == .pictures) {
+        if (job.request == .detail) {
+            const key = job.request.detail;
+            const stmt = try history.prepare(db,
+                \\SELECT mime='image/png',bytes,substr(data,1,4096) FROM copies
+                \\JOIN chunks ON copy=id AND part=0 CROSS JOIN retention
+                \\WHERE id=?1 AND token=?2 AND pinned=?3 AND singleton=1 AND created>unixepoch()-seconds
+            );
+            defer history.finalize(stmt);
+            try history.check(sql.sqlite3_bind_int64(stmt, 1, key.id));
+            try history.check(sql.sqlite3_bind_blob(stmt, 2, &key.token, key.token.len, null));
+            try history.check(sql.sqlite3_bind_int(stmt, 3, @intFromBool(key.pinned)));
+            switch (sql.sqlite3_step(stmt)) {
+                sql.SQLITE_ROW => {},
+                sql.SQLITE_DONE => return error.ClipboardChanged,
+                else => return error.ClipboardReadFailed,
+            }
+            if (sql.sqlite3_column_int(stmt, 0) != 0) {
+                const bytes = sql.sqlite3_column_int64(stmt, 1);
+                if (bytes <= 0 or bytes > max_png) return;
+                job.pictures[0] = .{ .key = key, .bytes = @intCast(bytes) };
+                job.count = 1;
+            } else {
+                const raw = try blob(stmt, 2);
+                job.detail_len = cleanDetail(&job.detail_bytes, raw);
+            }
+        }
+        if (job.request == .pictures or job.request == .detail) {
             for (job.pictures[0..job.count]) |*picture| {
                 if (job.cancelled.load(.acquire)) return;
                 picture.load(db) catch continue;
@@ -308,6 +364,7 @@ deadline: u64 = 0,
 pending: ?*Job = null,
 listing: ?*Job = null,
 images: ?*Job = null,
+detail: ?*Job = null,
 matches: [max_entries]u16 = undefined,
 count: usize = 0,
 confirm: ?Key = null,
@@ -325,6 +382,7 @@ pub fn deinit(self: *Self) void {
     abandon(self.pending);
     abandon(self.listing);
     abandon(self.images);
+    abandon(self.detail);
     if (self.receipt >= 0) Restore.closeFd(self.receipt);
     self.* = .{ .directory = self.directory, .target = self.target };
 }
@@ -348,7 +406,7 @@ fn submit(self: *Self, job: *Job) void {
     job.start() catch {
         // A failed thumbnail launch leaves metadata and row actions usable.
         // No thread started, so this path owns both references.
-        if (job.request != .pictures) {
+        if (job.request != .pictures and job.request != .detail) {
             self.deinit();
             self.status = .unavailable;
         }
@@ -364,7 +422,7 @@ pub fn submitRequest(self: *Self, action: Request) void {
     if (self.receipt >= 0) return;
     const dir = self.directory orelse return;
     if (self.pending) |job| {
-        if (job.request != .pictures) return;
+        if (job.request != .pictures and job.request != .detail) return;
         abandon(job);
         self.pending = null;
     }
@@ -437,6 +495,11 @@ pub fn receive(self: *Self, term: []const u8) bool {
     }
     const job = self.pending.?;
     self.pending = null;
+    if (job.request == .detail) {
+        abandon(self.detail);
+        self.detail = job;
+        return false;
+    }
     if (job.request == .pictures) {
         abandon(self.images);
         self.images = job;
@@ -444,6 +507,8 @@ pub fn receive(self: *Self, term: []const u8) bool {
     }
     abandon(self.images);
     self.images = null;
+    abandon(self.detail);
+    self.detail = null;
     abandon(self.listing);
     self.listing = null;
     if (job.failed) {
@@ -457,6 +522,12 @@ pub fn receive(self: *Self, term: []const u8) bool {
     return true;
 }
 
+/// Time until the currently displayed snapshot expires, even without input.
+pub fn expiryWait(self: *const Self) ?u64 {
+    const job = self.listing orelse return null;
+    return @as(u64, @intCast(@max(0, job.snapshot.?.expires -| time.time(null)))) *| 1000;
+}
+
 /// Drop stale previews on the next input or clock redraw even if the watcher
 /// has exited. Never cancel an explicit edit or wait for SQLite on this turn.
 pub fn retireExpired(self: *Self) bool {
@@ -466,10 +537,41 @@ pub fn retireExpired(self: *Self) bool {
     self.listing = null;
     abandon(self.images);
     self.images = null;
+    abandon(self.detail);
+    self.detail = null;
     self.count = 0;
     self.confirm = null;
     self.submitRequest(.list);
     return true;
+}
+
+/// Start just one exact selected-row preview. Selection can supersede a
+/// prior read without waiting for SQLite or image decoding.
+pub fn preview(self: *Self, key: Key) void {
+    if (self.status != .ready) return;
+    if (self.pending) |job| {
+        if (job.request != .detail) return;
+        abandon(job);
+        self.pending = null;
+    }
+    abandon(self.detail);
+    self.detail = null;
+    const job = Job.create(self.directory.?, .{ .detail = key }) catch return;
+    self.submit(job);
+}
+
+/// Bounded safe display data, available only for the exact requested row.
+pub const Detail = struct { text: []const u8, thumbnail: ?*const Thumbnail, failed: bool };
+
+/// Borrow the preview only if it belongs to the highlighted occurrence.
+pub fn selectedDetail(self: *const Self, key: Key) ?Detail {
+    const job = self.detail orelse return null;
+    if (!job.request.detail.same(key)) return null;
+    return .{
+        .text = job.detail_bytes[0..job.detail_len],
+        .thumbnail = if (job.count == 1 and job.pictures[0].width != 0) &job.pictures[0] else null,
+        .failed = job.failed,
+    };
 }
 
 /// Request one visible batch, retaining neither full images nor offscreen textures.
@@ -551,4 +653,12 @@ test "clipboard actions refuse expired, repinned and recycled rows and remove pa
     try std.testing.expect(!snapshot.entries[1].key.pinned);
     try history.exec(h.db, "UPDATE copies SET created=unixepoch()-86400");
     try std.testing.expectError(error.ClipboardChanged, change(h.db, .{ .remove = snapshot.entries[0].key }));
+}
+
+test "detail preserves multiple lines without accepting terminal or bidi controls" {
+    const t = std.testing;
+    var out: [detail_limit]u8 = undefined;
+    const source = "one\ntwo\tthree\x1b\xe2\x80\xae\nfour";
+    const n = cleanDetail(&out, source);
+    try t.expectEqualStrings("one\ntwo three\nfour", out[0..n]);
 }

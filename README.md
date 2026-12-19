@@ -61,6 +61,18 @@ not just an implementation detail.
 
 ### Clipboard history trial
 
+For the two-pane overlay, set the resident's `shell` to the absolute path of
+[`assets/examples/clipboard.lua`](assets/examples/clipboard.lua), or add
+its `clipboard = Clipboard { ... }` field to an existing shell config.
+Enable the resident's clipboard history in the same config, then open the
+overlay with `wayspot clipboard show` or bind that command to a shortcut.
+
+Type to search history excerpts. Up/Down or a click changes the preview
+without changing the clipboard. Enter restores the selected clip and closes
+after acknowledgment; paste manually. F2 pins or unpins, F5 refreshes,
+and Escape closes. Preview size is bounded independently of restore.
+
+
 Enable capture only in a trusted Snowman session with
 `features.clipboard_data_control` enabled. Use synthetic data for trials.
 The watcher ignores the initial seat0 selection and records only subsequent
