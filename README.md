@@ -43,29 +43,33 @@ same session.
 
 ## Resident configuration
 
-The default file is `${XDG_CONFIG_HOME:-$HOME/.config}/wayspot/resident.json`.
-In a Snowman session, `wayspot/snowman.json` in the same config root takes
-precedence if present. Use `wayspot resident /path/to/config.json` to override
-either. The resident reads the file at startup and rejects unknown keys.
+Create `${XDG_CONFIG_HOME:-$HOME/.config}/wayspot/resident.lua`:
 
-```json
-{
-  "notifications": true,
-  "tray": true,
-  "wallpaper": null,
-  "clipboard": null
+```lua
+return {
+    notifications = true,
+    tray = true,
+    wallpaper = nil,
+    clipboard = nil,
 }
 ```
 
-Set `wallpaper` to an absolute image directory to enable it. Old profiles
-may still contain `picker` or `shell`; neither enables a UI.
+In a Snowman session, `snowman.lua` in that directory takes precedence.
+Existing `snowman.json` and `resident.json` still work when there is no Lua
+file for the same profile. Use `wayspot resident /path/to/config.lua` to
+override discovery. A broken config is an error, not a reason to try another
+one.
+
+Lua runs once at startup with no standard libraries or host I/O. It must
+return a table with known keys. Set `wallpaper` to an absolute image directory
+to enable it; omit it or use `nil` to leave it off. The old JSON-only
+`picker` and `shell` keys do not enable a UI.
 
 ## Clipboard history
 
 Capture is off by default. In a trusted Snowman session with clipboard data
 control enabled, create a directory owned by you with mode `0700`. Set
-`clipboard` in the resident JSON to
-`{"directory": "/absolute/path/to/history"}`, or run a standalone capture
+`clipboard = { directory = "/absolute/path/to/history" }` in the Lua table, or run a standalone capture
 instead:
 
 ```sh

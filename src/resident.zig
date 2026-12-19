@@ -1,5 +1,6 @@
 //! One sequential event owner for independently configured desktop capabilities.
 const std = @import("std");
+const Lua = @import("lua_mod");
 const posix = std.posix;
 const Control = @import("control.zig");
 const config_file = @import("config_file.zig");
@@ -51,9 +52,8 @@ pub fn request(init: std.process.Init, command: Control.Command) !void {
     } else if (!std.mem.eql(u8, reply, "ok\n")) return error.ControlReceiptInvalid;
 }
 
-fn readConfig(init: std.process.Init, explicit: ?[]const u8, storage: []u8) ![]const u8 {
-    if (explicit) |path| return config_file.read(init.io, path, storage);
-
+fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, explicit: ?[]const u8) !Config {
+    if (explicit) |path| return readProfile(init.io, allocator, path);
     const xdg = init.environ_map.get("XDG_CONFIG_HOME") orelse "";
     const root = if (std.fs.path.isAbsolute(xdg))
         try std.fs.path.join(init.gpa, &.{ xdg, "wayspot" })
@@ -69,33 +69,95 @@ fn readConfig(init: std.process.Init, explicit: ?[]const u8, storage: []u8) ![]c
 
     const desktop = init.environ_map.get("XDG_SESSION_DESKTOP") orelse
         init.environ_map.get("XDG_CURRENT_DESKTOP") orelse "";
-    if (std.mem.eql(u8, desktop, "Snowman")) {
-        const profile = try std.fs.path.join(init.gpa, &.{ root, "snowman.json" });
-        defer init.gpa.free(profile);
-        // Missing is the only fallback. A broken profile must not silently
-        // switch clipboard, wallpaper, or other enabled capabilities.
-        if (config_file.read(init.io, profile, storage)) |bytes| return bytes else |err| switch (err) {
-            error.FileNotFound => {},
+    const profiles: []const []const u8 = if (std.mem.eql(u8, desktop, "Snowman"))
+        &.{ "snowman.lua", "snowman.json", "resident.lua", "resident.json" }
+    else
+        &.{ "resident.lua", "resident.json" };
+    // Preserve desktop-specific selection, even for an old JSON profile.
+    // Fall back only on absence; a bad selected file must fail startup.
+    for (profiles) |name| {
+        const path = try std.fs.path.join(init.gpa, &.{ root, name });
+        defer init.gpa.free(path);
+        return readProfile(init.io, allocator, path) catch |err| switch (err) {
+            error.FileNotFound => continue,
             else => return err,
-        }
+        };
     }
+    std.log.err("no resident config in {s}; create resident.lua or pass a path", .{root});
+    return error.FileNotFound;
+}
 
-    const path = try std.fs.path.join(init.gpa, &.{ root, "resident.json" });
-    defer init.gpa.free(path);
-    return config_file.read(init.io, path, storage) catch |err| {
-        if (err == error.FileNotFound)
-            std.log.err("no resident config at {s}; pass a config with wayspot resident PATH", .{path});
-        return err;
-    };
+fn readProfile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Config {
+    var storage: [config_capacity]u8 = undefined;
+    const bytes = try config_file.read(io, path, &storage);
+    if (std.mem.endsWith(u8, path, ".lua")) return parseLuaConfig(allocator, bytes);
+    return std.json.parseFromSliceLeaky(Config, allocator, bytes, .{ .allocate = .alloc_always });
+}
+
+// No globals are needed to return a config table. Copy data while the VM
+// is alive, then retire it before acquiring any desktop capability.
+fn parseLuaConfig(allocator: std.mem.Allocator, source: []const u8) !Config {
+    var lua: Lua = undefined;
+    try lua.init(.{ .source_bytes = config_capacity - 1 });
+    defer lua.deinit();
+    const value = try lua.run(source);
+    var fields = try value.table();
+    defer fields.deinit();
+    var config: Config = .{};
+    while (fields.next()) |entry| {
+        const key = entry.key.string() orelse return error.ExpectedConfigKey;
+        if (std.mem.eql(u8, key, "notifications")) {
+            config.notifications = entry.value.boolean() orelse return error.ExpectedBoolean;
+        } else if (std.mem.eql(u8, key, "tray")) {
+            config.tray = entry.value.boolean() orelse return error.ExpectedBoolean;
+        } else if (std.mem.eql(u8, key, "wallpaper")) {
+            const path = entry.value.string() orelse return error.ExpectedString;
+            if (std.mem.indexOfScalar(u8, path, 0) != null) return error.WallpaperRootInvalid;
+            config.wallpaper = try allocator.dupe(u8, path);
+        } else if (std.mem.eql(u8, key, "clipboard")) {
+            config.clipboard = try parseClipboardConfig(allocator, entry.value);
+        } else return error.UnknownField;
+    }
+    return config;
+}
+
+fn parseClipboardConfig(allocator: std.mem.Allocator, value: Lua.Value) !Clipboard.Config {
+    var fields = try value.table();
+    defer fields.deinit();
+    var directory: ?[]const u8 = null;
+    var limits: @FieldType(Clipboard.Config, "limits") = .{};
+    while (fields.next()) |entry| {
+        const key = entry.key.string() orelse return error.ExpectedConfigKey;
+        if (std.mem.eql(u8, key, "directory")) {
+            directory = entry.value.string() orelse return error.ExpectedString;
+        } else if (std.mem.eql(u8, key, "limits")) {
+            var options = try entry.value.table();
+            defer options.deinit();
+            while (options.next()) |option| {
+                const name = option.key.string() orelse return error.ExpectedConfigKey;
+                matched: {
+                    inline for (.{ "total_bytes", "copy_bytes", "entries", "days" }) |field| {
+                        if (std.mem.eql(u8, name, field)) {
+                            const number = option.value.integer() orelse return error.ExpectedInteger;
+                            @field(limits, field) = std.math.cast(@TypeOf(@field(limits, field)), number) orelse return error.InvalidClipboardLimits;
+                            break :matched;
+                        }
+                    }
+                    return error.UnknownField;
+                }
+            }
+        } else return error.UnknownField;
+    }
+    const capture: Clipboard.Config = .{ .directory = directory orelse return error.MissingField, .limits = limits };
+    try capture.validate();
+    return .{ .directory = try allocator.dupe(u8, capture.directory), .limits = limits };
 }
 
 /// Owns the configured capability lifetimes and their sequential readiness loop.
 pub fn run(init: std.process.Init, path: ?[]const u8) !void {
-    var storage: [config_capacity]u8 = undefined;
-    const bytes = try readConfig(init, path, &storage);
-    const parsed = try std.json.parseFromSlice(Config, init.gpa, bytes, .{});
-    defer parsed.deinit();
-    const config = parsed.value;
+    var arena = std.heap.ArenaAllocator.init(init.gpa);
+    defer arena.deinit();
+    const config = try readConfig(init, arena.allocator(), path);
     if (config.shell != null) std.log.warn("shell configuration is inactive in this service-only build", .{});
     if (config.wallpaper) |root| if (!std.fs.path.isAbsolute(root)) return error.WallpaperRootInvalid;
     if (config.clipboard) |capture| {
@@ -364,4 +426,42 @@ test "clipboard capture requires explicit private path and validated limits" {
     }
     const invalid: Clipboard.Config = .{ .directory = "/private", .limits = .{ .total_bytes = 1 } };
     try t.expectError(error.InvalidClipboardLimits, invalid.validate());
+}
+
+test "resident Lua config has the same policy and owns data after Lua closes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const off = try parseLuaConfig(arena.allocator(), "return { wallpaper = nil, clipboard = nil }");
+    try t.expect(off.notifications and off.tray and off.wallpaper == null and off.clipboard == null);
+    const value = try parseLuaConfig(arena.allocator(),
+        \\local home = "/fixture"
+        \\return {
+        \\    notifications = false, tray = true, wallpaper = home .. "/images",
+        \\    clipboard = { directory = home .. "/history", limits = { days = 7, entries = 12 } },
+        \\}
+    );
+    try t.expect(!value.notifications and value.tray);
+    try t.expectEqualStrings("/fixture/images", value.wallpaper.?);
+    try t.expectEqualStrings("/fixture/history", value.clipboard.?.directory);
+    try t.expectEqual(7, value.clipboard.?.limits.days);
+    try t.expectEqual(12, value.clipboard.?.limits.entries);
+    try t.expectEqual(128 * 1024 * 1024, value.clipboard.?.limits.copy_bytes);
+}
+
+test "resident Lua refuses unknown keys, wrong types and unbounded scripts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectError(error.ExpectedTable, parseLuaConfig(a, "return false"));
+    try t.expectError(error.ExpectedConfigKey, parseLuaConfig(a, "return { true }"));
+    try t.expectError(error.ExpectedBoolean, parseLuaConfig(a, "return { notifications = 1 }"));
+    try t.expectError(error.UnknownField, parseLuaConfig(a, "return { notification = true }"));
+    try t.expectError(error.UnknownField, parseLuaConfig(a, "return { clipboard = { directory = '/private', limits = { day = 3 } } }"));
+    try t.expectError(error.MissingField, parseLuaConfig(a, "return { clipboard = {} }"));
+    try t.expectError(error.ExpectedInteger, parseLuaConfig(a, "return { clipboard = { directory = '/private', limits = { entries = 1.5 } } }"));
+    try t.expectError(error.InvalidClipboardLimits, parseLuaConfig(a, "return { clipboard = { directory = '/private', limits = { days = -1 } } }"));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(a, "return os.getenv('HOME')"));
+    try t.expectError(error.InstructionLimit, parseLuaConfig(a, "while true do end"));
 }

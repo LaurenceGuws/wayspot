@@ -69,7 +69,7 @@ const command_tree: G.Command = .{
         }, .children = &.{.{ .name = "rotate", .description = "Request wallpaper rotation", .action = .rotate, .delimiter = .forbidden }} },
         .{ .name = "tray", .description = "Run the status notifier watcher", .action = .tray, .delimiter = .forbidden },
         .{ .name = "resident", .description = "Run the unified desktop resident", .action = .resident, .literal_arguments = true, .arguments = &.{
-            .{ .name = "CONFIG", .description = "Override the default Wayspot config in the XDG config directory", .min = 0 },
+            .{ .name = "CONFIG", .description = "Override the default Lua config in the XDG config directory", .min = 0 },
         }, .children = &.{.{ .name = "status", .description = "Query the resident status", .action = .status, .delimiter = .forbidden }} },
         .{ .name = "clipboard", .description = "Capture private clipboard history", .require_child = true, .children = &.{
             .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
