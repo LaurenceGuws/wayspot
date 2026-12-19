@@ -6,6 +6,8 @@ const audio = @import("sound.zig");
 
 const app_name_capacity = 256;
 const app_icon_capacity = 1024;
+/// Maximum bytes retained from the optional desktop-entry hint.
+pub const desktop_entry_capacity = @import("../apps/desktop_files.zig").id_capacity;
 const summary_capacity = 1024;
 const body_capacity = 16 * 1024;
 
@@ -14,6 +16,8 @@ pub const Request = struct {
     replaces_id: u32,
     app_name: []const u8,
     app_icon: []const u8,
+    desktop_entry: []const u8 = "",
+    image_path: []const u8 = "",
     summary: []const u8,
     body: []const u8,
     expire_timeout: i32,
@@ -37,6 +41,9 @@ pub const Presentation = struct {
     generation: Generation,
     storage: []u8,
     app_name: []const u8,
+    app_icon: []const u8,
+    desktop_entry: []const u8,
+    image_path: []const u8,
     summary: []const u8,
     body: []const u8,
     timeout_ms: u32,
@@ -47,11 +54,17 @@ pub const Presentation = struct {
     pub fn init(allocator: std.mem.Allocator, key: Key, source: Request) error{OutOfMemory}!Presentation {
         const choice = source.sound.choose();
         const summary_end = source.app_name.len + source.summary.len;
-        const visible_len = summary_end + source.body.len;
+        const body_end = summary_end + source.body.len;
+        const icon_end = body_end + source.app_icon.len;
+        const desktop_end = icon_end + source.desktop_entry.len;
+        const visible_len = desktop_end + source.image_path.len;
         const storage = try allocator.alloc(u8, visible_len + choice.text().len);
         @memcpy(storage[0..source.app_name.len], source.app_name);
         @memcpy(storage[source.app_name.len..summary_end], source.summary);
-        @memcpy(storage[summary_end..visible_len], source.body);
+        @memcpy(storage[summary_end..body_end], source.body);
+        @memcpy(storage[body_end..icon_end], source.app_icon);
+        @memcpy(storage[icon_end..desktop_end], source.desktop_entry);
+        @memcpy(storage[desktop_end..visible_len], source.image_path);
         @memcpy(storage[visible_len..], choice.text());
         return .{
             .id = key.id,
@@ -59,7 +72,10 @@ pub const Presentation = struct {
             .storage = storage,
             .app_name = storage[0..source.app_name.len],
             .summary = storage[source.app_name.len..summary_end],
-            .body = storage[summary_end..visible_len],
+            .body = storage[summary_end..body_end],
+            .app_icon = storage[body_end..icon_end],
+            .desktop_entry = storage[icon_end..desktop_end],
+            .image_path = storage[desktop_end..visible_len],
             .sound = switch (choice) {
                 .silent => .silent,
                 .theme => .{ .theme = storage[visible_len..] },
@@ -84,6 +100,8 @@ pub const Presentation = struct {
 fn validateRequest(request: Request) Error!void {
     try validateField(request.app_name, app_name_capacity);
     try validateField(request.app_icon, app_icon_capacity);
+    try validateField(request.desktop_entry, desktop_entry_capacity);
+    try validateField(request.image_path, app_icon_capacity);
     try validateField(request.summary, summary_capacity);
     try validateField(request.body, body_capacity);
 }

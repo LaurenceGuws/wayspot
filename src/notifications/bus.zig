@@ -3,8 +3,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const dbus = @import("dbus_c");
-const Request = @import("history.zig").Request;
+const admission = @import("history.zig");
+const Request = admission.Request;
 const SoundHints = @import("sound.zig").Hints;
+const IconHints = struct { desktop_entry: ?[]const u8 = null, image_path: ?[]const u8 = null };
 
 /// Wire values for NotificationClosed.
 pub const CloseReason = enum(u32) {
@@ -328,7 +330,8 @@ fn parseNotify(message: *dbus.DBusMessage) Event {
     if (countActions(&iter)) |err| return .{ .reject = err };
     if (!advanceArg(&iter)) return invalid;
     var sound: SoundHints = .{};
-    if (readHints(&iter, &sound)) |err| return .{ .reject = err };
+    var icons: IconHints = .{};
+    if (readHints(&iter, &sound, &icons)) |err| return .{ .reject = err };
     if (!advanceArg(&iter)) return invalid;
     const expire_timeout = readI32(&iter) orelse return invalid;
     if (dbus.dbus_message_iter_has_next(&iter) != 0) return invalid;
@@ -336,6 +339,8 @@ fn parseNotify(message: *dbus.DBusMessage) Event {
         .replaces_id = replaces_id,
         .app_name = app_name,
         .app_icon = app_icon,
+        .desktop_entry = icons.desktop_entry orelse "",
+        .image_path = icons.image_path orelse "",
         .summary = summary,
         .body = body,
         .expire_timeout = expire_timeout,
@@ -398,7 +403,7 @@ fn countActions(iter: *dbus.DBusMessageIter) ?ReplyError {
     return if (count % 2 != 0) .invalid_signature else null;
 }
 
-fn readHints(iter: *dbus.DBusMessageIter, sound: *SoundHints) ?ReplyError {
+fn readHints(iter: *dbus.DBusMessageIter, sound: *SoundHints, icons: *IconHints) ?ReplyError {
     var suppress_seen = false;
     if (dbus.dbus_message_iter_get_arg_type(iter) != dbus.DBUS_TYPE_ARRAY or
         dbus.dbus_message_iter_get_element_type(iter) != dbus.DBUS_TYPE_DICT_ENTRY)
@@ -427,6 +432,18 @@ fn readHints(iter: *dbus.DBusMessageIter, sound: *SoundHints) ?ReplyError {
             var value: dbus.dbus_bool_t = 0;
             dbus.dbus_message_iter_get_basic(&variant, &value);
             sound.suppress = value != 0;
+        } else if (std.mem.eql(u8, key, "desktop-entry")) {
+            if (icons.desktop_entry == null) {
+                if (readString(&variant)) |id| {
+                    if (id.len <= admission.desktop_entry_capacity) icons.desktop_entry = id;
+                }
+            }
+        } else if (std.mem.eql(u8, key, "image-path")) {
+            if (icons.image_path == null) {
+                if (readString(&variant)) |name| {
+                    if (@import("../icons.zig").validName(name)) icons.image_path = name;
+                }
+            }
         } else if (std.mem.eql(u8, key, "sound-name")) {
             if (sound.name != null) return .invalid_signature;
             sound.name = readString(&variant) orelse return .invalid_signature;
@@ -527,7 +544,8 @@ fn hintError(keys: []const []const u8) !?ReplyError {
     var read: dbus.DBusMessageIter = undefined;
     try std.testing.expect(dbus.dbus_message_iter_init(message, &read) != 0);
     var sound: SoundHints = .{};
-    return readHints(&read, &sound);
+    var icons: IconHints = .{};
+    return readHints(&read, &sound, &icons);
 }
 
 fn appendHintsTest(root: *dbus.DBusMessageIter, keys: []const []const u8) !void {
@@ -648,7 +666,8 @@ test "typed collection decoders accept exact limits and reject wrong element sha
     try std.testing.expect(dbus.dbus_message_iter_init(message, &iter) != 0);
     try std.testing.expectEqual(ReplyError.invalid_signature, countActions(&iter));
     var sound: SoundHints = .{};
-    try std.testing.expectEqual(ReplyError.invalid_signature, readHints(&iter, &sound));
+    var icons: IconHints = .{};
+    try std.testing.expectEqual(ReplyError.invalid_signature, readHints(&iter, &sound, &icons));
     try std.testing.expectEqual(@as(?[]const u8, null), readString(&iter));
     try std.testing.expectEqual(@as(?u32, null), readU32(&iter));
     try std.testing.expectEqual(@as(?i32, null), readI32(&iter));
@@ -682,7 +701,8 @@ test "sound hints use exact variant types and reject duplicate audio keys" {
     var read: dbus.DBusMessageIter = undefined;
     try std.testing.expect(dbus.dbus_message_iter_init(message, &read) != 0);
     var sound: SoundHints = .{};
-    try std.testing.expectEqual(null, readHints(&read, &sound));
+    var icons: IconHints = .{};
+    try std.testing.expectEqual(null, readHints(&read, &sound, &icons));
     try std.testing.expectEqualStrings("sound-name", sound.name.?);
     try std.testing.expect(sound.suppress and sound.choose() == .silent);
 }

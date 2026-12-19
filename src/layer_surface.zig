@@ -109,6 +109,7 @@ const Panel = struct {
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
     notifications: ?*const Notification = null,
+    notification_icon: ?u32 = null,
     apps: ?[]const Shell.App = null,
     catalogue: ?*const Applications.Discovery = null,
     app_icons: ?*AppIcons = null,
@@ -180,6 +181,7 @@ const Panel = struct {
                 .keyboard_mode = if (focused) if (panel.keyboard_mode) |*mode| mode.text() else null else null,
                 .notification_count = if (panel.notifications) |service| service.activeCount() else null,
                 .active_notification = if (panel.notifications) |service| service.active() else null,
+                .notification_icon = panel.notification_icon,
                 .apps = panel.apps,
                 .field_text = panel.search.text(),
                 .apps_query = panel.apps_query.text(),
@@ -850,6 +852,7 @@ fn turnBanner(self: *Self, now: u64) !void {
                 .renderer = self.renderer,
                 .output_len = name.len,
                 .notifications = self.notifications,
+                .app_icons = self.app_icons,
             };
             @memcpy(panel.output[0..name.len], name);
             self.banner = panel;
@@ -867,8 +870,17 @@ fn turnBanner(self: *Self, now: u64) !void {
         panel.extent = extent;
         panel.view_extent = null;
         panel.pressed = null;
+        if (changed) panel.notification_icon = null;
         panel.refresh(self.vm);
         if (panel.view_extent == null) return error.NotificationBannerView;
+    }
+    if (panel.view.notification_icon_requested) {
+        const notice = self.notifications.?.active().?;
+        const icon = if (panel.app_icons) |cache| cache.notification(notice.image_path, notice.app_icon, notice.desktop_entry) else null;
+        if (panel.notification_icon != icon) {
+            panel.notification_icon = icon;
+            panel.refresh(self.vm);
+        }
     }
     for (0..64) |_| {
         const event = self.display.input.popDeliveryFor(panel.surface.surface) orelse break;

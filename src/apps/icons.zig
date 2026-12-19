@@ -2,9 +2,12 @@
 //! stable pixels for both launcher rows and windows resolved to a desktop ID.
 const std = @import("std");
 const linux = std.os.linux;
+const desktop = @import("desktop_files.zig");
 const resolver = @import("../icons.zig");
 
 const max_names = 128;
+// External hints may reuse the whole cache, but cannot fill it themselves.
+const max_notification_names = 32;
 const max_pixel_bytes = 4 * 1024 * 1024;
 const icon_size = 24;
 const thumbnail_side = 48;
@@ -20,7 +23,10 @@ pub const Thumbnail = struct {
     }
 };
 
+const IconKind = enum { icon, desktop_entry };
+
 const Entry = struct {
+    kind: IconKind = .icon,
     name: [resolver.desktop_hint_capacity]u8 = undefined,
     len: usize,
     image: ?Thumbnail = null,
@@ -34,6 +40,9 @@ pub const Cache = struct {
     entries: [max_names]Entry = undefined,
     count: usize = 0,
     completed: usize = 0,
+    notification_names: usize = 0,
+    desktop_catalogue: ?desktop.Discovery = null,
+    desktop_attempted: bool = false,
     pixel_bytes: usize = 0,
     worker: ?std.Thread = null,
     ready: std.atomic.Value(bool) = .init(false),
@@ -50,15 +59,16 @@ pub const Cache = struct {
     pub fn deinit(self: *Cache) void {
         if (self.worker) |worker| worker.join();
         if (self.result) |*pixels| pixels.deinit();
+        if (self.desktop_catalogue) |*catalogue| catalogue.list.deinit();
         for (self.entries[0..self.completed]) |*entry| if (entry.image) |*pixels| pixels.deinit();
         if (linux.errno(linux.close(self.fd)) != .SUCCESS) std.log.warn("app icon completion close failed", .{});
         self.* = undefined;
     }
 
-    fn find(self: *const Cache, name: []const u8) ?usize {
+    fn find(self: *const Cache, kind: IconKind, name: []const u8) ?usize {
         if (name.len == 0 or name.len > resolver.desktop_hint_capacity) return null;
         for (self.entries[0..self.count], 0..) |*entry, index| {
-            if (std.mem.eql(u8, entry.name[0..entry.len], name)) return index;
+            if (entry.kind == kind and std.mem.eql(u8, entry.name[0..entry.len], name)) return index;
         }
         return null;
     }
@@ -70,20 +80,41 @@ pub const Cache = struct {
 
     /// Pure lookup for one admitted icon name while building a VM snapshot.
     pub fn lookup(self: *const Cache, name: []const u8) ?u32 {
-        return self.handle(self.find(name) orelse return null);
+        return self.handle(self.find(.icon, name) orelse return null);
     }
 
     /// Submit a used desktop-entry icon hint. A pending/missing name is a fallback.
     pub fn request(self: *Cache, name: []const u8) ?u32 {
         if (!resolver.validDesktopHint(name)) return null;
-        if (self.find(name)) |index| return self.handle(index);
+        return self.handle(self.requestKey(.icon, name, false) orelse return null);
+    }
+
+    /// Select an installed icon without trusting a pathname from a bus client.
+    /// A pending explicit name wins over fallback until the worker settles it.
+    pub fn notification(self: *Cache, image_name: []const u8, icon_name: []const u8, desktop_id: []const u8) ?u32 {
+        for ([_][]const u8{ image_name, icon_name }) |name| {
+            if (!resolver.validName(name)) continue;
+            if (self.requestKey(.icon, name, true)) |index| {
+                if (index >= self.completed) return null;
+                if (self.handle(index)) |handle_id| return handle_id;
+            }
+        }
+        if (!resolver.validName(desktop_id)) return null;
+        return self.handle(self.requestKey(.desktop_entry, desktop_id, true) orelse return null);
+    }
+
+    fn requestKey(self: *Cache, kind: IconKind, name: []const u8, notification_hint: bool) ?usize {
+        if (self.find(kind, name)) |index| return index;
         if (self.count == self.entries.len or self.pixel_bytes >= max_pixel_bytes) return null;
-        const entry = &self.entries[self.count];
-        entry.* = .{ .len = name.len };
+        if (notification_hint and self.notification_names == max_notification_names) return null;
+        const index = self.count;
+        const entry = &self.entries[index];
+        entry.* = .{ .kind = kind, .len = name.len };
         @memcpy(entry.name[0..name.len], name);
         self.count += 1;
+        if (notification_hint) self.notification_names += 1;
         self.start();
-        return null;
+        return index;
     }
 
     /// Borrow immutable RGBA8 pixels until the owner is retired.
@@ -135,7 +166,7 @@ pub const Cache = struct {
 
     fn fetch(self: *Cache, index: usize) void {
         const entry = &self.entries[index];
-        self.result = self.loadThumbnail(entry.name[0..entry.len]) catch |err| blk: {
+        self.result = self.loadEntry(entry) catch |err| blk: {
             std.log.warn("app icon resolution failed: {t}", .{err});
             break :blk null;
         };
@@ -151,6 +182,19 @@ pub const Cache = struct {
             }
         }
         std.log.warn("app icon completion wake failed", .{});
+    }
+
+    fn loadEntry(self: *Cache, entry: *const Entry) !?Thumbnail {
+        const name = entry.name[0..entry.len];
+        if (entry.kind == .icon) return self.loadThumbnail(name);
+        // The worker owns this catalogue; the renderer never walks the filesystem.
+        if (!self.desktop_attempted) {
+            self.desktop_attempted = true;
+            self.desktop_catalogue = try desktop.discover(std.heap.page_allocator, self.source.io, self.source.env);
+        }
+        const catalogue = if (self.desktop_catalogue) |*value| value else return null;
+        const app = catalogue.windowApp(name) orelse return null;
+        return self.loadThumbnail(app.icon orelse return null);
     }
 
     fn loadThumbnail(self: *const Cache, hint: []const u8) !?Thumbnail {

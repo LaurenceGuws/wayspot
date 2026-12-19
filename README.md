@@ -177,7 +177,11 @@ Enable the notification service with `notifications = true` and supply an option
 The banner is independent of the taskbar. The profile owns layout, placement,
 and styling; the resident shows the newest notification, expires it, and
 validates dismiss clicks against the exact notification that was painted.
-A banner does not take keyboard focus or reserve desktop space.
+A banner does not take keyboard focus or reserve desktop space. The example
+uses a supplied theme icon (for example, `notify-send -i teams-for-linux …`) or
+the installed icon for an exact `desktop-entry` hint. The worker loads PNGs and
+Lua can use `notifications.icon()` as an image source. Caller-supplied paths and
+inline images aren't loaded.
 
 ## Canaries exercise capabilities, not built-in views
 

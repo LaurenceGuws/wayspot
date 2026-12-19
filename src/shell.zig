@@ -310,6 +310,7 @@ pub const Frame = struct {
     snowman: bool = false,
     notifications: bool = false,
     active_notification: bool = false,
+    notification_icon_requested: bool = false,
     apps: bool = false,
     apps_query: ?AppQuery = null,
     apps_offset: ?usize = null,
@@ -334,7 +335,7 @@ pub const Frame = struct {
             defer use.deinit();
             frame.notifications = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
         }
-        inline for (.{ "active_notification", "apps" }) |name| {
+        inline for (.{ "active_notification", "notification_icon_requested", "apps" }) |name| {
             var use = try value.field(name);
             defer use.deinit();
             @field(frame, name) = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
@@ -661,6 +662,7 @@ pub const ViewState = struct {
     transient: bool = false,
     notification_count: ?u8 = null,
     active_notification: ?*const Notice = null,
+    notification_icon: ?u32 = null,
     tray: ?*const Tray.Snapshot = null,
     tray_feed: ?*const TrayFeed = null,
     apps: ?[]const App = null,
@@ -738,6 +740,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try literal(&out, notificationLine(&label, notice.summary));
         try out.writeAll(",app=");
         try literal(&out, notificationLine(label[0..80], notice.app_name));
+        if (state.notification_icon) |id| try out.print(",icon={d}", .{id});
         try out.writeAll(",body_label=");
         try literal(&out, notificationLine(&label, notice.body));
         try out.writeByte('}');

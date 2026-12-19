@@ -220,6 +220,14 @@ local modules = {
             if extent.notification_count == nil then return nil, "unavailable" end
             return extent.active_notification
         end,
+        icon = function()
+            assert(extent, "notifications.icon() is only available while rendering a layer")
+            extent.needs_notification_icon = true
+            local notice = extent.active_notification
+            if not notice or not notice.icon then return nil end
+            app_image_allowed = true
+            return { app = notice.icon }
+        end,
         dismiss = function(generation)
             notification_allowed = true
             return { kind = "notification_dismiss", id = generation }
@@ -393,7 +401,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
     if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image or node.search_field then
         assert(action_available(node.action) and action_available(node.secondary), "action must come from a Wayspot module")
         assert(not node.image or needs_tray, "tray image source must come from the live tray")
-        assert(not node.app_image or app_image_allowed, "application image source must come from the catalogue")
+        assert(not node.app_image or app_image_allowed, "application image source must come from a Wayspot module")
         assert(not node.clipboard_image or node.clipboard_image == clipboard_image_allowed, "clipboard image source must come from the selected preview")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
@@ -515,7 +523,8 @@ local function wrap(spec)
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
-                 active_notification = frame.needs_active or false, apps = frame.needs_apps or false,
+                 active_notification = frame.needs_active or false, notification_icon_requested = frame.needs_notification_icon or false,
+                 apps = frame.needs_apps or false,
                  apps_query = frame.requested_query, apps_offset = frame.requested_app_offset, icon_requests = frame.icon_requests, tray = needs_tray,
                  clipboard = frame.needs_clipboard or false, clipboard_query = frame.clipboard_query, clipboard_offset = frame.clipboard_offset,
                  clipboard_preview = frame.requested_preview }
