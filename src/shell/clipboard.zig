@@ -31,6 +31,7 @@ selected: usize = 0,
 first: usize = 0,
 requested: ?Browser.Key = null,
 presented: ?Browser.Key = null,
+restore_after_draw: ?Browser.Key = null,
 painted_detail: ?Browser.Key = null,
 first_frame: bool = true,
 renderer: *render.Renderer,
@@ -101,7 +102,9 @@ fn visibleRows(self: *const Self) usize {
 }
 
 fn select(self: *Self, index: usize) void {
-    self.selected = @min(index, self.browser.count -| 1);
+    const selected = @min(index, self.browser.count -| 1);
+    if (selected != self.selected) self.restore_after_draw = null;
+    self.selected = selected;
     const rows = self.visibleRows();
     if (self.selected < self.first) self.first = self.selected;
     if (self.selected >= self.first + rows) self.first = self.selected - rows + 1;
@@ -114,6 +117,7 @@ fn move(self: *Self, amount: i32) void {
 }
 
 fn refreshFilter(self: *Self) void {
+    self.restore_after_draw = null;
     self.browser.filter(self.query[0..self.len]);
     self.first = 0;
     self.select(0);
@@ -147,8 +151,10 @@ pub fn turn(self: *Self) !bool {
     if (surface.closed() or surface.display.failed) return false;
     try surface.display.advanceRepeat();
     var dirty = self.browser.retireExpired();
+    if (dirty) self.restore_after_draw = null;
     if (self.browser.ready()) {
         if (self.browser.receive(self.query[0..self.len])) {
+            self.restore_after_draw = null;
             self.requested = null;
             self.select(self.selected);
         }
@@ -182,15 +188,28 @@ pub fn turn(self: *Self) !bool {
                     },
                     keys.XKB_KEY_Return, keys.XKB_KEY_KP_Enter => {
                         const id = self.key() orelse continue;
-                        // Do not apply a selection that has not actually been painted.
-                        if (match(self.presented, id) and !pressed.repeated) self.browser.restore(id);
+                        if (pressed.repeated or self.browser.status != .ready) continue;
+                        if (match(self.presented, id)) {
+                            self.restore_after_draw = null;
+                            self.browser.restore(id);
+                        } else {
+                            // Input can outrun repaint. Bind Enter to this exact clip,
+                            // not its row index, and wait for the matching commit.
+                            self.restore_after_draw = id;
+                        }
                     },
                     keys.XKB_KEY_F2 => {
                         const id = self.key() orelse continue;
-                        if (match(self.presented, id) and !pressed.repeated and self.browser.status == .ready)
+                        if (pressed.repeated) continue;
+                        self.restore_after_draw = null;
+                        if (match(self.presented, id) and self.browser.status == .ready)
                             self.browser.submitRequest(.{ .pin = id });
                     },
-                    keys.XKB_KEY_F5 => if (!pressed.repeated) self.browser.submitRequest(.list),
+                    keys.XKB_KEY_F5 => {
+                        if (pressed.repeated) continue;
+                        self.restore_after_draw = null;
+                        self.browser.submitRequest(.list);
+                    },
                     else => continue,
                 }
                 dirty = true;
@@ -224,7 +243,8 @@ pub fn turn(self: *Self) !bool {
         }
     }
     const selected = self.key();
-    if (!match(self.requested, selected) and self.browser.status == .ready) {
+    if (self.restore_after_draw != null and !match(self.restore_after_draw, selected)) self.restore_after_draw = null;
+    if (!match(self.requested, selected) and self.browser.status == .ready and self.restore_after_draw == null) {
         self.requested = selected;
         if (selected) |id| self.browser.preview(id);
     }
@@ -244,6 +264,11 @@ pub fn turn(self: *Self) !bool {
                     // The receipt contains no clipboard text or image data.
                     std.log.debug("clipboard preview presented id={d}", .{id.id});
                 }
+            }
+            if (self.restore_after_draw) |id| {
+                self.restore_after_draw = null;
+                self.browser.restore(id);
+                surface.invalidate();
             }
         },
         else => {},

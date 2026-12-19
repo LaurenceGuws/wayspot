@@ -978,6 +978,50 @@ def verify_clipboard_view(names):
     expected_rows = [older.encode(), latest.encode()]
     wait(lambda: rows() == expected_rows, "both clips captured")
 
+    # A real Wayland editor, not a data-control client. Tab is the fixture's
+    # explicit paste shortcut because the stock virtual keyboard has no Ctrl+V.
+    pasted = root / "editor-paste.txt"
+    editor = start(["python3", "-B", "-c", """
+from pathlib import Path
+import sys, gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gtk
+app = Gtk.Application(application_id="local.wayspot.ClipboardFixture")
+def activate(app):
+    window = Gtk.ApplicationWindow(application=app, title="Clipboard fixture editor")
+    view = Gtk.TextView()
+    buffer = view.get_buffer()
+    buffer.connect("changed", lambda b: Path(sys.argv[1]).write_text(
+        b.get_text(b.get_start_iter(), b.get_end_iter(), True), encoding="utf-8"))
+    def key_pressed(controller, key, code, state):
+        if key != Gdk.KEY_Tab:
+            return False
+        view.emit("paste-clipboard")
+        return True
+    keys = Gtk.EventControllerKey()
+    keys.connect("key-pressed", key_pressed)
+    view.add_controller(keys)
+    window.set_child(view)
+    window.present()
+    view.grab_focus()
+app.connect("activate", activate)
+app.run([])
+""", pasted], "clipboard-editor")
+    wait(lambda: "Clipboard fixture editor" in run(cli, "window", "list", "--mapped").stdout,
+         "private paste editor mapped")
+
+    def batch(*commands):
+        # Both keys reach the compositor before Wayspot can draw another frame.
+        proc.send_signal(signal.SIGSTOP)
+        try:
+            wait(lambda: any(re.match(r"State:\s+T", line) for line in
+                             Path(f"/proc/{proc.pid}/status").read_text().splitlines()),
+                 "private resident paused")
+            for command in commands:
+                send(command)
+        finally:
+            proc.send_signal(signal.SIGCONT)
+
     def frame(image_clip=False):
         for output in names:
             raw = subprocess.check_output(["grim", "-o", output, "-t", "ppm", "-"], env=env, timeout=5)
@@ -1021,6 +1065,27 @@ def verify_clipboard_view(names):
     assert paste() == latest
 
     run(candidate, "clipboard", "show")
+    wait(frame, "open for keyboard batch")
+    batch("key-down", "key-enter", "key-up", "key-down")
+    # Even returning to the exact row must not resurrect the cancelled Enter.
+    wait(second, "cancelled Enter left the overlay open after repaint")
+    assert paste() == latest and rows() == expected_rows
+    send("key-escape")
+    wait(lambda: not status()["clipboard_visible"], "cancelled batch dismissed")
+    assert paste() == latest and rows() == expected_rows
+    assert not pasted.exists(), "focus handback must not inject paste"
+
+    run(candidate, "clipboard", "show")
+    wait(frame, "open for rapid restore")
+    batch("key-down", "key-enter")
+    wait(lambda: not status()["clipboard_visible"], "rapid Down and Enter restores and dismisses")
+    assert not pasted.exists(), "restore must not inject paste"
+    send("key-tab")
+    wait(lambda: pasted.read_bytes() == older.encode(), "exact manual paste in the original editor")
+    assert rows() == expected_rows, "rapid restore was recaptured"
+    assert stop(editor) in (0, -signal.SIGTERM)
+
+    run(candidate, "clipboard", "show")
     wait(frame, "open again")
     send("key-a")
     def filtered():
@@ -1028,7 +1093,7 @@ def verify_clipboard_view(names):
         return drawn if drawn and drawn["row"] == 0 and drawn["preview_sha"] == changed["preview_sha"] else None
     found = wait(filtered, "search displays the older matching clip")
     (out / "clipboard-view-private.ppm").write_bytes(found["image"])
-    assert paste() == latest and rows() == expected_rows
+    assert paste() == older and rows() == expected_rows
     send("key-enter")
     wait(lambda: not status()["clipboard_visible"] and paste() == older, "Enter restores byte-exact clip and dismisses")
     assert rows() == expected_rows
@@ -1051,6 +1116,8 @@ def verify_clipboard_view(names):
                "private_runtime": True, "lua_layout_pixels": True, "multiline_preview_pixels": True, "png_preview_pixels": True,
                "navigation_and_escape_never_publish": True, "search": True,
                "explicit_byte_exact_restore_and_dismiss": True, "no_restore_recapture": True,
+               "rapid_down_enter": True, "selection_change_cancels_pending_restore": True,
+               "focus_returned_for_manual_editor_paste": True,
                "transient_surface_retired": True}
     (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("CLIPBOARD_VIEW_PASS", json.dumps(receipt), flush=True)
