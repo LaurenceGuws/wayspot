@@ -21,7 +21,8 @@ const Tray = @import("tray/host.zig");
 const Applications = @import("apps/desktop_files.zig");
 const AppIcons = @import("apps/icons.zig").Cache;
 const Notification = @import("notifications/root.zig").Service;
-const TrayFeed = @import("tray/feed.zig").Feed;
+const TrayFeedModule = @import("tray/feed.zig");
+const TrayFeed = TrayFeedModule.Feed;
 const TrayWatcher = @import("tray/watcher.zig").Watcher;
 const posix = std.posix;
 const Self = @This();
@@ -114,6 +115,9 @@ const Panel = struct {
     apps_query: Shell.AppQuery = .{},
     apps_matches: Applications.SearchResults = .{},
     tray_feed: ?*const TrayFeed = null,
+    tray_level: i32 = 0,
+    tray_placement: ?Window.PopupPlacement = null,
+    tray_rows: ?usize = null,
     tray_snapshot: ?*const Tray.Snapshot = null,
     staged: Hits = .{},
     painted: Hits = .{},
@@ -344,6 +348,26 @@ const Popup = struct {
     panel: Panel,
     tray_item: ?u32 = null,
     anchor: render.Rect,
+    children: [TrayFeedModule.menu_levels - 1]*Panel = undefined,
+    depth: usize = 0,
+    pending: ?struct { level: i32, generation: u64, row: render.Rect } = null,
+
+    fn active(live: *Popup) *Panel {
+        return if (live.depth == 0) &live.panel else live.children[live.depth - 1];
+    }
+
+    fn closeChild(live: *Popup, allocator: std.mem.Allocator) void {
+        live.depth -= 1;
+        const child = live.children[live.depth];
+        child.close();
+        allocator.destroy(child);
+        live.pending = null;
+    }
+
+    fn close(live: *Popup, allocator: std.mem.Allocator) void {
+        while (live.depth != 0) live.closeChild(allocator);
+        live.panel.close();
+    }
 };
 
 const TrayPopupIntent = struct { surface: u64, item: u32 };
@@ -412,14 +436,14 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
-        .max_textures = ui.glyph_cache_capacity * (Shell.max_layers + 1),
+        .max_textures = ui.glyph_cache_capacity * (Shell.max_layers + TrayFeedModule.menu_levels),
         .max_texture_bytes = 16 * 1024 * 1024,
         .max_total_texture_bytes = 32 * 1024 * 1024,
     } });
     errdefer renderer.deinit();
     self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .surfaces = surfaces, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
-        .surfaces = Shell.max_layers + 1,
+        .surfaces = Shell.max_layers + TrayFeedModule.menu_levels,
         .buffers_per_surface = 3,
         .max_side = 8192,
         .max_buffer_bytes = 16 * 1024 * 1024,
@@ -437,7 +461,7 @@ pub fn close(self: *Self) void {
     Snowman.close(self.receipt);
     self.closeClipboardRequest();
     if (self.paste) |*paste| paste.close();
-    if (self.popup) |*live| live.panel.close();
+    if (self.popup) |*live| live.close(self.allocator);
     if (self.overlay) |*live| live.panel.close();
     for (&self.panels) |*slot| if (slot.*) |*panel| panel.close();
     self.display.destroy() catch |err| std.log.warn("layer display retirement: {t}", .{err});
@@ -677,25 +701,30 @@ pub fn observe(self: *Self) !void {
         panel.snapshot = current;
         if (panel.view.snowman) panel.refresh(self.vm);
     };
-    if (self.popup) |*live| if (live.panel.view.snowman) self.refreshPopup();
+    if (self.popup) |*live| if (live.active().view.snowman) self.refreshPopup();
 }
 
 fn popupPanel(self: *Self, parent: *Panel) ?*Panel {
     const live = if (self.popup) |*value| value else return null;
-    return if (live.parent == parent) &live.panel else null;
+    return if (live.parent == parent) live.active() else null;
 }
 
 fn refreshPopup(self: *Self) void {
     const live = if (self.popup) |*value| value else return;
-    live.panel.snapshot = live.parent.snapshot;
-    live.panel.keyboard = live.parent.keyboard;
-    live.panel.notifications = self.notifications;
-    live.panel.apps = self.apps;
-    live.panel.catalogue = self.catalogue;
-    live.panel.app_icons = self.app_icons;
-    live.panel.tray_snapshot = self.tray_snapshot;
-    live.panel.tray_feed = if (self.tray_snapshot != null) self.tray_feed else null;
-    live.panel.refresh(self.vm);
+    const panel = live.active();
+    if (live.tray_item != null) if (self.tray_feed) |feed| if (feed.menu()) |menu| {
+        // A ready child must not replace the parent's frame while it is mapping.
+        if (menu.layout.parent != panel.tray_level) return;
+    };
+    panel.snapshot = live.parent.snapshot;
+    panel.keyboard = live.parent.keyboard;
+    panel.notifications = self.notifications;
+    panel.apps = self.apps;
+    panel.catalogue = self.catalogue;
+    panel.app_icons = self.app_icons;
+    panel.tray_snapshot = self.tray_snapshot;
+    panel.tray_feed = if (self.tray_snapshot != null) self.tray_feed else null;
+    panel.refresh(self.vm);
 }
 
 fn closePopup(self: *Self) void {
@@ -704,7 +733,7 @@ fn closePopup(self: *Self) void {
         self.display.input.cancelActiveRepeat();
         self.closeClipboardRequest();
         if (live.tray_item) |item| if (self.tray_feed) |feed| feed.dismissMenu(item);
-        live.panel.close();
+        live.close(self.allocator);
         self.popup = null;
         parent.popup_visible = false;
         if (!parent.surface.closed) parent.refresh(self.vm);
@@ -727,7 +756,7 @@ pub fn setNotifications(self: *Self, service: ?*const Notification) void {
             panel.refresh(self.vm);
     };
     if (self.popup) |*live| {
-        if ((count_changed and live.panel.view.notifications) or (active_changed and live.panel.view.active_notification))
+        if ((count_changed and live.active().view.notifications) or (active_changed and live.active().view.active_notification))
             self.refreshPopup();
     }
 }
@@ -751,7 +780,7 @@ pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []co
         panel.catalogue = catalogue;
         if (panel.view.apps) panel.refresh(self.vm);
     };
-    if (self.popup) |*live| if (live.panel.view.apps) self.refreshPopup();
+    if (self.popup) |*live| if (live.active().view.apps) self.refreshPopup();
     if (self.overlay) |*live| if (live.panel.view.apps) self.refreshTransient(&live.panel);
 }
 
@@ -760,7 +789,7 @@ pub fn refreshAppIcons(self: *Self) void {
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.view.icon_count != 0) panel.refresh(self.vm);
     };
-    if (self.popup) |*live| if (live.panel.view.icon_count != 0) self.refreshPopup();
+    if (self.popup) |*live| if (live.active().view.icon_count != 0) self.refreshPopup();
     if (self.overlay) |*live| if (live.panel.view.icon_count != 0) self.refreshTransient(&live.panel);
 }
 
@@ -790,7 +819,7 @@ pub fn setTray(self: *Self, watcher: ?*TrayWatcher, feed: ?*TrayFeed) void {
         panel.tray_feed = if (snapshot != null) feed else null;
         if (panel.view.tray) panel.refresh(self.vm);
     };
-    if (self.popup) |*live| if (live.panel.view.tray) self.refreshPopup();
+    if (self.popup) |*live| if (live.active().view.tray) self.refreshPopup();
 }
 
 /// Lose the optional feed without losing any Wattle surfaces.
@@ -806,7 +835,7 @@ pub fn snowmanUnavailable(self: *Self) void {
         panel.pressed = null;
         if (panel.view.snowman) panel.refresh(self.vm);
     };
-    if (self.popup) |*live| if (live.panel.view.snowman) self.refreshPopup();
+    if (self.popup) |*live| if (live.active().view.snowman) self.refreshPopup();
 }
 
 fn subscribe(self: *Self, env: *const std.process.Environ.Map) !void {
@@ -838,7 +867,7 @@ const Transient = struct { view: *Panel, keyboard: *Panel };
 
 fn activeTransient(self: *Self) ?Transient {
     if (self.overlay) |*live| return .{ .view = &live.panel, .keyboard = &live.panel };
-    if (self.popup) |*live| return .{ .view = &live.panel, .keyboard = live.parent };
+    if (self.popup) |*live| return .{ .view = live.active(), .keyboard = live.parent };
     return null;
 }
 
@@ -1467,8 +1496,24 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .tray_navigate => |target| {
             const feed = self.tray_feed orelse return;
             const watcher = self.tray_watcher orelse return;
-            feed.navigateMenu(watcher, target.item, target.generation, target.row) catch |err|
+            const live = if (self.popup) |*value| value else return;
+            if (live.tray_item != target.item or live.active() != panel) return;
+            var anchor: ?render.Rect = null;
+            if (target.row >= 0) {
+                for (panel.painted.items[0..panel.painted.count]) |hit| {
+                    if (std.meta.eql(hit.target, intent)) {
+                        anchor = hit.bounds;
+                        break;
+                    }
+                }
+                if (anchor == null or live.depth == live.children.len) return;
+            }
+            feed.navigateMenu(watcher, target.item, target.generation, target.row) catch |err| {
                 std.log.info("tray menu level unchanged: {t}", .{err});
+                return;
+            };
+            live.pending = if (anchor) |row| .{ .level = target.row, .generation = target.generation, .row = row } else null;
+            self.display.input.cancelActiveRepeat();
         },
         .tray_invoke => |target| {
             const feed = self.tray_feed orelse return;
@@ -1520,7 +1565,7 @@ fn leaveKeyboard(self: *Self, panel: *Panel, target: ?Shell.Action, now: u64) !v
 pub fn togglePopup(self: *Self, now: u64) !void {
     if (self.overlay != null) return error.SurfaceKeyboardBusy;
     if (self.popup) |*live| {
-        if (clipboardBusy(&live.panel)) return error.ClipboardActionPending;
+        if (clipboardBusy(live.active())) return error.ClipboardActionPending;
         return self.leaveKeyboard(live.parent, null, now);
     }
     const Anchor = struct { panel: *Panel, bounds: render.Rect };
@@ -1577,7 +1622,8 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
     if (self.popup != null or self.overlay != null or parent.keyboard != .idle) return;
     const spec = parent.config.popup orelse return;
     const placement = popupPlacement(parent.config.edge, anchor, tray_item != null);
-    const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer_popup = .{
+    const height = if (tray_item != null) self.trayPopupHeight(parent, spec, 0) else spec.height;
+    const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = height }, .{ .layer_popup = .{
         .parent = parent.surface,
         .placement = placement,
         .keyboard = .parent,
@@ -1592,8 +1638,9 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
     }
     self.popup = .{ .parent = parent, .tray_item = tray_item, .anchor = anchor, .panel = .{
         .allocator = self.allocator,
-        .config = .{ .width = spec.width, .height = spec.height, .view = spec.view, .on_key = spec.on_key, .key_repeat = spec.key_repeat },
+        .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .key_repeat = spec.key_repeat },
         .output_len = parent.output_len,
+        .tray_rows = if (tray_item != null) 0 else null,
         .surface = surface,
         .renderer = self.renderer,
         .popup_visible = true,
@@ -1641,10 +1688,120 @@ fn openNextTrayPopup(self: *Self, now: u64) void {
     };
 }
 
+// Measure logical rows once per count change and leave room for the bar itself.
+fn trayPopupHeight(self: *Self, parent: *const Panel, spec: Shell.Popup, rows: usize) u32 {
+    const requested = spec.menuHeight(self.vm, rows) catch |err| blk: {
+        std.log.warn("tray menu height ignored: {t}", .{err});
+        break :blk spec.height;
+    };
+    for (self.display.outputSnapshot()) |entry| {
+        const output = entry orelse continue;
+        if (!same(output.name, parent.output[0..parent.output_len])) continue;
+        const logical = output.logical orelse break;
+        const bar = parent.extent orelse break;
+        const available = switch (parent.config.edge) {
+            .top, .bottom => logical.height -| bar.height -| parent.config.margin,
+            .left, .right => logical.height,
+        };
+        return @max(1, @min(requested, available));
+    }
+    return requested;
+}
+
+fn turnTrayMenu(self: *Self, live: *Popup) !void {
+    const item = live.tray_item orelse return;
+    const feed = self.tray_feed orelse return error.TrayMenuUnavailable;
+    const parent = live.parent;
+    const anchor = paintedTrayAnchor(parent, item) orelse return error.TrayMenuUnavailable;
+    if (feed.menuItem() != item or live.panel.surface.closed) return error.TrayMenuUnavailable;
+    if (live.depth != 0 and !std.meta.eql(anchor, live.anchor)) return error.TrayMenuUnavailable;
+    const spec = parent.config.popup.?;
+    var panel = live.active();
+    if (panel.surface.closed) return error.TrayMenuUnavailable;
+    if (feed.menu()) |menu| {
+        if (menu.layout.parent != panel.tray_level) {
+            if (live.pending) |pending| {
+                if (pending.level != menu.layout.parent or pending.generation >= menu.generation) return error.TrayMenuStale;
+                const extent = panel.surface.logical orelse return error.TrayMenuUnavailable;
+                if (panel.surface.presents == 0) return error.TrayMenuUnavailable;
+                const row = pending.row;
+                // Span both parent edges so flipping never stacks the child on
+                // top of the row. Grow inward from the tray's side of its bar.
+                const bar_width = (parent.extent orelse return error.TrayMenuUnavailable).width;
+                const grow_left = 2 * @as(i64, live.anchor.x) + live.anchor.width >= bar_width;
+                const placement: Window.PopupPlacement = .{
+                    .x = 0,
+                    .y = row.y,
+                    .width = extent.width,
+                    .height = row.height,
+                    .anchor = if (grow_left) .top_left else .top_right,
+                    .gravity = if (grow_left) .bottom_left else .bottom_right,
+                    .constraints = .{ .flip_x = true, .slide_x = true, .slide_y = true },
+                };
+                const height = self.trayPopupHeight(parent, spec, menu.layout.count);
+                const child = try self.allocator.create(Panel);
+                errdefer self.allocator.destroy(child);
+                child.* = .{
+                    .allocator = self.allocator,
+                    .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .key_repeat = spec.key_repeat },
+                    .output_len = parent.output_len,
+                    .surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = height }, .{
+                        .nested_popup = .{ .parent = panel.surface, .placement = placement },
+                    }),
+                    .renderer = self.renderer,
+                    .popup_visible = true,
+                    .tray_level = menu.layout.parent,
+                    .tray_placement = placement,
+                    .tray_rows = menu.layout.count,
+                };
+                panel.pressed = null;
+                panel.pointer = null;
+                live.children[live.depth] = child;
+                live.depth += 1;
+                live.pending = null;
+                return;
+            }
+            // Back resolves the previous generation before retiring the child.
+            if (live.depth == 0) return error.TrayMenuStale;
+            const previous = if (live.depth == 1) &live.panel else live.children[live.depth - 2];
+            if (previous.tray_level != menu.layout.parent) return error.TrayMenuStale;
+            live.closeChild(self.allocator);
+            panel = previous;
+            self.refreshPopup();
+        } else if (live.pending) |pending| {
+            if (menu.generation > pending.generation) live.pending = null;
+        }
+        const height = if (panel.tray_rows != menu.layout.count)
+            self.trayPopupHeight(parent, spec, menu.layout.count)
+        else
+            panel.config.height;
+        if (panel.surface.presents != 0 and panel.surface.logical != null and
+            (height != panel.config.height or !std.meta.eql(anchor, live.anchor)))
+        {
+            const placement = if (live.depth == 0)
+                popupPlacement(parent.config.edge, anchor, true)
+            else
+                panel.tray_placement.?;
+            try panel.surface.repositionPopup(.{ .width = panel.config.width, .height = height }, placement);
+            live.anchor = anchor;
+            panel.config.height = height;
+            panel.tray_rows = menu.layout.count;
+            panel.pressed = null;
+        }
+    }
+}
+
 fn turnPopup(self: *Self, now: u64) !void {
     const live = if (self.popup) |*value| value else return;
     const parent = live.parent;
-    const panel = &live.panel;
+    self.turnTrayMenu(live) catch |err| {
+        std.log.info("tray menu retired: {t}", .{err});
+        self.closePopup();
+        parent.after_leave = null;
+        try self.leaveKeyboard(parent, null, now);
+        return;
+    };
+    const panel = live.active();
     const surface = panel.surface;
     if (surface.closed) {
         self.closePopup();
@@ -1652,25 +1809,15 @@ fn turnPopup(self: *Self, now: u64) !void {
         try self.leaveKeyboard(parent, null, now);
         return;
     }
-    if (live.tray_item) |item| {
-        const anchor = paintedTrayAnchor(parent, item);
-        const active = if (self.tray_feed) |feed| feed.menuItem() else null;
-        if (active != item or anchor == null) {
-            self.closePopup();
-            parent.after_leave = null;
-            try self.leaveKeyboard(parent, null, now);
-            return;
-        }
-        if (!std.meta.eql(anchor.?, live.anchor) and surface.presents != 0) {
-            surface.repositionPopup(.{ .width = panel.config.width, .height = panel.config.height }, popupPlacement(parent.config.edge, anchor.?, true)) catch |err| {
-                std.log.info("tray menu anchor retired: {t}", .{err});
-                self.closePopup();
-                try self.leaveKeyboard(parent, null, now);
-                return;
-            };
-            live.anchor = anchor.?;
+    // Suspended parents stay painted; no queued pointer press may replay on return.
+    if (live.depth != 0) {
+        var suspended = &live.panel;
+        for (live.children[0..live.depth]) |child| {
+            for (0..64) |_| if (self.display.input.popDeliveryFor(suspended.surface.surface) == null) break;
+            suspended = child;
         }
     }
+    if (surface.logical == null and surface.presents != 0) return;
     if (surface.logical) |extent| {
         if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
             panel.extent = extent;

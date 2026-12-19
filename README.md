@@ -249,12 +249,15 @@ The bar uses three resident modules:
   not an unread or history count.
 - `wayspot.tray.items()` returns live registrations with icon handles. Supplied
   pixmaps win; a named icon can resolve to a PNG in the XDG hicolor theme or
-  fallback locations. Missing icons still get a dot. An ordinary icon click
-  activates its exact app. The adjoining `…` (or a menu-only item's icon)
-  opens its top-level menu in the same row. Lua draws `tray.menu()` and invokes
-  entries with `invoke_menu(item, generation, row)`. Disabled entries and
-  submenus are not actions in the canary. Right-click still controls keyboard
-  focus; there is no separate menu popup.
+  fallback locations. Missing icons still get a dot. Click an icon to activate
+  its app, or right-click for its menu. A menu-only icon opens its menu on
+  either click. The canary uses a neutral heading when the app has no title.
+  Menus grow to 12 visible rows where they fit; the scrollbar shows overflow
+  and the wheel or arrow keys move the selection. Submenus open beside their
+  painted row, flipping inward at the display edge. Left or Escape closes
+  one submenu, while selecting a leaf closes the whole tray menu.
+  Lua supplies the menu view and optional `height_for_rows(count)`, bounded by
+  the popup's configured height.
 - Click **Apps** to open the keyboard-first picker above its button. Type to
   rank installed applications using the same catalogue as the CLI. Arrows or
   Tab select, Enter or a click launches, and Escape or clicking Apps again

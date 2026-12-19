@@ -29,13 +29,14 @@ const MenuTarget = struct {
     }
 };
 
-const max_depth = 8;
+/// Maximum simultaneously visible tray menu levels, including the root.
+pub const menu_levels = 8;
 
 const OpenMenu = struct {
     target: MenuTarget,
     watch: ?dbus_menu.Watch = null,
     snapshot: ?MenuSnapshot = null,
-    parents: [max_depth]i32 = @splat(0),
+    parents: [menu_levels]i32 = @splat(0),
     depth: usize = 0,
 };
 
@@ -245,7 +246,7 @@ pub const Feed = struct {
         self.closeMenu();
     }
 
-    /// Change level inside the existing popup without emitting a clicked event.
+    /// Resolve a submenu or its parent without emitting a clicked event.
     /// The worker rechecks the painted layout before querying the new parent.
     pub fn navigateMenu(self: *Feed, service: *const watcher.Watcher, item: u32, generation: u64, row_id: i32) !void {
         self.observeMenu();
@@ -260,7 +261,7 @@ pub const Feed = struct {
             depth -= 1;
             break :back open.parents[depth];
         } else child: {
-            if (row_id <= 0 or depth + 1 >= max_depth or std.mem.indexOfScalar(i32, open.parents[0 .. depth + 1], row_id) != null)
+            if (row_id <= 0 or depth + 1 >= menu_levels or std.mem.indexOfScalar(i32, open.parents[0 .. depth + 1], row_id) != null)
                 return error.TrayMenuSelectionInvalid;
             for (shown.layout.rows[0..shown.layout.count]) |row| {
                 if (row.id != row_id or !row.enabled or !row.visible or row.separator or !row.submenu) continue;

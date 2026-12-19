@@ -71,6 +71,7 @@ pub const Repeat = enum {
 pub const Popup = struct {
     width: u32,
     height: u32,
+    height_for_rows: ?Lua.Callback,
     view: Lua.Callback,
     on_key: Lua.Callback,
     key_repeat: Repeat = .off,
@@ -78,6 +79,7 @@ pub const Popup = struct {
     fn parse(vm: *Lua, value: Lua.Value) !Popup {
         var width: ?u32 = null;
         var height: ?u32 = null;
+        var height_for_rows: ?Lua.Callback = null;
         var view: ?Lua.Callback = null;
         var on_key: ?Lua.Callback = null;
         var key_repeat: Repeat = .off;
@@ -89,6 +91,8 @@ pub const Popup = struct {
                 width = try number(entry.value, 2048);
             } else if (eq(key, "height")) {
                 height = try number(entry.value, 2048);
+            } else if (eq(key, "height_for_rows")) {
+                height_for_rows = try vm.retain(entry.value);
             } else if (eq(key, "view")) {
                 view = try vm.retain(entry.value);
             } else if (eq(key, "on_key")) {
@@ -100,7 +104,20 @@ pub const Popup = struct {
         const w = width orelse return error.PopupConfig;
         const h = height orelse return error.PopupConfig;
         if (w == 0 or h == 0 or @as(u64, w) * h > 512 * 1024) return error.PopupConfig;
-        return .{ .width = w, .height = h, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .key_repeat = key_repeat };
+        return .{ .width = w, .height = h, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .key_repeat = key_repeat };
+    }
+
+    /// Measure a ready menu from its visible row count; the authored height is the maximum.
+    pub fn menuHeight(spec: Popup, runtime: *Runtime, rows: usize) !u32 {
+        const measure = spec.height_for_rows orelse return spec.height;
+        const vm = &runtime.vm;
+        var source: [32]u8 = undefined;
+        // zig-audit: acknowledge discard
+        // reason: The protected callback consumes the bounded visible-row argument.
+        _ = try vm.run(try std.fmt.bufPrint(&source, "return {d}", .{rows}));
+        defer vm.discardResult();
+        const height = try number(try vm.callWithResult(measure, 10_000), spec.height);
+        return if (height != 0) height else error.PopupConfig;
     }
 };
 
@@ -439,7 +456,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + max_surfaces * 2 + 3 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 5 + max_surfaces * 2 + 3 }, .{
             .base = true,
             .string = true,
             .table = true,

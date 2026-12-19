@@ -84,13 +84,6 @@ pub const Entry = struct {
         self.service_len = service.len;
         self.path = path_bytes;
         self.path_len = path.len;
-        const fallback = if (std.mem.lastIndexOfScalar(u8, service, '.')) |index|
-            service[index + 1 ..]
-        else
-            service;
-        self.title_len = 0;
-        self.title[0] = 0;
-        self.copyTitle(fallback);
     }
 
     fn copyTitle(self: *Entry, value: []const u8) void {
@@ -228,7 +221,6 @@ pub const Snapshot = struct {
             errdefer entry.deinit(allocator);
             try entry.setName(item.senderName(), item.pathName());
             entry.id = item.id;
-            entry.copyTitle(item.serviceName());
             try fetch(&entry, conn, allocator, canceled);
             if (entry.passive) {
                 entry.deinit(allocator);
@@ -576,6 +568,7 @@ test "identity validates full D-Bus grammar and preserves the previous entry" {
     }
     try entry.parseIdentifier(":1.2/A");
     try std.testing.expectEqualStrings(":1.2", entry.serviceName());
+    try std.testing.expectEqualStrings("", entry.titleText());
     try std.testing.expectEqualStrings("/A", entry.objectPath());
 }
 
