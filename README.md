@@ -69,17 +69,21 @@ It imports built-in modules by the capability they expose:
 - `wattle.layer` declares the surface.
 - `wattle.layout` supplies rows and columns.
 - `wattle.text` and `wattle.button` construct the visible content.
+- `snowman.workspaces` and `snowman.windows` expose `list()` for the
+  current output. When the Snowman feed is unavailable, the result is
+  `nil, "unavailable"`, not an empty list.
 - `snowman.focus` makes workspace and window focus actions. Wayspot only
   sends the action after a matching click.
 
-The resident supplies these Lua modules; none are loaded from disk.
+`require("wayspot")` is an index of the same built-ins, grouped under
+`wattle` and `snowman`. Nothing is loaded from disk. The layer's `view()`
+receives no automatic desktop argument. Calling a Snowman source in that
+view requests one shared watch. Imports alone don't connect to Snowman.
+Lua decides what to draw while the data is unavailable.
 
-The layer's `view(state)` gets the current output's `workspaces` and
-`windows` arrays. The example uses ordinary Lua loops to choose which
-buttons to render and ordinary expressions to style the active item.
-Zig owns neither the taskbar layout nor its item templates. This canary
-supports one layer and runs the view when the desktop changes, not per
-paint. Edit the config and restart the resident to change the view.
+The canary supports one layer. The view runs at first mount and when
+the watched desktop changes, not per paint. Edit the config and restart
+the resident to change it.
 
 ## Clipboard history
 

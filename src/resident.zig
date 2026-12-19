@@ -1,6 +1,5 @@
 //! One sequential event owner for independently configured desktop capabilities.
 const std = @import("std");
-const Lua = @import("lua_mod");
 const posix = std.posix;
 const Control = @import("control.zig");
 const config_file = @import("config_file.zig");
@@ -11,6 +10,7 @@ const Clipboard = @import("clipboard/watch.zig");
 const Watcher = @import("tray/watcher.zig").Watcher;
 const LayerSurface = @import("layer_surface.zig");
 const Shell = @import("shell.zig");
+const Lua = @import("lua_mod");
 
 const config_capacity = 16 * 1024;
 
@@ -67,7 +67,7 @@ pub fn request(init: std.process.Init, command: Control.Command) !void {
     } else if (!std.mem.eql(u8, reply, "ok\n")) return error.ControlReceiptInvalid;
 }
 
-fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Lua, explicit: ?[]const u8) !Config {
+fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Shell.Runtime, explicit: ?[]const u8) !Config {
     if (explicit) |path| return readProfile(init.io, allocator, vm, path);
     const xdg = init.environ_map.get("XDG_CONFIG_HOME") orelse "";
     const root = if (std.fs.path.isAbsolute(xdg))
@@ -102,7 +102,7 @@ fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Lua, ex
     return error.FileNotFound;
 }
 
-fn readProfile(io: std.Io, allocator: std.mem.Allocator, vm: *Lua, path: []const u8) !Config {
+fn readProfile(io: std.Io, allocator: std.mem.Allocator, vm: *Shell.Runtime, path: []const u8) !Config {
     var storage: [config_capacity]u8 = undefined;
     const bytes = try config_file.read(io, path, &storage);
     if (std.mem.endsWith(u8, path, ".lua")) return parseLuaConfig(allocator, vm, bytes);
@@ -111,10 +111,10 @@ fn readProfile(io: std.Io, allocator: std.mem.Allocator, vm: *Lua, path: []const
 }
 
 // The resident owns the VM; profiles without a view only use it at startup.
-fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Lua, source: []const u8) !Config {
-    const value = try Shell.configure(vm, allocator, source);
+fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []const u8) !Config {
+    const value = try vm.configure(source);
+    defer vm.vm.discardResult();
     var fields = try value.table();
-    defer vm.discardResult();
     defer fields.deinit();
     var config: Config = .{};
     while (fields.next()) |entry| {
@@ -130,7 +130,7 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Lua, source: []const u8) !C
         } else if (std.mem.eql(u8, key, "clipboard")) {
             config.clipboard = try parseClipboardConfig(allocator, entry.value);
         } else if (std.mem.eql(u8, key, "layer")) {
-            config.layer = try Shell.Layer.parse(allocator, entry.value);
+            config.layer = try Shell.Layer.parse(allocator, &vm.vm, entry.value);
         } else return error.UnknownField;
     }
     return config;
@@ -172,8 +172,8 @@ fn parseClipboardConfig(allocator: std.mem.Allocator, value: Lua.Value) !Clipboa
 pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
-    var vm: Lua = undefined;
-    try Shell.init(&vm);
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
     defer vm.deinit();
     const config = try readConfig(init, arena.allocator(), &vm, path);
     if (config.shell != null) std.log.warn("shell configuration is inactive in this service-only build", .{});
@@ -338,7 +338,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         if (layer) |panel| if (fds.get(.layer_display).revents != 0)
             panel.advanceDisplay(fds.get(.layer_display).revents) catch |err| retireLayer(&layer, err);
         if (layer) |panel| if (fds.get(.layer_desktop).revents != 0)
-            panel.observe() catch |err| retireLayer(&layer, err);
+            panel.observe() catch |err| blk: {
+                panel.snowmanUnavailable();
+                std.log.warn("layer Snowman data unavailable: {t}", .{err});
+                break :blk;
+            };
         if (layer) |panel| if (fds.get(.layer_focus).revents != 0)
             panel.receiveFocus() catch |err| std.log.warn("layer focus: {t}", .{err});
     }
@@ -384,10 +388,10 @@ fn shorten(timeout: *?u64, delay: u64) void {
 }
 
 test "capability configuration is strict and individually optional" {
-    const value = try std.json.parseFromSlice(Config, std.testing.allocator, "{\"picker\":false,\"notifications\":false,\"tray\":false,\"wallpaper\":null}", .{});
+    const value = try std.json.parseFromSlice(LegacyConfig, std.testing.allocator, "{\"picker\":false,\"notifications\":false,\"tray\":false,\"wallpaper\":null}", .{});
     defer value.deinit();
     try std.testing.expect(!value.value.picker and !value.value.notifications and !value.value.tray and value.value.wallpaper == null);
-    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(Config, std.testing.allocator, "{\"unknown\":true}", .{}));
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(LegacyConfig, std.testing.allocator, "{\"unknown\":true}", .{}));
 }
 
 test "resident config admits only bounded regular file bytes" {
@@ -447,13 +451,13 @@ test "resident poll distinguishes timeout from actual descriptor readiness" {
 
 test "clipboard capture requires explicit private path and validated limits" {
     const t = std.testing;
-    const defaults = try std.json.parseFromSlice(Config, t.allocator, "{}", .{});
+    const defaults = try std.json.parseFromSlice(LegacyConfig, t.allocator, "{}", .{});
     defer defaults.deinit();
     try t.expect(defaults.value.clipboard == null);
-    const off = try std.json.parseFromSlice(Config, t.allocator, "{\"clipboard\":null}", .{});
+    const off = try std.json.parseFromSlice(LegacyConfig, t.allocator, "{\"clipboard\":null}", .{});
     defer off.deinit();
     try t.expect(off.value.clipboard == null);
-    const enabled = try std.json.parseFromSlice(Config, t.allocator,
+    const enabled = try std.json.parseFromSlice(LegacyConfig, t.allocator,
         \\{"picker":false,"clipboard":{"directory":"/private/history","limits":{"days":7,"entries":12}}}
     , .{});
     defer enabled.deinit();
@@ -463,8 +467,8 @@ test "clipboard capture requires explicit private path and validated limits" {
     try t.expectEqual(12, capture.limits.entries);
     try t.expectEqual(128 * 1024 * 1024, capture.limits.copy_bytes);
     try t.expectEqual(2 * 1024 * 1024 * 1024, capture.limits.total_bytes);
-    try t.expectError(error.MissingField, std.json.parseFromSlice(Config, t.allocator, "{\"clipboard\":{}}", .{}));
-    try t.expectError(error.UnknownField, std.json.parseFromSlice(Config, t.allocator,
+    try t.expectError(error.MissingField, std.json.parseFromSlice(LegacyConfig, t.allocator, "{\"clipboard\":{}}", .{}));
+    try t.expectError(error.UnknownField, std.json.parseFromSlice(LegacyConfig, t.allocator,
         \\{"clipboard":{"directory":"/private/history","limits":{"day":3}}}
     , .{}));
     for ([_][]const u8{ "", "relative", "/private\x00other" }) |directory| {
@@ -475,12 +479,12 @@ test "clipboard capture requires explicit private path and validated limits" {
     try t.expectError(error.InvalidClipboardLimits, invalid.validate());
 }
 
-test "resident Lua config has the copies its service policy out of Lua" {
+test "resident Lua config copies its service policy out of Lua" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var vm: Lua = undefined;
-    try Shell.init(&vm);
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
     defer vm.deinit();
     const off = try parseLuaConfig(arena.allocator(), &vm, "return { wallpaper = nil, clipboard = nil }");
     try t.expect(off.notifications and off.tray and off.wallpaper == null and off.clipboard == null);
@@ -504,8 +508,8 @@ test "resident Lua refuses unknown keys, wrong types and unbounded scripts" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var vm: Lua = undefined;
-    try Shell.init(&vm);
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
     defer vm.deinit();
     try t.expectError(error.ExpectedTable, parseLuaConfig(a, &vm, "return false"));
     try t.expectError(error.ExpectedConfigKey, parseLuaConfig(a, &vm, "return { true }"));
@@ -521,19 +525,27 @@ test "resident Lua refuses unknown keys, wrong types and unbounded scripts" {
 
 test "Lua modules author geometry and focus intent from the active desktop" {
     const t = std.testing;
-    var vm: Lua = undefined;
-    try Shell.init(&vm);
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
     defer vm.deinit();
     const config = try parseLuaConfig(t.allocator, &vm,
         \\local layer = require("wattle.layer")
         \\local layout = require("wattle.layout")
         \\local button = require("wattle.button")
         \\local focus = require("snowman.focus")
+        \\local windows = require("snowman.windows")
         \\return { layer = layer.new {
         \\    width = 90, height = 80, edge = "left",
-        \\    view = function(state)
+        \\    view = function(...)
+        \\        assert(select("#", ...) == 0)
+        \\        assert(__wayspot_frame == nil and __wayspot_compile == nil and state == nil)
         \\        local children = {}
-        \\        for _, window in ipairs(state.windows) do
+        \\        local list, status = windows.list()
+        \\        if not list then
+        \\            assert(status == "unavailable")
+        \\            return require("wattle.text").new {text = "offline"}
+        \\        end
+        \\        for _, window in ipairs(list) do
         \\            children[#children + 1] = button.new {
         \\                height = 20, text = window.title, fill = window.active and 0x123456 or 0x444444,
         \\                action = focus.window(window.id),
@@ -550,7 +562,11 @@ test "Lua modules author geometry and focus intent from the active desktop" {
     @memcpy(snapshot.windows[0].bytes[0..title.len], title);
     snapshot.windows[1] = .{ .id = 3, .len = 1 };
     snapshot.windows[1].bytes[0] = '3';
+    const fallback = try Shell.renderFrame(&vm, config.layer.?, null);
+    try t.expect(fallback.snowman);
+    try t.expectEqualStrings("offline", fallback.nodes[0].bytes[0..fallback.nodes[0].len]);
     const first = try Shell.renderFrame(&vm, config.layer.?, &snapshot);
+    try t.expect(first.snowman);
     try t.expectEqual(2, first.count);
     try t.expectEqualStrings(title, first.nodes[0].bytes[0..first.nodes[0].len]);
     try t.expectEqual(20, first.nodes[1].y);
@@ -564,8 +580,8 @@ test "Lua modules author geometry and focus intent from the active desktop" {
 
 test "Lua shell rejects a filesystem import, old taskbar schema and invalid views" {
     const t = std.testing;
-    var vm: Lua = undefined;
-    try Shell.init(&vm);
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
     defer vm.deinit();
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('os')"));
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.ui')"));
@@ -577,4 +593,23 @@ test "Lua shell rejects a filesystem import, old taskbar schema and invalid view
     );
     const Snowman = @import("snowman.zig");
     try t.expectError(error.InstructionLimit, Shell.renderFrame(&vm, bad.layer.?, &@as(Snowman.Snapshot, .{})));
+}
+
+test "importing the catalogue or a source does not open a feed unless a view reads it" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local builtins = require("wayspot")
+        \\local ignored = require("snowman.workspaces")
+        \\assert(type(ignored.list) == "function")
+        \\return { layer = builtins.wattle.layer.new {
+        \\    width = 120, height = 30,
+        \\    view = function() return builtins.wattle.text.new { text = "Wattle only" } end,
+        \\} }
+    );
+    const frame = try Shell.renderFrame(&vm, config.layer.?, null);
+    try t.expect(!frame.snowman);
+    try t.expectEqualStrings("Wattle only", frame.nodes[0].bytes[0..frame.nodes[0].len]);
 }

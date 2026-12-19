@@ -19,6 +19,14 @@ local function stack(spec, vertical)
     return node
 end
 
+local input, needs_snowman, focus_allowed
+
+local function list(name)
+    needs_snowman = true
+    if not input then return nil, "unavailable" end
+    return input[name]
+end
+
 local modules = {
     ["wattle.layer"] = {
         new = function(spec) return spec end,
@@ -40,13 +48,29 @@ local modules = {
             return box(spec)
         end,
     },
+    ["snowman.workspaces"] = {
+        list = function() return list("workspaces") end,
+    },
+    ["snowman.windows"] = {
+        list = function() return list("windows") end,
+    },
     ["snowman.focus"] = {
-        workspace = function(id) return { kind = "workspace", id = id } end,
-        window = function(id) return { kind = "window", id = id } end,
+        workspace = function(id) focus_allowed = true; return { kind = "workspace", id = id } end,
+        window = function(id) focus_allowed = true; return { kind = "window", id = id } end,
     },
 }
-function require(name)
-    return copy(assert(modules[name], "unknown Wayspot module"))
+local function import(name)
+    if name ~= "wayspot" then
+        return copy(assert(modules[name], "unknown Wayspot module"))
+    end
+    -- Construct the index without opening services. Calling a source is what
+    -- declares a need for live data.
+    local root = { wattle = {}, snowman = {} }
+    for path, mod in pairs(modules) do
+        local ns, key = string.match(path, "^([^.]+)%.(.+)$")
+        root[ns][key] = copy(mod)
+    end
+    return root
 end
 
 -- Compile the authored tree to bounded geometry. This is the same geometry
@@ -57,6 +81,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
     assert(width > 0 and height > 0 and width <= available_w and height <= available_h,
            "node does not fit")
     if node.text or node.fill or node.action then
+        assert(not node.action or focus_allowed, "import and use snowman.focus for focus actions")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height,
@@ -75,10 +100,31 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
     return width, height
 end
 
-function __wayspot_compile(view, state, width, height)
-    local frame = {}
-    resolve(view(state), 0, 0, width, height, frame, 0)
-    return frame
+-- The author receives only ordinary Lua tools and the import catalogue.
+-- The host functions and the snapshot have no names in that environment.
+local function environment()
+    return {
+        assert = assert, error = error, ipairs = ipairs, next = next, pairs = pairs,
+        select = select, tonumber = tonumber, tostring = tostring, type = type,
+        math = copy(math), string = copy(string), table = copy(table),
+        require = import,
+    }
 end
 
-return true
+-- Retained by the host, never installed in either global environment.
+return function(config)
+    if config == 0 then return environment() end
+    if type(config.layer) ~= "table" then return config end
+    local spec = config.layer
+    assert(type(spec.view) == "function", "layer.view must be a function")
+    local view, width, height = spec.view, spec.width or 928, spec.height or 52
+    spec.view = function(snapshot)
+        input, needs_snowman = snapshot, false
+        local tree = view()
+        input = nil
+        local nodes = {}
+        resolve(tree, 0, 0, width, height, nodes, 0)
+        return { nodes = nodes, snowman = needs_snowman }
+    end
+    return config
+end

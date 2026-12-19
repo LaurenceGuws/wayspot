@@ -3,6 +3,8 @@ local layout = require("wattle.layout")
 local text = require("wattle.text")
 local button = require("wattle.button")
 local focus = require("snowman.focus")
+local workspaces = require("snowman.workspaces")
+local windows = require("snowman.windows")
 
 local function workspace(space)
     return button.new {
@@ -28,13 +30,21 @@ return {
     layer = layer.new {
         edge = "bottom", margin = 8, reserve = true,
         width = 924, height = 52,
-        view = function(state)
-            local workspaces, tasks = {}, {}
-            for i = 1, math.min(6, #state.workspaces) do
-                workspaces[i] = workspace(state.workspaces[i])
+        view = function()
+            local spaces, tasks = {}, {}
+            local workspace_list, workspace_status = workspaces.list()
+            local window_list = windows.list()
+            for i = 1, math.min(6, #(workspace_list or {})) do
+                spaces[i] = workspace(workspace_list[i])
             end
-            for i = 1, math.min(3, #state.windows) do
-                tasks[i] = task(state.windows[i])
+            for i = 1, math.min(3, #(window_list or {})) do
+                tasks[i] = task(window_list[i])
+            end
+            if workspace_status == "unavailable" then
+                spaces[1] = text.new {
+                    width = 240, text = "Snowman unavailable", radius = 8,
+                    fill = 0x333d57, color = 0xd3deff,
+                }
             end
 
             -- Box sizes and composition belong to this config, not the host.
@@ -48,7 +58,7 @@ return {
                         children = {
                             layout.row { width = 2, children = {} },
                             text.new { width = 102, radius = 8, text = "WAYSPOT", fill = 0x273151, color = 0xd3deff },
-                            layout.row { width = 252, gap = 6, children = workspaces },
+                            layout.row { width = 252, gap = 6, children = spaces },
                             layout.row { width = 445, gap = 5, children = tasks },
                             text.new { width = 70, radius = 8, text = "SNOW", fill = 0x232d3f, color = 0x9db7cc },
                         },

@@ -11,16 +11,18 @@ pub const Layer = struct {
     height: u32 = 52,
     margin: u32 = 0,
     reserve: bool = true,
+    view: Lua.Callback,
 
     /// Copy the layer options while the startup result is borrowed.
-    pub fn parse(allocator: std.mem.Allocator, value: Lua.Value) !Layer {
-        var config: Layer = .{};
+    pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
+        var config: Layer = .{ .view = undefined };
         var has_render = false;
         var fields = try value.table();
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
             if (eq(key, "view")) {
+                config.view = try vm.retain(entry.value);
                 has_render = true;
             } else if (eq(key, "output")) {
                 config.output = try allocator.dupe(u8, try checkedText(entry.value, 96));
@@ -65,10 +67,18 @@ pub const Node = struct {
 pub const Frame = struct {
     nodes: [64]Node = undefined,
     count: usize = 0,
+    snowman: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
         var frame: Frame = .{};
-        var items = try value.array(frame.nodes.len);
+        {
+            var use = try value.field("snowman");
+            defer use.deinit();
+            frame.snowman = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
+        }
+        var nodes = try value.field("nodes");
+        defer nodes.deinit();
+        var items = try (nodes.value orelse return error.ExpectedTable).array(frame.nodes.len);
         defer items.deinit();
         while (items.next()) |value_node| {
             var node: Node = .{};
@@ -104,41 +114,40 @@ pub const Frame = struct {
     }
 };
 
-/// Install restricted libraries and Wayspot imports before reading user config.
-pub fn init(vm: *Lua) !void {
-    try vm.initWithLibraries(.{ .source_bytes = 32 * 1024 }, .{
-        .base = true,
-        .string = true,
-        .table = true,
-        .math = true,
-    });
-    errdefer vm.deinit();
-    const loaded = try vm.run(@embedFile("shell.lua"));
-    if (loaded.boolean() != true) return error.ShellBootstrap;
-    vm.discardResult();
-}
+/// Private interpreter and bootstrap, owned by one resident.
+pub const Runtime = struct {
+    vm: Lua,
+    bootstrap: Lua.Callback,
 
-/// Install the authored view under private bootstrap entry points. The config
-/// is evaluated once. The derived frame is evaluated only on a state change.
-pub fn configure(vm: *Lua, allocator: std.mem.Allocator, config: []const u8) !Lua.Value {
-    const wrapped = try std.fmt.allocPrint(allocator,
-        \\local compile = __wayspot_compile
-        \\local config = (function()
-        \\{s}
-        \\end)()
-        \\if type(config) == "table" and type(config.layer) == "table" then
-        \\    local layer = config.layer
-        \\    assert(type(layer.view) == "function", "layer.view must be a function")
-        \\    local view, width, height = layer.view, layer.width or 928, layer.height or 52
-        \\    __wayspot_frame = function(state)
-        \\        return compile(view, state, width, height)
-        \\    end
-        \\end
-        \\return config
-    , .{config});
-    defer allocator.free(wrapped);
-    return vm.run(wrapped);
-}
+    /// Keep the runtime at a stable address for its VM and callback lifetime.
+    pub fn init(self: *Runtime) !void {
+        try self.vm.initWithLibraries(.{ .source_bytes = 32 * 1024, .callbacks = 2 }, .{
+            .base = true,
+            .string = true,
+            .table = true,
+            .math = true,
+        });
+        errdefer self.vm.deinit();
+        self.bootstrap = try self.vm.retain(try self.vm.run(@embedFile("shell.lua")));
+        self.vm.discardResult();
+    }
+
+    /// Retire all borrowed values and private callbacks with the interpreter.
+    pub fn deinit(self: *Runtime) void {
+        self.vm.deinit();
+    }
+
+    /// Load the user's text as its own chunk, not as text in the trusted bootstrap.
+    pub fn configure(self: *Runtime, source: []const u8) !Lua.Value {
+        // zig-audit: acknowledge discard
+        // reason: runWithEnvironment consumes the retained factory's result slot.
+        _ = try self.vm.call(self.bootstrap, 0, 100_000);
+        const config = try self.vm.runWithEnvironment(source);
+        var fields = try config.table();
+        fields.deinit();
+        return self.vm.callWithResult(self.bootstrap, 100_000);
+    }
+};
 
 /// Captions are always quoted data. Escape every byte, not just quotes, so
 /// compositor-provided text cannot contribute syntax to the bootstrap call.
@@ -149,23 +158,29 @@ fn literal(out: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 /// Rebuild the view from the latest desktop state, not from a paint callback.
-pub fn renderFrame(vm: *Lua, layer: Layer, snapshot: *const Snowman.Snapshot) !Frame {
+pub fn renderFrame(runtime: *Runtime, layer: Layer, snapshot: ?*const Snowman.Snapshot) !Frame {
+    const vm = &runtime.vm;
     var storage: [24 * 1024]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try out.writeAll("return __wayspot_frame({ workspaces = {");
-    for (snapshot.workspaces[0..snapshot.workspace_count]) |workspace| try out.print(
-        "{{id={d},active={},occupied={}}},",
-        .{ workspace.id, workspace.id == snapshot.workspace, workspace.occupied },
-    );
-    try out.writeAll("}, windows = {");
-    for (snapshot.windows[0..snapshot.window_count]) |window| {
-        try out.print("{{id={d},active={},title=", .{ window.id, window.id == snapshot.focused });
-        try literal(&out, window.text());
-        try out.writeAll("},");
-    }
-    try out.writeAll("} })");
-    const value = try vm.run(out.buffered());
+    if (snapshot) |data| {
+        try out.writeAll("return { workspaces = {");
+        for (data.workspaces[0..data.workspace_count]) |workspace| try out.print(
+            "{{id={d},active={},occupied={}}},",
+            .{ workspace.id, workspace.id == data.workspace, workspace.occupied },
+        );
+        try out.writeAll("}, windows = {");
+        for (data.windows[0..data.window_count]) |window| {
+            try out.print("{{id={d},active={},title=", .{ window.id, window.id == data.focused });
+            try literal(&out, window.text());
+            try out.writeAll("},");
+        }
+        try out.writeAll("} }");
+    } else try out.writeAll("return nil");
+    // zig-audit: acknowledge discard
+    // reason: The retained callback consumes this protected chunk's result slot.
+    _ = try vm.run(out.buffered());
     defer vm.discardResult();
+    const value = try vm.callWithResult(layer.view, 100_000);
     return Frame.read(value, layer.width, layer.height);
 }
 

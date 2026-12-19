@@ -1,6 +1,5 @@
 //! Presents one Lua-authored layer and dispatches actions from painted hit targets. The display owns buffers and input; Snowman owns focus.
 const std = @import("std");
-const Lua = @import("lua_mod");
 const wattle = @import("wattle_panel_window");
 const Window = wattle.Window;
 const render = @import("wattle_render");
@@ -43,7 +42,7 @@ const Hits = struct {
 
 allocator: std.mem.Allocator,
 config: Shell.Layer,
-vm: *Lua,
+vm: *Shell.Runtime,
 view: Shell.Frame = .{},
 domain: wattle.Domain,
 display: *Window.Display = undefined,
@@ -65,7 +64,7 @@ pressed: ?Snowman.Target = null,
 pointer: ?[2]f64 = null,
 
 /// Start private panel discovery without claiming any desktop services.
-pub fn open(init: std.process.Init, vm: *Lua, config: Shell.Layer, now: u64) !*Self {
+pub fn open(init: std.process.Init, vm: *Shell.Runtime, config: Shell.Layer, now: u64) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
@@ -129,16 +128,36 @@ pub fn observe(self: *Self) !void {
             std.meta.eql(prior.workspaces[0..prior.workspace_count], current.workspaces[0..current.workspace_count]) and
             std.meta.eql(prior.windows[0..prior.window_count], current.windows[0..current.window_count])) return;
     }
-    // A failed view cannot publish new hit geometry. Keep the last frame and
-    // still advance the live snapshot used to validate old action targets.
-    const next = Shell.renderFrame(self.vm, self.config, &current) catch |err| {
-        std.log.warn("Lua layer view rejected: {t} {s}", .{ err, self.vm.lastDiagnostic() });
-        self.snapshot = current;
+    self.snapshot = current;
+    self.refreshView();
+}
+
+fn refreshView(self: *Self) void {
+    // An invalid view leaves the last painted geometry intact.
+    self.view = Shell.renderFrame(self.vm, self.config, if (self.snapshot) |*value| value else null) catch |err| {
+        std.log.warn("Lua layer view rejected: {t} {s}", .{ err, self.vm.vm.lastDiagnostic() });
         return;
     };
-    self.snapshot = current;
-    self.view = next;
     if (self.surface) |surface| surface.invalidate();
+}
+
+/// Lose the optional feed without losing the Wattle surface or resident.
+pub fn snowmanUnavailable(self: *Self) void {
+    Snowman.close(self.watch);
+    Snowman.close(self.receipt);
+    self.watch = -1;
+    self.receipt = -1;
+    self.endpoint = null;
+    self.snapshot = null;
+    self.pressed = null;
+    self.deadline = null;
+    self.refreshView();
+}
+
+fn subscribe(self: *Self, env: *const std.process.Environ.Map) !void {
+    const endpoint = try Snowman.Endpoint.init(env, (try self.displayPoll()).fd);
+    self.watch = try endpoint.subscribe();
+    self.endpoint = endpoint;
 }
 
 /// Retire one focus receipt; only the watch changes highlights.
@@ -192,8 +211,6 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         if (name) |output| {
             self.output_len = output.len;
             @memcpy(self.output[0..output.len], output);
-            self.endpoint = try Snowman.Endpoint.init(env, (try self.displayPoll()).fd);
-            self.watch = try self.endpoint.?.subscribe();
             const margin: i32 = @intCast(self.config.margin);
             self.surface = try Window.Surface.create(self.display, .{ .width = self.config.width, .height = self.config.height }, .{ .layer = .{
                 .output = self.display.outputNamed(output),
@@ -217,10 +234,14 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
                     .left => .{ 0, 0, 0, margin },
                 },
             } });
+            // Render even without Snowman; only a consumed source opens a watch.
+            self.refreshView();
+            if (self.view.snowman) self.subscribe(env) catch |err|
+                std.log.info("layer Snowman data unavailable: {t}", .{err});
         }
     }
     if (self.startup_deadline) |end| {
-        if (self.surface != null and self.snapshot != null) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
+        if (self.surface != null) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
     }
     if (self.surface) |surface| {
         for (0..64) |_| {
