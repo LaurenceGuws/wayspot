@@ -8,9 +8,10 @@ const TrayFeed = @import("tray/feed.zig").Feed;
 const Notice = @import("notifications/history.zig").Presentation;
 
 const Applications = @import("apps/desktop_files.zig");
+const AppIcons = @import("apps/icons.zig").Cache;
 
 // Text is escaped byte by byte; leave room for all admitted collections at once.
-const snapshot_bytes = 96 * 1024;
+const snapshot_bytes = 128 * 1024;
 
 /// One application record borrowed from the resident catalogue.
 pub const App = Applications.SearchResults.Row;
@@ -128,7 +129,7 @@ pub const Node = struct {
     bytes: [128]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
-    image: ?u32 = null,
+    image: ?union(enum) { tray: u32, app: u32 } = null,
 };
 
 /// Bounded, validated geometry shared by painting and hit testing.
@@ -140,6 +141,8 @@ pub const Frame = struct {
     active_notification: bool = false,
     apps: bool = false,
     apps_query: ?AppQuery = null,
+    icon_requests: [24]AppId = undefined,
+    icon_count: usize = 0,
     tray: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
@@ -176,6 +179,16 @@ pub const Frame = struct {
                 frame.apps_query = query;
             }
         }
+        {
+            var field = try value.field("icon_requests");
+            defer field.deinit();
+            var requests = try (field.value orelse return error.ExpectedTable).array(frame.icon_requests.len);
+            defer requests.deinit();
+            while (requests.next()) |id| {
+                frame.icon_requests[frame.icon_count] = try appId(id);
+                frame.icon_count += 1;
+            }
+        }
         var nodes = try value.field("nodes");
         defer nodes.deinit();
         var items = try (nodes.value orelse return error.ExpectedTable).array(frame.nodes.len);
@@ -193,7 +206,11 @@ pub const Frame = struct {
                 } else if (eq(key, "action")) {
                     node.action = try action(entry.value);
                 } else if (eq(key, "image")) {
-                    node.image = try number(entry.value, std.math.maxInt(u32));
+                    if (node.image != null) return error.MultipleImageSources;
+                    node.image = .{ .tray = try number(entry.value, std.math.maxInt(u32)) };
+                } else if (eq(key, "app_image")) {
+                    if (node.image != null) return error.MultipleImageSources;
+                    node.image = .{ .app = try number(entry.value, std.math.maxInt(u32)) };
                 } else if (eq(key, "corner_style")) {
                     const style = entry.value.string() orelse return error.ExpectedString;
                     node.corner_style = std.meta.stringToEnum(Render.CornerStyle, style) orelse return error.CornerStyle;
@@ -353,6 +370,8 @@ pub const ViewState = struct {
     apps: ?[]const App = null,
     apps_query: []const u8 = "",
     apps_matches: []const App = &.{},
+    catalogue: ?*const Applications.Discovery = null,
+    app_icons: ?*const AppIcons = null,
 };
 
 /// Render from the current Wayland and resident-owned facts.
@@ -382,10 +401,10 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try out.writeAll(",apps_query=");
         try literal(&out, state.apps_query);
         try out.writeAll(",apps=");
-        try writeApps(&out, apps);
+        try writeApps(&out, apps, state.app_icons);
         if (state.apps_query.len != 0) {
             try out.writeAll(",apps_matches=");
-            try writeApps(&out, state.apps_matches);
+            try writeApps(&out, state.apps_matches, state.app_icons);
         }
     }
     if (state.tray) |data| {
@@ -418,6 +437,11 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         for (data.windows[0..data.window_count]) |window| {
             try out.print("{{id={d},active={},title=", .{ window.id, window.id == data.focused });
             try literal(&out, window.text());
+            if (state.catalogue) |catalogue| if (catalogue.windowApp(window.appId())) |app| {
+                try out.writeAll(",desktop_id=");
+                try literal(&out, app.id);
+                try writeAppIcon(&out, app.icon, state.app_icons);
+            };
             try out.writeAll("},");
         }
         try out.writeAll("} }");
@@ -431,7 +455,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     return Frame.read(value, state.width, state.height);
 }
 
-fn writeApps(out: *std.Io.Writer, apps: []const App) !void {
+fn writeApps(out: *std.Io.Writer, apps: []const App, cache: ?*const AppIcons) !void {
     try out.writeByte('{');
     for (apps[0..@min(apps.len, 16)]) |app| {
         if (app.id.len == 0 or app.id.len > Applications.id_capacity) continue;
@@ -439,9 +463,17 @@ fn writeApps(out: *std.Io.Writer, apps: []const App) !void {
         try literal(out, app.id);
         try out.writeAll(",name=");
         try literal(out, utf8Prefix(app.name, 96));
+        try writeAppIcon(out, app.icon, cache);
         try out.writeAll("},");
     }
     try out.writeByte('}');
+}
+
+fn writeAppIcon(out: *std.Io.Writer, name: ?[]const u8, cache: ?*const AppIcons) !void {
+    const icon_name = name orelse return;
+    const icons = cache orelse return;
+    const handle = icons.lookup(icon_name) orelse return;
+    try out.print(",icon={d}", .{handle});
 }
 
 /// The authored key callback can redraw, leave, or return a normal focus action.
@@ -506,6 +538,15 @@ fn checkedText(value: Lua.Value, max: usize) ![]const u8 {
     return bytes;
 }
 
+fn appId(value: Lua.Value) !AppId {
+    var result: AppId = .{};
+    const bytes = value.string() orelse return error.ExpectedString;
+    if (bytes.len == 0 or bytes.len > result.bytes.len or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.ViewAction;
+    @memcpy(result.bytes[0..bytes.len], bytes);
+    result.len = @intCast(bytes.len);
+    return result;
+}
+
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
@@ -531,12 +572,7 @@ fn action(value: Lua.Value) !Action {
         } else if (eq(key, "row")) {
             row = std.math.cast(i32, entry.value.integer() orelse return error.ExpectedInteger) orelse return error.ViewAction;
         } else if (eq(key, "desktop_id")) {
-            var target: AppId = .{};
-            const bytes = entry.value.string() orelse return error.ExpectedString;
-            if (bytes.len == 0 or bytes.len > target.bytes.len or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.ViewAction;
-            @memcpy(target.bytes[0..bytes.len], bytes);
-            target.len = @intCast(bytes.len);
-            desktop_id = target;
+            desktop_id = try appId(entry.value);
         } else if (eq(key, "mode")) {
             var capture: Capture = .{};
             const bytes = try checkedText(entry.value, capture.bytes.len);

@@ -8,7 +8,8 @@ const image_limit = 256 * 1024;
 const directory_limit = 1024;
 const side_limit = 128;
 const theme_limit = 12;
-const length_limit = 160;
+/// Maximum bytes in an admitted icon or theme name.
+pub const name_capacity = 160;
 
 /// Decoded straight RGBA pixels from the existing Wattle codec.
 pub const Image = codec.Image;
@@ -21,7 +22,7 @@ pub const Source = struct {
 
     /// Resolve one bounded name. Neither app-supplied paths nor SVGs are admitted.
     pub fn load(source: Source, allocator: std.mem.Allocator, name: []const u8, size: u16) error{OutOfMemory}!?Image {
-        if (!component(name)) return null;
+        if (!validName(name)) return null;
         var root_paths: [10][std.fs.max_path_bytes]u8 = undefined;
         var roots: Roots = .{};
         const home = source.env.get("HOME") orelse "";
@@ -38,7 +39,7 @@ pub const Source = struct {
         }
 
         var visited: Visited = .{};
-        if (component(source.theme) and !same(source.theme, "hicolor")) {
+        if (validName(source.theme) and !same(source.theme, "hicolor")) {
             if (try source.fromTheme(allocator, &roots, &visited, source.theme, name, size)) |icon| return icon;
         }
         if (try source.fromTheme(allocator, &roots, &visited, "hicolor", name, size)) |icon| return icon;
@@ -52,7 +53,7 @@ pub const Source = struct {
     }
 
     fn fromTheme(source: Source, allocator: std.mem.Allocator, roots: *const Roots, visited: *Visited, theme: []const u8, icon: []const u8, size: u16) error{OutOfMemory}!?Image {
-        if (!component(theme) or !visited.add(theme)) return null;
+        if (!validName(theme) or !visited.add(theme)) return null;
         // Each inheritance level only retains small metadata across recursion.
         var parents: [1024]u8 = undefined;
         const len, const match = try source.themeLookup(allocator, roots, theme, icon, size, &parents);
@@ -134,7 +135,7 @@ const Roots = struct {
 };
 
 const Visited = struct {
-    items: [theme_limit][length_limit]u8 = undefined,
+    items: [theme_limit][name_capacity]u8 = undefined,
     lengths: [theme_limit]usize = undefined,
     count: usize = 0,
 
@@ -154,8 +155,9 @@ fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn component(value: []const u8) bool {
-    if (value.len == 0 or value.len > length_limit or value[0] == '.') return false;
+/// Accept a bounded icon or theme name, never a path.
+pub fn validName(value: []const u8) bool {
+    if (value.len == 0 or value.len > name_capacity or value[0] == '.') return false;
     for (value) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "-_.+@", byte) == null) return false;
     }
@@ -163,9 +165,9 @@ fn component(value: []const u8) bool {
 }
 
 fn directoryName(value: []const u8) bool {
-    if (value.len > length_limit) return false;
+    if (value.len > name_capacity) return false;
     var pieces = std.mem.splitScalar(u8, value, '/');
-    while (pieces.next()) |piece| if (!component(piece)) return false;
+    while (pieces.next()) |piece| if (!validName(piece)) return false;
     return true;
 }
 
@@ -209,7 +211,7 @@ const Section = struct {
 };
 
 fn section(bytes: []const u8, name: []const u8) ?Section {
-    var buf: [length_limit + 4]u8 = undefined;
+    var buf: [name_capacity + 4]u8 = undefined;
     const pattern = std.fmt.bufPrint(&buf, "\n[{s}]", .{name}) catch return null;
     const at = if (std.mem.startsWith(u8, bytes, pattern[1..]))
         pattern.len - 1
@@ -221,9 +223,9 @@ fn section(bytes: []const u8, name: []const u8) ?Section {
 }
 
 test "theme names cannot be paths and directory distances use logical size" {
-    try std.testing.expect(component("org.example.App-status@2x"));
+    try std.testing.expect(validName("org.example.App-status@2x"));
     for ([_][]const u8{ "../private", "/usr/share/icon.png", ".hidden", "terminal\x00png", "one\\two" }) |name|
-        try std.testing.expect(!component(name));
+        try std.testing.expect(!validName(name));
     try std.testing.expect(directoryName("22x22/apps"));
     try std.testing.expect(!directoryName("22x22/../../apps"));
     const metadata = "[Icon Theme]\r\nDirectories=16x16/apps,24x24/apps\r\n[16x16/apps]\r\nSize=16\r\nType=Fixed\r\n[24x24/apps]\nSize=24\nType=Threshold\n";

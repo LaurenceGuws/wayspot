@@ -6,6 +6,7 @@ test {
     _ = .{
         @import("apps/catalog.zig"),
         @import("apps/desktop_files.zig"),
+        @import("apps/icons.zig"),
         @import("apps/launch.zig"),
         @import("clipboard/history.zig"),
         @import("clipboard/watch.zig"),

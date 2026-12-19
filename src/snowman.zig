@@ -49,6 +49,13 @@ pub const Snapshot = struct {
         id: u64,
         bytes: [128]u8 = @splat(0),
         len: usize = 0,
+        app_id: [256]u8 = @splat(0),
+        app_id_len: u16 = 0,
+
+        /// Borrow the exact application identifier, if admitted.
+        pub fn appId(self: *const Caption) []const u8 {
+            return self.app_id[0..self.app_id_len];
+        }
 
         /// Borrow the sanitized display caption.
         pub fn text(self: *const Caption) []const u8 {
@@ -191,6 +198,12 @@ pub const Report = struct {
         for (report.data.windows) |item| {
             if (!item.mapped or item.id == 0 or result.workspace != item.workspace_id) continue;
             var record: Snapshot.Caption = .{ .id = item.id };
+            if (item.app_id.len <= record.app_id.len and std.unicode.utf8ValidateSlice(item.app_id) and
+                std.mem.indexOfScalar(u8, item.app_id, 0) == null)
+            {
+                @memcpy(record.app_id[0..item.app_id.len], item.app_id);
+                record.app_id_len = @intCast(item.app_id.len);
+            }
             var label = if (item.title.len != 0) item.title else item.app_id;
             if (label.len == 0 or !std.unicode.utf8ValidateSlice(label)) label = "Untitled";
             var len = @min(label.len, record.bytes.len);

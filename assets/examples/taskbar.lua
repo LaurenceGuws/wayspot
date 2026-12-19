@@ -83,6 +83,25 @@ local function taskbar(output)
                 return true
             end
 
+            local function application_label(row, label, row_width, color)
+                if row_width < 52 then return text.new { text = label, color = color } end
+                local source = apps.icon(row)
+                local side = math.min(18, content_height)
+                local icon = source and image.new { source = source, width = side, height = side }
+                    or text.new { width = side, height = side, text = "◇", color = color }
+                local top = (content_height - side) // 2
+                local gutter = {}
+                if top > 0 then gutter[1] = layout.row { height = top, children = {} } end
+                gutter[#gutter + 1] = icon
+                return layout.row {
+                    gap = 4, children = {
+                        layout.row { width = 6, children = {} },
+                        layout.column { width = side, children = gutter },
+                        text.new { width = row_width - side - 14, text = label, color = color },
+                    },
+                }
+            end
+
             local searching = keyboard.mode() == "launcher"
             if searching ~= launcher then
                 launcher, query, app_index, visible_apps = searching, "", 1, {}
@@ -109,8 +128,8 @@ local function taskbar(output)
                         add(button.new {
                             width = chip_width, radius = 8,
                             fill = i == app_index and 0x81e5c4 or 0x252d40,
-                            color = i == app_index and 0x182b29 or 0xd3deff,
-                            text = string.gsub(app.name, "%c", " "),
+                            child = application_label(app, string.gsub(app.name, "%c", " "), chip_width,
+                                i == app_index and 0x182b29 or 0xd3deff),
                             action = apps.launch(app.id),
                         })
                     end
@@ -224,12 +243,15 @@ local function taskbar(output)
                     local window_list = windows.list()
                     for i = 1, math.min(3, #(window_list or {})) do
                         local window = window_list[i]
-                        if not add(button.new {
-                            width = 130, radius = 8, text = window.title,
+                        local chip_width = 130
+                        if used + gap + chip_width > width - 2 * padding then break end
+                        add(button.new {
+                            width = chip_width, radius = 8,
                             fill = window.active and 0xadc7fa or 0x252d40,
-                            color = window.active and 0x18233b or 0xd3deff,
+                            child = application_label(window, window.title, chip_width,
+                                window.active and 0x18233b or 0xd3deff),
                             action = focus.window(window.id),
-                        }) then break end
+                        })
                     end
                 end
 

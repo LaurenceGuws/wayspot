@@ -21,7 +21,7 @@ pub const SearchResults = struct {
     /// Largest preview handed to a resident view.
     pub const capacity = 16;
     /// A display name and exact ID borrowed from the catalogue.
-    pub const Row = struct { id: []const u8, name: []const u8 };
+    pub const Row = struct { id: []const u8, name: []const u8, icon: ?[]const u8 = null };
     rows: [capacity]Row = undefined,
     count: usize = 0,
 
@@ -50,7 +50,7 @@ pub const Discovery = struct {
         const matches = apps.Matches.init(applications, query);
         for (matches.slice()[0..@min(capacity, matches.count)]) |index| {
             const app = &applications[index];
-            result.rows[result.count] = .{ .id = app.id, .name = app.name };
+            result.rows[result.count] = .{ .id = app.id, .name = app.name, .icon = app.icon };
             result.count += 1;
         }
         return result;
@@ -62,6 +62,21 @@ pub const Discovery = struct {
             if (std.mem.eql(u8, app.id, id)) return app;
         }
         return error.ApplicationNotFound;
+    }
+
+    /// Return only the icon hint declared by the exact installed desktop entry.
+    pub fn iconName(self: *const Discovery, desktop_id: []const u8) ?[]const u8 {
+        const app = self.byId(desktop_id) catch return null;
+        return app.icon;
+    }
+
+    /// Match the window's advertised identity, never its title or an executable.
+    pub fn windowApp(self: *const Discovery, app_id: []const u8) ?SearchResults.Row {
+        if (app_id.len == 0) return null;
+        var buffer: [id_capacity]u8 = undefined;
+        const id = if (std.mem.endsWith(u8, app_id, ".desktop")) app_id else std.fmt.bufPrint(&buffer, "{s}.desktop", .{app_id}) catch return null;
+        const app = self.byId(id) catch return null;
+        return .{ .id = app.id, .name = app.name, .icon = app.icon };
     }
 
     /// Launch only an exact desktop ID from this catalogue, not a name or query.

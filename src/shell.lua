@@ -28,7 +28,7 @@ local function list(name)
 end
 
 local leave_keyboard = {}
-local notification_allowed, apps_allowed, keyboard_allowed
+local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed
 local modules = {
     ["wayspot.tray"] = {
         items = function()
@@ -60,7 +60,12 @@ local modules = {
         new = function(spec)
             local node = box(spec)
             node.action = nil
-            node.image = assert(spec.source, "image requires a supplied source")
+            local source = assert(spec.source, "image requires a supplied source")
+            if type(source) == "table" then
+                node.app_image = assert(source.app, "unknown image source")
+            else
+                node.image = source
+            end
             return node
         end,
     },
@@ -79,6 +84,19 @@ local modules = {
             if extent.apps == nil then return nil, "unavailable" end
             if extent.apps_query ~= query then return nil, "pending" end
             return query == "" and extent.apps or extent.apps_matches
+        end,
+        icon = function(row)
+            assert(extent, "apps.icon() is only available while rendering a layer")
+            extent.needs_apps = true
+            local desktop_id = row.desktop_id or (type(row.id) == "string" and row.id)
+            if not desktop_id then return nil end
+            if not extent.icon_set[desktop_id] and #extent.icon_requests < 24 then
+                extent.icon_set[desktop_id] = true
+                extent.icon_requests[#extent.icon_requests + 1] = desktop_id
+            end
+            if not row.icon then return nil end
+            app_image_allowed = true
+            return { app = row.icon }
         end,
         launch = function(desktop_id)
             apps_allowed = true
@@ -184,14 +202,15 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
     local width, height = node.width or available_w, node.height or available_h
     assert(width > 0 and height > 0 and width <= available_w and height <= available_h,
            "node does not fit")
-    if node.text or node.fill or node.action or node.image then
+    if node.text or node.fill or node.action or node.image or node.app_image then
         assert(action_available(node.action), "action must come from a Wayspot module")
-        assert(not node.image or needs_tray, "image source must come from a live data module")
+        assert(not node.image or needs_tray, "tray image source must come from the live tray")
+        assert(not node.app_image or app_image_allowed, "application image source must come from the catalogue")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height,
             text = node.text, fill = node.fill, color = node.color,
-            hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image,
+            hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image,
         }
     end
     if node.child then
@@ -240,13 +259,15 @@ local function wrap(spec)
     local view = spec.view
     spec.view = function(frame)
         input, extent, needs_snowman, needs_notifications, needs_tray = frame.desktop, frame, false, false, false
+        frame.icon_set, frame.icon_requests = {}, {}
+        app_image_allowed = false
         local tree = view()
         input, extent = nil, nil
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, apps = frame.needs_apps or false,
-                 apps_query = frame.requested_query, tray = needs_tray }
+                 apps_query = frame.requested_query, icon_requests = frame.icon_requests, tray = needs_tray }
     end
     return spec
 end

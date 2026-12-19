@@ -13,6 +13,8 @@ const LayerSurface = @import("layer_surface.zig");
 const Shell = @import("shell.zig");
 const Lua = @import("lua_mod");
 const Applications = @import("apps/desktop_files.zig");
+const IconSource = @import("icons.zig");
+const AppIcons = @import("apps/icons.zig").Cache;
 
 const config_capacity = 16 * 1024;
 
@@ -26,6 +28,7 @@ const PollSet = std.enums.EnumArray(enum {
     tray,
     tray_feed,
     tray_menu,
+    app_icons,
     wallpaper,
     layer_display,
     layer_desktop,
@@ -39,6 +42,7 @@ pub const Config = struct {
     picker: bool = true,
     notifications: bool = true,
     tray: bool = true,
+    icon_theme: []const u8 = "hicolor",
     wallpaper: ?[]const u8 = null,
     clipboard: ?Clipboard.Config = null,
     layer: ?Shell.Layer = null,
@@ -128,6 +132,10 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.notifications = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "tray")) {
             config.tray = entry.value.boolean() orelse return error.ExpectedBoolean;
+        } else if (std.mem.eql(u8, key, "icon_theme")) {
+            const name = entry.value.string() orelse return error.ExpectedString;
+            if (!IconSource.validName(name)) return error.IconThemeInvalid;
+            config.icon_theme = try allocator.dupe(u8, name);
         } else if (std.mem.eql(u8, key, "wallpaper")) {
             const path = entry.value.string() orelse return error.ExpectedString;
             if (std.mem.indexOfScalar(u8, path, 0) != null) return error.WallpaperRootInvalid;
@@ -217,11 +225,20 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     defer if (apps) |*catalogue| catalogue.list.deinit();
     var app_rows: Applications.SearchResults = .{};
     var apps_attempted = false;
+    const icon_source: IconSource.Source = .{ .io = init.io, .env = init.environ_map, .theme = config.icon_theme };
+    var app_icons: ?AppIcons = if (layer_plan != null) AppIcons.init(icon_source) catch |err| blk: {
+        std.log.warn("application icon cache unavailable: {t}", .{err});
+        break :blk null;
+    } else null;
+    defer if (app_icons) |*cache| cache.deinit();
     var layer: ?*LayerSurface = if (layer_plan) |panel| LayerSurface.open(init, arena.allocator(), &vm, panel, now(init.io)) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
     defer if (layer) |panel| panel.close();
+    if (layer) |panel| if (app_icons) |*cache| {
+        panel.app_icons = cache;
+    };
     var rotating = false;
     var tray_retry: ?u64 = null;
     var notification_ready = notifications != null;
@@ -330,6 +347,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         if (layer) |panel| {
             const watcher = if (tray) |*service| service else null;
             const feed = if (tray_feed) |*owner| owner else null;
+            if (app_icons) |*cache| if (cache.advance()) panel.refreshAppIcons();
             panel.setNotifications(if (notifications) |*service| service else null);
             panel.setTray(watcher, feed);
             panel.turn(init.environ_map, now(init.io)) catch |err| retireLayer(&layer, err);
@@ -360,7 +378,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 if (service.observeItems()) |_| {
                     if (TrayFeed.init(@import("tray/watcher.zig").max_items)) |feed| {
                         tray_feed = feed;
-                        tray_feed.?.icons = .{ .io = init.io, .env = init.environ_map };
+                        tray_feed.?.icons = icon_source;
                         tray_started = true;
                     } else |err| std.log.warn("tray feed unavailable: {t}", .{err});
                 } else |err| std.log.warn("tray observation unavailable: {t}", .{err});
@@ -386,6 +404,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .tray_feed = pollFd(if (tray_feed) |*feed| feed.fd else -1),
             .tray_menu = pollFd(if (tray_feed) |*feed| feed.menuFd() else -1),
+            .app_icons = pollFd(if (app_icons) |*cache| cache.fd else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
             .layer_display = layer_display,
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
@@ -809,7 +828,7 @@ test "Lua tray image and click share a registration id without exposing its tran
     const live = try Shell.render(&vm, spec, .{ .width = 64, .height = 32, .tray = &snapshot });
     try t.expectEqual(2, live.count);
     try t.expectEqual(42, live.nodes[0].action.?.tray_activate);
-    try t.expectEqual(42, live.nodes[1].image.?);
+    try t.expectEqual(42, live.nodes[1].image.?.tray);
     try t.expectEqual(8, live.nodes[1].x);
     try t.expectEqual(6, live.nodes[1].y);
 }

@@ -123,6 +123,12 @@ The bar uses three resident modules:
   catalogue; `apps.list()` is the unfiltered preview. The launch action passes
   an exact desktop ID, never an executable or argv. Restart the resident to
   reread desktop entries.
+- Launcher results and window chips ask `wayspot.apps.icon(row)` for installed
+  PNGs. Window icons match the advertised app ID to its exact desktop entry,
+  never its title. The resident resolves icon names on a bounded background
+  cache and Lua draws a generic glyph when a PNG is absent. Set
+  `icon_theme = "Nordzy-dark"` in the resident config to search that installed
+  XDG theme before hicolor; SVG-only entries still use Lua's fallback.
 
 Importing a module does not start its service. Reads use resident snapshots
 and available-but-empty differs from unavailable. Views run on configure and

@@ -7,6 +7,7 @@ const ui = @import("wattle_ui");
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
 const Applications = @import("apps/desktop_files.zig");
+const AppIcons = @import("apps/icons.zig").Cache;
 const Notification = @import("notifications/root.zig").Service;
 const TrayFeed = @import("tray/feed.zig").Feed;
 const TrayWatcher = @import("tray/watcher.zig").Watcher;
@@ -65,6 +66,7 @@ const Panel = struct {
     notifications: ?*const Notification = null,
     apps: ?[]const Shell.App = null,
     catalogue: ?*const Applications.Discovery = null,
+    app_icons: ?*AppIcons = null,
     apps_query: Shell.AppQuery = .{},
     apps_matches: Applications.SearchResults = .{},
     tray_feed: ?*const TrayFeed = null,
@@ -96,6 +98,8 @@ const Panel = struct {
                 .apps = panel.apps,
                 .apps_query = panel.apps_query.text(),
                 .apps_matches = panel.apps_matches.slice(),
+                .catalogue = panel.catalogue,
+                .app_icons = panel.app_icons,
                 .tray = panel.tray_snapshot,
                 .tray_feed = panel.tray_feed,
             }) catch |err| {
@@ -113,6 +117,15 @@ const Panel = struct {
                 }
             };
             panel.view = frame;
+            if (panel.app_icons) |icons| if (panel.catalogue) |catalogue| {
+                for (frame.icon_requests[0..frame.icon_count]) |*desktop_id| {
+                    if (catalogue.iconName(desktop_id.text())) |name| {
+                        // zig-audit: acknowledge discard
+                        // reason: Resolve on the worker; the next view observes its cached handle.
+                        _ = icons.request(name);
+                    }
+                }
+            };
             panel.surface.invalidate();
             return;
         }
@@ -148,6 +161,7 @@ dismiss_generation: ?u64 = null,
 launch_app: ?Shell.AppId = null,
 apps: ?[]const Shell.App = null,
 catalogue: ?*const Applications.Discovery = null,
+app_icons: ?*AppIcons = null,
 tray_snapshot: ?*const Tray.Snapshot = null,
 tray_revision: ?u64 = null,
 tray_feed: ?*TrayFeed = null,
@@ -268,6 +282,13 @@ pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []co
         panel.apps = apps;
         panel.catalogue = catalogue;
         if (panel.view.apps) panel.refresh(self.vm);
+    };
+}
+
+/// Republish only views that requested a catalogue icon after a worker result.
+pub fn refreshAppIcons(self: *Self) void {
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.view.icon_count != 0) panel.refresh(self.vm);
     };
 }
 
@@ -414,6 +435,7 @@ fn mount(self: *Self) !bool {
             .notifications = self.notifications,
             .apps = self.apps,
             .catalogue = self.catalogue,
+            .app_icons = self.app_icons,
             .tray_snapshot = self.tray_snapshot,
             .tray_feed = if (self.tray_snapshot != null) self.tray_feed else null,
         };
@@ -675,6 +697,28 @@ fn rgb(value: u32) render.Rgb {
     return .{ .red = @truncate(value >> 16), .green = @truncate(value >> 8), .blue = @truncate(value) };
 }
 
+const Pixels = struct { bytes: []const u8, width: u32, height: u32 };
+
+fn drawIcon(canvas: render.Canvas, node: Shell.Node, icon: Pixels) !void {
+    const source = try render.PixelView.init(icon.bytes, .{
+        .extent = .{ .width = icon.width, .height = icon.height },
+        .stride_bytes = @as(usize, icon.width) * 4,
+        .max_bytes = icon.bytes.len,
+        .format = .rgba8,
+    });
+    const box_width: f64 = @floatFromInt(node.width);
+    const box_height: f64 = @floatFromInt(node.height);
+    const image_width: f64 = @floatFromInt(icon.width);
+    const image_height: f64 = @floatFromInt(icon.height);
+    const scale = @min(box_width / image_width, box_height / image_height);
+    const width = image_width * scale;
+    const height = image_height * scale;
+    try canvas.drawImage(source, .{
+        .destination = .{ .x = (box_width - width) / 2, .y = (box_height - height) / 2, .width = width, .height = height },
+        .filter = .linear,
+    });
+}
+
 fn paint(self: *Panel, frame: Window.Frame) !void {
     if (self.scale != frame.scale or self.painter == null) {
         if (self.painter) |painter| painter.deinit();
@@ -699,26 +743,22 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             render.FractionalRect.fromRect(.{ .x = 0, .y = 0, .width = node.width, .height = node.height }),
             .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .corner_style = node.corner_style, .color = rgb(fill) },
         );
-        if (node.image) |id| if (self.tray_snapshot) |snapshot| if (snapshot.find(id)) |entry| if (entry.pixels) |icon_pixels| {
-            const extent: render.Extent = .{ .width = entry.width, .height = entry.height };
-            const source = try render.PixelView.init(icon_pixels, .{
-                .extent = extent,
-                .stride_bytes = @as(usize, entry.width) * 4,
-                .max_bytes = pixels.len,
-                .format = .rgba8,
-            });
-            const box_width: f64 = @floatFromInt(node.width);
-            const box_height: f64 = @floatFromInt(node.height);
-            const image_width: f64 = @floatFromInt(entry.width);
-            const image_height: f64 = @floatFromInt(entry.height);
-            const scale = @min(box_width / image_width, box_height / image_height);
-            const width = image_width * scale;
-            const height = image_height * scale;
-            try child.drawImage(source, .{
-                .destination = .{ .x = (box_width - width) / 2, .y = (box_height - height) / 2, .width = width, .height = height },
-                .filter = .linear,
-            });
-        };
+        if (node.image) |handle| {
+            const icon: ?Pixels = switch (handle) {
+                .tray => |id| tray_pixels: {
+                    const snapshot = self.tray_snapshot orelse break :tray_pixels null;
+                    const entry = snapshot.find(id) orelse break :tray_pixels null;
+                    const bytes = entry.pixels orelse break :tray_pixels null;
+                    break :tray_pixels .{ .bytes = bytes, .width = entry.width, .height = entry.height };
+                },
+                .app => |id| app_pixels: {
+                    const cache = self.app_icons orelse break :app_pixels null;
+                    const image = cache.image(id) orelse break :app_pixels null;
+                    break :app_pixels .{ .bytes = image.pixels, .width = image.width, .height = image.height };
+                },
+            };
+            if (icon) |source| try drawIcon(child, node, source);
+        }
         if (node.len > 0) {
             const label = node.bytes[0..node.len];
             const painter = self.painter.?;
