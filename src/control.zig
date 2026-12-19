@@ -5,7 +5,7 @@ const posix = std.posix;
 const Self = @This();
 
 /// Exact command packet names admitted on the same-UID session socket.
-pub const Command = union(enum) { rotate, status, popup_toggle, surface_toggle: SurfaceName };
+pub const Command = union(enum) { rotate, status, reload, popup_toggle, surface_toggle: SurfaceName };
 const SurfaceName = @import("surface_name.zig");
 const surface_prefix = "surface_toggle:";
 const capacity = 1024;
@@ -167,6 +167,7 @@ pub fn advance(self: *Self, now: u64) !?Command {
     const packet = try self.advancePacket(now, &bytes) orelse return null;
     if (std.mem.eql(u8, packet, "rotate")) return .rotate;
     if (std.mem.eql(u8, packet, "status")) return .status;
+    if (std.mem.eql(u8, packet, "reload")) return .reload;
     if (std.mem.eql(u8, packet, "popup_toggle")) return .popup_toggle;
     if (std.mem.startsWith(u8, packet, surface_prefix)) {
         if (SurfaceName.parse(packet[surface_prefix.len..])) |name| {

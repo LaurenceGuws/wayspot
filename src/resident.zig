@@ -33,6 +33,7 @@ const PollSet = std.enums.EnumArray(enum {
     app_icons,
     wallpaper,
     layer_display,
+    reload_display,
     layer_desktop,
     layer_focus,
     layer_clipboard,
@@ -82,8 +83,11 @@ pub fn request(init: std.process.Init, command: Control.Command) !void {
     } else if (!std.mem.eql(u8, reply, "ok\n")) return error.ControlReceiptInvalid;
 }
 
-fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Shell.Runtime, explicit: ?[]const u8) !Config {
-    if (explicit) |path| return readProfile(init.io, allocator, vm, path);
+fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Shell.Runtime, explicit: ?[]const u8, selected: *[]const u8) !Config {
+    if (explicit) |path| {
+        selected.* = try allocator.dupe(u8, path);
+        return readProfile(init.io, allocator, vm, path);
+    }
     const xdg = init.environ_map.get("XDG_CONFIG_HOME") orelse "";
     const root = if (std.fs.path.isAbsolute(xdg))
         try std.fs.path.join(init.gpa, &.{ xdg, "wayspot" })
@@ -108,10 +112,12 @@ fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Shell.R
     for (profiles) |name| {
         const path = try std.fs.path.join(init.gpa, &.{ root, name });
         defer init.gpa.free(path);
-        return readProfile(init.io, allocator, vm, path) catch |err| switch (err) {
+        const config = readProfile(init.io, allocator, vm, path) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
+        selected.* = try allocator.dupe(u8, path);
+        return config;
     }
     std.log.err("no resident config in {s}; create resident.lua or pass a path", .{root});
     return error.FileNotFound;
@@ -262,14 +268,96 @@ fn parseClipboardConfig(allocator: std.mem.Allocator, value: Lua.Value) !Clipboa
     return .{ .directory = try allocator.dupe(u8, capture.directory), .limits = limits };
 }
 
+fn layerPlan(config: Config) ?Shell.Plan {
+    if (config.layers) |factory| return .{ .outputs = factory };
+    if (config.layer) |spec| return .{ .one = spec };
+    return null;
+}
+
+fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a) |text| if (b) |other| std.mem.eql(u8, text, other) else false else b == null;
+}
+
+fn sameServices(startup: Config, next: Config) bool {
+    if (startup.notifications != next.notifications or startup.tray != next.tray or
+        !std.meta.eql(startup.tray_item, next.tray_item) or !std.mem.eql(u8, startup.icon_theme, next.icon_theme)) return false;
+    if (startup.clipboard) |before| {
+        const after = next.clipboard orelse return false;
+        if (!std.mem.eql(u8, before.directory, after.directory) or !std.meta.eql(before.limits, after.limits)) return false;
+    } else if (next.clipboard != null) return false;
+    if (startup.wallpaper) |before| {
+        const after = next.wallpaper orelse return false;
+        if (!optionalTextEqual(before.directory, after.directory) or before.outputs.len != after.outputs.len) return false;
+        for (before.outputs) |old| {
+            for (after.outputs) |new| {
+                if (std.mem.eql(u8, old.name, new.name) and std.mem.eql(u8, old.image, new.image) and old.fit == new.fit) break;
+            } else return false;
+        }
+    } else if (next.wallpaper != null) return false;
+    return true;
+}
+
+/// The candidate owns its VM and arena until accepted or destroyed. The
+/// active layer is always closed before the VM behind its callbacks.
+const Reload = struct {
+    arena: std.heap.ArenaAllocator,
+    vm: Shell.Runtime = undefined,
+    layer: ?*LayerSurface = null,
+    deadline: u64,
+    cli: bool,
+
+    fn start(init: std.process.Init, path: []const u8, startup: Config, active: ?*LayerSurface, cli: bool) !*Reload {
+        if (!std.mem.endsWith(u8, path, ".lua")) return error.ReloadRequiresLua;
+        if (active) |current| if (!current.canReload()) return error.ReloadShellBusy;
+        const self = try init.gpa.create(Reload);
+        errdefer init.gpa.destroy(self);
+        self.* = .{ .arena = std.heap.ArenaAllocator.init(init.gpa), .deadline = now(init.io) + 3000, .cli = cli };
+        errdefer self.arena.deinit();
+        try self.vm.init();
+        errdefer self.vm.deinit();
+        const config = try readProfile(init.io, self.arena.allocator(), &self.vm, path);
+        if (!sameServices(startup, config)) return error.ReloadServiceChangeRequiresRestart;
+        const plan = layerPlan(config);
+        if (plan != null or config.surfaces.len != 0) {
+            const candidate = try LayerSurface.open(init, self.arena.allocator(), &self.vm, plan, config.surfaces, now(init.io));
+            candidate.staging = true;
+            self.layer = candidate;
+        }
+        return self;
+    }
+
+    fn deinit(self: *Reload, allocator: std.mem.Allocator) void {
+        if (self.layer) |panel| panel.close();
+        self.vm.deinit();
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+};
+
+// zig-audit: acknowledge anyerror
+// reason: Startup, Lua and display errors reach both manual entrypoints with their original names.
+fn reportReload(control: *Control, cli: bool, result: anyerror!void, last_error: *?[]const u8) void {
+    if (result) |_| {
+        last_error.* = null;
+        std.log.info("Wayspot shell config reloaded", .{});
+        if (cli) control.reply("ok\n");
+    } else |err| {
+        last_error.* = @errorName(err);
+        std.log.warn("Wayspot shell reload rejected; kept current config: {t}", .{err});
+        if (cli) control.reject(err);
+    }
+}
+
 /// Owns the configured capability lifetimes and their sequential readiness loop.
 pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
     var vm: Shell.Runtime = undefined;
     try vm.init();
-    defer vm.deinit();
-    const config = try readConfig(init, arena.allocator(), &vm, path);
+    var startup_vm_live = true;
+    defer if (startup_vm_live) vm.deinit();
+    var profile_path: []const u8 = undefined;
+    const config = try readConfig(init, arena.allocator(), &vm, path, &profile_path);
     if (config.shell != null) std.log.warn("shell configuration is inactive in this service-only build", .{});
     if (config.clipboard) |capture| {
         try capture.validate();
@@ -297,24 +385,32 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var clipboard: Clipboard.Resident = .{};
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
-    const layer_plan: ?Shell.Plan = if (config.layers) |factory| .{ .outputs = factory } else if (config.layer) |spec| .{ .one = spec } else null;
+    const layer_plan = layerPlan(config);
     var apps: ?Applications.Discovery = null;
     defer if (apps) |*catalogue| catalogue.list.deinit();
     var app_rows: Applications.SearchResults = .{};
     var apps_attempted = false;
     const icon_source: IconSource.Source = .{ .io = init.io, .env = init.environ_map, .theme = config.icon_theme };
     const needs_display = layer_plan != null or config.surfaces.len != 0;
+    var icons_attempted = needs_display;
     var app_icons: ?AppIcons = if (needs_display) AppIcons.init(icon_source) catch |err| blk: {
         std.log.warn("application icon cache unavailable: {t}", .{err});
         break :blk null;
     } else null;
     defer if (app_icons) |*cache| cache.deinit();
+    var candidate: ?*Reload = null;
+    defer if (candidate) |pending| pending.deinit(init.gpa);
+    var active_profile: ?*Reload = null;
+    defer if (active_profile) |profile| profile.deinit(init.gpa);
+    var config_generation: u64 = 1;
+    var reload_error: ?[]const u8 = null;
     var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, arena.allocator(), &vm, layer_plan, config.surfaces, now(init.io)) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
-    if (layer) |panel| if (config.clipboard) |capture| {
-        panel.clipboard_endpoint = try @import("clipboard/restore.zig").endpoint(init, capture.directory);
+    const clipboard_endpoint = if (config.clipboard) |capture| try @import("clipboard/restore.zig").endpoint(init, capture.directory) else null;
+    if (layer) |panel| if (clipboard_endpoint) |endpoint| {
+        panel.clipboard_endpoint = endpoint;
         panel.clipboard_images = &clipboard.images;
     };
     defer if (layer) |panel| panel.close();
@@ -366,6 +462,16 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 };
             }
         }
+        if (tray) |*service| if (service.reload_pending) {
+            service.reload_pending = false;
+            if (candidate == null) {
+                reload_error = null;
+                candidate = Reload.start(init, profile_path, config, layer, false) catch |err| blk: {
+                    reportReload(&control, false, err, &reload_error);
+                    break :blk null;
+                };
+            }
+        };
         if (tray) |*service| if (service.indicator_toggle_pending) {
             service.indicator_toggle_pending = false;
             if (config.tray_item) |target| {
@@ -387,6 +493,17 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         } else |err| control.reject(err);
                     } else control.reject(error.WallpaperDisabled);
                 },
+                .reload => {
+                    if (candidate != null) {
+                        control.reject(error.ReloadBusy);
+                    } else {
+                        reload_error = null;
+                        candidate = Reload.start(init, profile_path, config, layer, true) catch |err| blk: {
+                            reportReload(&control, true, err, &reload_error);
+                            break :blk null;
+                        };
+                    }
+                },
                 .popup_toggle => {
                     if (layer) |panel| {
                         if (panel.togglePopup(tick)) |_| control.reply("ok\n") else |err| control.reject(err);
@@ -402,6 +519,8 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     var writer: std.Io.Writer = .fixed(&buffer);
                     try std.json.Stringify.value(.{
                         .schema = "wayspot-resident/v1",
+                        .config_generation = config_generation,
+                        .reload_error = reload_error,
                         .pid = std.os.linux.getpid(),
                         .picker = false,
                         .clipboard = config.clipboard != null,
@@ -472,6 +591,62 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
             }
         }
+        if (candidate) |pending| {
+            const ready: bool = stage: {
+                if (layer) |panel| if (!panel.canReload()) {
+                    reportReload(&control, pending.cli, error.ReloadShellBusy, &reload_error);
+                    break :stage false;
+                };
+                if (tick >= pending.deadline) {
+                    reportReload(&control, pending.cli, error.ReloadTimedOut, &reload_error);
+                    break :stage false;
+                }
+                if (pending.layer) |panel| {
+                    if (!icons_attempted) {
+                        icons_attempted = true;
+                        app_icons = AppIcons.init(icon_source) catch |err| blk: {
+                            std.log.warn("application icon cache unavailable: {t}", .{err});
+                            break :blk null;
+                        };
+                    }
+                    if (app_icons) |*cache| panel.app_icons = cache;
+                    if (apps) |*catalogue| panel.setApps(catalogue, app_rows.slice());
+                    panel.setNotifications(if (notifications) |*service| service else null);
+                    panel.setTray(if (tray) |*watcher| watcher else null, if (tray_feed) |*feed| feed else null);
+                    panel.turn(init.environ_map, tick) catch |err| {
+                        reportReload(&control, pending.cli, err, &reload_error);
+                        break :stage false;
+                    };
+                    if (!panel.reloadReady()) break :stage false;
+                }
+                break :stage true;
+            };
+            if (ready) {
+                if (pending.layer) |panel| {
+                    panel.staging = false;
+                    if (layer) |old| panel.clipboard_base = old.clipboard_base;
+                    panel.clipboard_endpoint = clipboard_endpoint;
+                    if (clipboard_endpoint != null) panel.clipboard_images = &clipboard.images;
+                }
+                if (layer) |old| old.close();
+                layer = pending.layer;
+                pending.layer = null;
+                if (active_profile) |old| {
+                    old.deinit(init.gpa);
+                } else if (startup_vm_live) {
+                    // Startup policy bytes stay borrowed by service owners, not the interpreter.
+                    vm.deinit();
+                    startup_vm_live = false;
+                }
+                active_profile = pending;
+                candidate = null;
+                config_generation +%= 1;
+                reportReload(&control, pending.cli, {}, &reload_error);
+            } else if (reload_error != null) {
+                pending.deinit(init.gpa);
+                candidate = null;
+            }
+        }
         var tray_started = false;
         if (layer) |panel| if (tray) |*service| {
             if (tray_feed == null and service.connection != null and panel.wantsTray()) {
@@ -496,6 +671,19 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             break :blk pollFd(-1);
         } else pollFd(-1);
         if (layer) |panel| if (panel.wait(time)) |ms| shorten(&timeout, ms);
+        var reload_display = pollFd(-1);
+        if (candidate) |pending| {
+            shorten(&timeout, pending.deadline -| time);
+            if (pending.layer) |panel| {
+                if (panel.wait(time)) |ms| shorten(&timeout, ms);
+                reload_display = panel.displayPoll() catch |err| blk: {
+                    reportReload(&control, pending.cli, err, &reload_error);
+                    pending.deinit(init.gpa);
+                    candidate = null;
+                    break :blk pollFd(-1);
+                };
+            }
+        }
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
@@ -507,6 +695,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .app_icons = pollFd(if (app_icons) |*cache| cache.fd else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
             .layer_display = layer_display,
+            .reload_display = reload_display,
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
             .layer_focus = pollFd(if (layer) |panel| panel.receipt else -1),
             .layer_clipboard = pollFd(if (layer) |panel| panel.clipboard_fd else -1),
@@ -522,6 +711,13 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         notification_ready = notification_ready or fds.get(.notifications).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
+        if (candidate) |pending| if (pending.layer) |panel| if (fds.get(.reload_display).revents != 0) {
+            panel.advanceDisplay(fds.get(.reload_display).revents) catch |err| {
+                reportReload(&control, pending.cli, err, &reload_error);
+                pending.deinit(init.gpa);
+                candidate = null;
+            };
+        };
         if (layer) |panel| if (fds.get(.layer_display).revents != 0)
             panel.advanceDisplay(fds.get(.layer_display).revents) catch |err| retireLayer(&layer, err);
         if (layer) |panel| if (fds.get(.layer_desktop).revents != 0)

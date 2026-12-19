@@ -423,6 +423,7 @@ panels: [Shell.max_layers]?Panel = @splat(null),
 popup: ?Popup = null,
 next_tray_popup: ?TrayPopupIntent = null,
 mounted: bool = false,
+staging: bool = false,
 notifications: ?*const Notification = null,
 notification_count: ?u8 = null,
 notification_generation: ?u64 = null,
@@ -496,6 +497,24 @@ pub fn hasPresented(self: *const Self) bool {
         if (panel.surface.presents != 0) return true;
     };
     return false;
+}
+
+/// Refuse a swap while it would interrupt keyboard ownership or a clipboard draft.
+pub fn canReload(self: *const Self) bool {
+    if (self.receipt >= 0 or self.overlay != null or self.popup != null or self.next_surface != null or self.next_tray_popup != null) return false;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.keyboard != .idle or panel.after_leave != null or panel.after_paint != null) return false;
+    };
+    return true;
+}
+
+/// A candidate may replace the active shell only after every configured bar draws.
+pub fn reloadReady(self: *const Self) bool {
+    if (!self.mounted) return false;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.surface.presents == 0) return false;
+    };
+    return true;
 }
 
 /// The independently hosted surface whose first frame has been submitted.
@@ -1481,8 +1500,23 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
             self.watch_attempted = true;
             self.subscribe(env) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
         }
+    };
+    if (self.staging) {
+        var ready = self.mounted;
+        for (&self.panels) |*slot| if (slot.*) |*panel| {
+            if (panel.surface.closed) return error.LayerClosed;
+            if (panel.extent != null and panel.view_extent == null) return error.ReloadViewRejected;
+            if (panel.extent == null) ready = false;
+        };
+        if (!ready) {
+            try self.flush();
+            return;
+        }
+    }
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
         self.turnPanel(panel, now) catch |err| switch (err) {
             error.LayerClosed => {
+                if (self.staging) return err;
                 if (self.popupPanel(panel) != null) self.closePopup();
                 panel.close();
                 slot.* = null;
@@ -1498,6 +1532,10 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     // that request in this turn, before the event loop can sleep.
     if (self.activeTransient()) |live| self.requestClipboardList(live.view, now);
     self.requestClipboardPreview(now);
+    try self.flush();
+}
+
+fn flush(self: *Self) !void {
     for (0..16) |_| switch (try self.display.flushSome()) {
         .transferred => continue,
         .idle, .blocked, .interrupted => break,
@@ -2068,7 +2106,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
     };
     for (0..64) |_| {
         const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
-        if (event != .input) continue;
+        if (event != .input or self.staging) continue;
         switch (event.input.value) {
             .keyboard_enter => if (panel.keyboard == .requesting) {
                 panel.keyboard = .focused;

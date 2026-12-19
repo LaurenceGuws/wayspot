@@ -181,6 +181,13 @@ Set `tray_item = "apps"` alongside `tray = true` to publish Wayspot’s own tray
 Left-clicking it toggles the named Lua surface. It uses the same D-Bus registration, icon,
 and activation path as other apps. Omit the setting to leave the tray item off.
 
+Right-click the Wayspot icon for **Reload config**, or run `wayspot resident reload`.
+This rereads the startup Lua profile and its imports. The resident keeps its
+clipboard history, notifications, wallpaper service, and tray watcher running.
+An invalid profile or an invalid first bar frame leaves the prior shell in place.
+Close any open shell surface before reloading. Changes to service settings or
+the icon theme still require a resident restart.
+
 Wayspot does not embed the bar, app picker, or clipboard layout.
 The canary includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:

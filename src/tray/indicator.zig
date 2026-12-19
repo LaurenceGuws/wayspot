@@ -4,6 +4,9 @@ const dbus = @import("dbus_c");
 
 /// Default status notifier object on the resident’s D-Bus connection.
 pub const path: [*:0]const u8 = "/StatusNotifierItem";
+/// Model path for the resident’s single control menu.
+pub const menu_path: [*:0]const u8 = "/WayspotMenu";
+const menu_interface = "com.canonical.dbusmenu";
 const kde: [*:0]const u8 = "org.kde.StatusNotifierItem";
 const freedesktop: [*:0]const u8 = "org.freedesktop.StatusNotifierItem";
 // 24x24, straight alpha, A/R/G/B bytes in D-Bus wire order.
@@ -20,9 +23,14 @@ const Property = enum {
     Title,
     Status,
     IconPixmap,
+    Menu,
 
     fn signature(self: Property) [*:0]const u8 {
-        return if (self == .IconPixmap) "a(iiay)" else "s";
+        return switch (self) {
+            .IconPixmap => "a(iiay)",
+            .Menu => "o",
+            else => "s",
+        };
     }
 
     fn append(self: Property, out: *dbus.DBusMessageIter) !void {
@@ -32,6 +40,13 @@ const Property = enum {
             .Id => try appendString(&variant, "wayspot"),
             .Title => try appendString(&variant, "Wayspot"),
             .Status => try appendString(&variant, "Active"),
+            .Menu => {
+                const value = menu_path;
+                // zig-audit: acknowledge ptr_cast
+                // reason: libdbus copies the object path through its pointer address.
+                if (dbus.dbus_message_iter_append_basic(&variant, dbus.DBUS_TYPE_OBJECT_PATH, @ptrCast(&value)) == 0)
+                    return error.OutOfMemory;
+            },
             .IconPixmap => {
                 var images = try container(&variant, dbus.DBUS_TYPE_ARRAY, "(iiay)");
                 var image = try container(&images, dbus.DBUS_TYPE_STRUCT, null);
@@ -53,7 +68,7 @@ const Property = enum {
 };
 
 /// The caller owns the optional reply; activation is deferred to the resident.
-pub const Response = struct { message: ?*dbus.DBusMessage, activate: bool = false };
+pub const Response = struct { message: ?*dbus.DBusMessage, activate: bool = false, reload: bool = false };
 
 /// Answer item traffic only. Activation queues a resident turn, never runs shell code in D-Bus dispatch.
 pub fn reply(request: *dbus.DBusMessage) !Response {
@@ -94,6 +109,82 @@ pub fn reply(request: *dbus.DBusMessage) !Response {
         try close(&out, &map);
     }
     return .{ .message = response };
+}
+
+/// Export one ordinary DBusMenu row. Only a click on its exact leaf queues reload.
+pub fn menuReply(request: *dbus.DBusMessage) !Response {
+    if (dbus.dbus_message_is_method_call(request, menu_interface, "Event") != 0) {
+        if (dbus.dbus_message_has_signature(request, "isvu") == 0) return failure(request, "org.freedesktop.DBus.Error.InvalidArgs");
+        var input = try arguments(request);
+        const id = readInt(&input);
+        if (dbus.dbus_message_iter_next(&input) == 0) return failure(request, "org.freedesktop.DBus.Error.InvalidArgs");
+        return .{
+            .reload = id == 1 and std.mem.eql(u8, readString(&input), "clicked"),
+            .message = if (dbus.dbus_message_get_no_reply(request) != 0) null else try methodReturn(request),
+        };
+    }
+    const prepare = dbus.dbus_message_is_method_call(request, menu_interface, "AboutToShow") != 0;
+    const layout = dbus.dbus_message_is_method_call(request, menu_interface, "GetLayout") != 0;
+    if (!prepare and !layout) return failure(request, "org.freedesktop.DBus.Error.UnknownMethod");
+    if (dbus.dbus_message_has_signature(request, if (prepare) "i" else "iias") == 0)
+        return failure(request, "org.freedesktop.DBus.Error.InvalidArgs");
+    var input = try arguments(request);
+    const id = readInt(&input);
+    if (id != 0 and id != 1) return failure(request, "org.freedesktop.DBus.Error.InvalidArgs");
+    if (dbus.dbus_message_get_no_reply(request) != 0) return .{ .message = null };
+    const response = try methodReturn(request);
+    errdefer dbus.dbus_message_unref(response);
+    var out: dbus.DBusMessageIter = undefined;
+    dbus.dbus_message_iter_init_append(response, &out);
+    if (prepare) {
+        const unchanged: dbus.dbus_bool_t = 0;
+        if (dbus.dbus_message_iter_append_basic(&out, dbus.DBUS_TYPE_BOOLEAN, &unchanged) == 0)
+            return error.OutOfMemory;
+    } else {
+        if (dbus.dbus_message_iter_next(&input) == 0) return error.InvalidMenuRequest;
+        const depth = readInt(&input);
+        const revision: u32 = 1;
+        if (dbus.dbus_message_iter_append_basic(&out, dbus.DBUS_TYPE_UINT32, &revision) == 0)
+            return error.OutOfMemory;
+        try appendRow(&out, id, depth != 0);
+    }
+    return .{ .message = response };
+}
+
+fn appendRow(parent: *dbus.DBusMessageIter, id: i32, children: bool) error{OutOfMemory}!void {
+    var row = try container(parent, dbus.DBUS_TYPE_STRUCT, null);
+    if (dbus.dbus_message_iter_append_basic(&row, dbus.DBUS_TYPE_INT32, &id) == 0)
+        return error.OutOfMemory;
+    var props = try container(&row, dbus.DBUS_TYPE_ARRAY, "{sv}");
+    if (id == 1) {
+        var entry = try container(&props, dbus.DBUS_TYPE_DICT_ENTRY, null);
+        try appendString(&entry, "label");
+        var label = try container(&entry, dbus.DBUS_TYPE_VARIANT, "s");
+        try appendString(&label, "Reload config");
+        try close(&entry, &label);
+        try close(&props, &entry);
+    }
+    try close(&row, &props);
+    var nodes = try container(&row, dbus.DBUS_TYPE_ARRAY, "v");
+    if (id == 0 and children) {
+        var child = try container(&nodes, dbus.DBUS_TYPE_VARIANT, "(ia{sv}av)");
+        try appendRow(&child, 1, false);
+        try close(&nodes, &child);
+    }
+    try close(&row, &nodes);
+    try close(parent, &row);
+}
+
+fn arguments(request: *dbus.DBusMessage) !dbus.DBusMessageIter {
+    var iter: dbus.DBusMessageIter = undefined;
+    if (dbus.dbus_message_iter_init(request, &iter) == 0) return error.InvalidMenuRequest;
+    return iter;
+}
+
+fn readInt(iter: *dbus.DBusMessageIter) i32 {
+    var result: i32 = 0;
+    dbus.dbus_message_iter_get_basic(iter, &result);
+    return result;
 }
 
 fn itemInterface(name: []const u8) bool {

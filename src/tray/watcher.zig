@@ -123,6 +123,7 @@ pub const Watcher = struct {
     observe_items: bool = false,
     indicator: bool = false,
     indicator_toggle_pending: bool = false,
+    reload_pending: bool = false,
     revision: u64 = 0,
     membership: u64 = 0,
     next_item_id: u32 = 1,
@@ -191,6 +192,7 @@ pub const Watcher = struct {
         }
         self.state = .{};
         self.indicator_toggle_pending = false;
+        self.reload_pending = false;
         self.revision +%= 1;
         self.membership +%= 1;
     }
@@ -234,9 +236,12 @@ pub const Watcher = struct {
             return;
         }
         if (dbus.dbus_message_get_type(message) != dbus.DBUS_MESSAGE_TYPE_METHOD_CALL) return;
-        if (self.indicator and dbus.dbus_message_has_path(message, Indicator.path) != 0) {
-            const result = try Indicator.reply(message);
+        const item = self.indicator and dbus.dbus_message_has_path(message, Indicator.path) != 0;
+        const menu = self.indicator and dbus.dbus_message_has_path(message, Indicator.menu_path) != 0;
+        if (item or menu) {
+            const result = if (item) try Indicator.reply(message) else try Indicator.menuReply(message);
             if (result.activate) self.indicator_toggle_pending = !self.indicator_toggle_pending;
+            self.reload_pending = self.reload_pending or result.reload;
             if (result.message) |response| {
                 defer dbus.dbus_message_unref(response);
                 try self.send(response);
