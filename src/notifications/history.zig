@@ -36,6 +36,7 @@ pub const Presentation = struct {
     id: u32,
     generation: Generation,
     storage: []u8,
+    app_name: []const u8,
     summary: []const u8,
     body: []const u8,
     timeout_ms: u32,
@@ -45,17 +46,20 @@ pub const Presentation = struct {
     /// Copy the visible fields of a validated request for independent display.
     pub fn init(allocator: std.mem.Allocator, key: Key, source: Request) error{OutOfMemory}!Presentation {
         const choice = source.sound.choose();
-        const visible_len = source.summary.len + source.body.len;
+        const summary_end = source.app_name.len + source.summary.len;
+        const visible_len = summary_end + source.body.len;
         const storage = try allocator.alloc(u8, visible_len + choice.text().len);
-        @memcpy(storage[0..source.summary.len], source.summary);
-        @memcpy(storage[source.summary.len..visible_len], source.body);
+        @memcpy(storage[0..source.app_name.len], source.app_name);
+        @memcpy(storage[source.app_name.len..summary_end], source.summary);
+        @memcpy(storage[summary_end..visible_len], source.body);
         @memcpy(storage[visible_len..], choice.text());
         return .{
             .id = key.id,
             .generation = key.generation,
             .storage = storage,
-            .summary = storage[0..source.summary.len],
-            .body = storage[source.summary.len..visible_len],
+            .app_name = storage[0..source.app_name.len],
+            .summary = storage[source.app_name.len..summary_end],
+            .body = storage[summary_end..visible_len],
             .sound = switch (choice) {
                 .silent => .silent,
                 .theme => .{ .theme = storage[visible_len..] },

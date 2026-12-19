@@ -544,6 +544,7 @@ return function(config)
         end
     end
     if type(config.layer) == "table" then wrap(config.layer) end
+    if type(config.notification_banner) == "table" then wrap(config.notification_banner) end
     if config.surfaces ~= nil then
         assert(type(config.surfaces) == "table", "surfaces must be a table")
         for _, spec in pairs(config.surfaces) do

@@ -125,20 +125,12 @@ local function taskbar(output)
                 add(text.new { width = 164, radius = 8, text = "Snowman unavailable", fill = 0x333d57 })
             end
 
-            local notice, notification_status = notifications.active()
-            if notice then
-                add(button.new {
-                    width = 156, radius = 8, color = 0xf4eeff, fill = 0x685b9b,
-                    text = (notice.label ~= "" and notice.label or "Alert") .. " ×",
-                    action = notifications.dismiss(notice.generation),
-                })
-            else
-                add(text.new {
-                    width = 78, radius = 8, color = 0xd3deff,
-                    text = notification_status == "unavailable" and "Alerts —" or "Alerts 0",
-                    fill = 0x232d3f,
-                })
-            end
+            local count, notification_status = notifications.active_count()
+            add(text.new {
+                width = 78, radius = 8, color = 0xd3deff,
+                text = notification_status == "unavailable" and "Alerts —" or "Alerts " .. count,
+                fill = 0x232d3f,
+            })
 
             local window_list = windows.list()
             for i = 1, math.min(3, #(window_list or {})) do

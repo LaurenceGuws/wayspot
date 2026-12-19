@@ -170,6 +170,15 @@ draft; Delete or Backspace clears the selection, and typing replaces it.
 Existing tabs and line endings remain intact unless selected and replaced. Image, binary-control
 and oversized entries aren’t editable. Search and image previews are not enabled.
 
+## Notification banners
+
+Enable the notification service with `notifications = true` and supply an optional
+`notification_banner` layer, as in `examples/canary1/views/notification.lua`.
+The banner is independent of the taskbar. The profile owns layout, placement,
+and styling; the resident shows the newest notification, expires it, and
+validates dismiss clicks against the exact notification that was painted.
+A banner does not take keyboard focus or reserve desktop space.
+
 ## Canaries exercise capabilities, not built-in views
 
 Set `tray = true` in the profile to show StatusNotifierItem icons at the

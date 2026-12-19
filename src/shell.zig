@@ -151,6 +151,7 @@ pub const Layer = struct {
     output: ?[]const u8 = null,
     monospace_font: ?[]const u8 = null,
     edge: enum { top, bottom, left, right } = .bottom,
+    alignment: enum { start, center, end } = .center,
     width: u32 = 928,
     height: u32 = 52,
     fill_width: bool = false,
@@ -176,8 +177,17 @@ pub const Layer = struct {
         return spec;
     }
 
-    fn parseRole(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value, role: enum { bar, overlay }) !Layer {
-        var config: Layer = .{ .view = undefined };
+    /// A non-reserving, pointer-only layer hosted for the active notification.
+    pub fn parseBanner(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
+        return parseRole(allocator, vm, value, .banner);
+    }
+
+    fn parseRole(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value, role: enum { bar, overlay, banner }) !Layer {
+        var config: Layer = .{
+            .view = undefined,
+            .edge = if (role == .banner) .top else .bottom,
+            .reserve = role != .banner,
+        };
         var has_render = false;
         var fields = try value.table();
         defer fields.deinit();
@@ -185,6 +195,8 @@ pub const Layer = struct {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
             if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "on_scroll") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat")))
                 return error.SurfaceConfig;
+            if (role == .banner and !(eq(key, "view") or eq(key, "output") or eq(key, "edge") or eq(key, "align") or eq(key, "width") or eq(key, "height") or eq(key, "margin")))
+                return error.NotificationBannerConfig;
             if (eq(key, "view")) {
                 config.view = try vm.retain(entry.value);
                 has_render = true;
@@ -204,6 +216,8 @@ pub const Layer = struct {
                 config.monospace_font = try allocator.dupe(u8, path);
             } else if (eq(key, "edge")) {
                 config.edge = std.meta.stringToEnum(@FieldType(Layer, "edge"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerEdge;
+            } else if (eq(key, "align") and role == .banner) {
+                config.alignment = std.meta.stringToEnum(@FieldType(Layer, "alignment"), entry.value.string() orelse return error.ExpectedString) orelse return error.NotificationBannerConfig;
             } else if (eq(key, "reserve")) {
                 config.reserve = entry.value.boolean() orelse return error.ExpectedBoolean;
             } else if (eq(key, "width") or eq(key, "height")) {
@@ -220,6 +234,7 @@ pub const Layer = struct {
             } else return error.UnknownField;
         }
         const horizontal = config.edge == .top or config.edge == .bottom;
+        if (role == .banner and (!horizontal or config.fill_width or config.fill_height)) return error.NotificationBannerConfig;
         if (!has_render or (config.key_repeat != .off and config.on_key == null) or config.width == 0 or config.height == 0 or
             @as(u64, config.width) * config.height > 4 * 1024 * 1024 or
             (config.fill_width and !horizontal) or (config.fill_height and horizontal))
@@ -602,6 +617,12 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
     return layers;
 }
 
+fn notificationLine(storage: []u8, source: []const u8) []const u8 {
+    const prefix = utf8Prefix(source, storage.len);
+    for (prefix, 0..) |byte, i| storage[i] = if (byte < 32 or byte == 127) ' ' else byte;
+    return std.mem.trim(u8, storage[0..prefix.len], " ");
+}
+
 fn utf8Prefix(bytes: []const u8, cap: usize) []const u8 {
     var end = @min(bytes.len, cap);
     if (end < bytes.len) while (end > 0 and bytes[end] & 0xc0 == 0x80) {
@@ -712,11 +733,13 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try literal(&out, utf8Prefix(notice.summary, 512));
         try out.writeAll(",body=");
         try literal(&out, utf8Prefix(notice.body, 1024));
+        var label: [text_capacity]u8 = undefined;
         try out.writeAll(",label=");
-        var label: [96]u8 = undefined;
-        const head = utf8Prefix(notice.summary, label.len);
-        for (head, 0..) |byte, i| label[i] = if (byte < 32 or byte == 127) ' ' else byte;
-        try literal(&out, label[0..head.len]);
+        try literal(&out, notificationLine(&label, notice.summary));
+        try out.writeAll(",app=");
+        try literal(&out, notificationLine(label[0..80], notice.app_name));
+        try out.writeAll(",body_label=");
+        try literal(&out, notificationLine(&label, notice.body));
         try out.writeByte('}');
     }
     if (state.clipboard) |clip| {

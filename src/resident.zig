@@ -52,6 +52,7 @@ pub const Config = struct {
     wallpaper: ?wallpaper_service.Config = null,
     clipboard: ?Clipboard.Config = null,
     layer: ?Shell.Layer = null,
+    notification_banner: ?Shell.Layer = null,
     layers: ?Lua.Callback = null,
     surfaces: []const Shell.NamedSurface = &.{},
 };
@@ -162,6 +163,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.wallpaper = try parseWallpaperConfig(allocator, entry.value);
         } else if (std.mem.eql(u8, key, "clipboard")) {
             config.clipboard = try parseClipboardConfig(allocator, entry.value);
+        } else if (std.mem.eql(u8, key, "notification_banner")) {
+            config.notification_banner = try Shell.Layer.parseBanner(allocator, &vm.vm, entry.value);
         } else if (std.mem.eql(u8, key, "layer")) {
             config.layer = try Shell.Layer.parse(allocator, &vm.vm, entry.value);
         } else if (std.mem.eql(u8, key, "layers")) {
@@ -318,8 +321,8 @@ const Reload = struct {
         const config = try readProfile(init.io, self.arena.allocator(), &self.vm, path);
         if (!sameServices(startup, config)) return error.ReloadServiceChangeRequiresRestart;
         const plan = layerPlan(config);
-        if (plan != null or config.surfaces.len != 0) {
-            const candidate = try LayerSurface.open(init, self.arena.allocator(), &self.vm, plan, config.surfaces, now(init.io));
+        if (plan != null or config.surfaces.len != 0 or (config.notifications and config.notification_banner != null)) {
+            const candidate = try LayerSurface.open(init, self.arena.allocator(), &self.vm, plan, config.surfaces, config.notification_banner, now(init.io));
             candidate.staging = true;
             self.layer = candidate;
         }
@@ -392,7 +395,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var app_rows: Applications.SearchResults = .{};
     var apps_attempted = false;
     const icon_source: IconSource.Source = .{ .io = init.io, .env = init.environ_map, .theme = config.icon_theme };
-    const needs_display = layer_plan != null or config.surfaces.len != 0;
+    const needs_display = layer_plan != null or config.surfaces.len != 0 or (config.notifications and config.notification_banner != null);
     var icons_attempted = needs_display;
     var app_icons: ?AppIcons = if (needs_display) AppIcons.init(icon_source) catch |err| blk: {
         std.log.warn("application icon cache unavailable: {t}", .{err});
@@ -405,7 +408,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     defer if (active_profile) |profile| profile.deinit(init.gpa);
     var config_generation: u64 = 1;
     var reload_error: ?[]const u8 = null;
-    var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, arena.allocator(), &vm, layer_plan, config.surfaces, now(init.io)) catch |err| blk: {
+    var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, arena.allocator(), &vm, layer_plan, config.surfaces, config.notification_banner, now(init.io)) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
@@ -1237,6 +1240,24 @@ test "Lua tray image and click share a registration id without exposing its tran
     try t.expectEqual(6, live.nodes[1].y);
 }
 
+test "notification banner is a non-reserving, fixed-size pointer layer" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\return { notification_banner = { width = 360, height = 96, align = "end", margin = 12, view = function() return {} end } }
+    );
+    const banner = config.notification_banner.?;
+    try t.expect(banner.edge == .top and banner.alignment == .end and !banner.reserve and banner.on_key == null);
+    try t.expectError(error.NotificationBannerConfig, parseLuaConfig(t.allocator, &vm,
+        \\return { notification_banner = { width = "fill", view = function() return {} end } }
+    ));
+    try t.expectError(error.NotificationBannerConfig, parseLuaConfig(t.allocator, &vm,
+        \\return { notification_banner = { view = function() return {} end, on_key = function() end } }
+    ));
+}
+
 test "active notification and application reads copy data, not authority" {
     const t = std.testing;
     const History = @import("notifications/history.zig");
@@ -1256,7 +1277,7 @@ test "active notification and application reads copy data, not authority" {
         \\        local list, app_status = apps.list()
         \\        if not list then assert(app_status == "unavailable") end
         \\        if not item then return text.new { text = status or "empty" } end
-        \\        assert(item.received_at == 42 and item.summary == "First\nTitle" and item.body == "Body")
+        \\        assert(item.received_at == 42 and item.summary == "First\nTitle" and item.body == "Body" and item.app == "app" and item.body_label == "Body")
         \\        assert(list[1].id == "test.desktop" and list[1].exec == nil)
         \\        return layout.row { children = {
         \\            button.new { width = 150, text = item.label, action = notifications.dismiss(item.generation) },

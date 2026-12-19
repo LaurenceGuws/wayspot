@@ -427,6 +427,10 @@ staging: bool = false,
 notifications: ?*const Notification = null,
 notification_count: ?u8 = null,
 notification_generation: ?u64 = null,
+banner_spec: ?Shell.Layer,
+banner: ?*Panel = null,
+banner_generation: ?u64 = null,
+banner_deadline: ?u64 = null,
 dismiss_generation: ?u64 = null,
 launch_app: ?Shell.AppId = null,
 apps: ?[]const Shell.App = null,
@@ -452,18 +456,19 @@ deadline: ?u64 = null,
 startup_deadline: ?u64,
 
 /// Open one Wattle connection for all Lua layers.
-pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, now: u64) !*Self {
+pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer, now: u64) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
+    const surface_limit: u32 = Shell.max_layers + TrayFeedModule.menu_levels + @as(u32, @intFromBool(banner != null));
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
-        .max_textures = ui.glyph_cache_capacity * (Shell.max_layers + TrayFeedModule.menu_levels),
+        .max_textures = ui.glyph_cache_capacity * surface_limit,
         .max_texture_bytes = 16 * 1024 * 1024,
         .max_total_texture_bytes = 32 * 1024 * 1024,
     } });
     errdefer renderer.deinit();
-    self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .surfaces = surfaces, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
+    self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .surfaces = surfaces, .banner_spec = banner, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
-        .surfaces = Shell.max_layers + TrayFeedModule.menu_levels,
+        .surfaces = surface_limit,
         .buffers_per_surface = 3,
         .max_side = 8192,
         .max_buffer_bytes = 16 * 1024 * 1024,
@@ -480,6 +485,7 @@ pub fn close(self: *Self) void {
     Snowman.close(self.watch);
     Snowman.close(self.receipt);
     self.closeClipboardRequest();
+    self.closeBanner();
     if (self.paste) |*paste| paste.close();
     if (self.popup) |*live| live.close(self.allocator);
     if (self.overlay) |*live| live.panel.close();
@@ -796,6 +802,112 @@ pub fn setNotifications(self: *Self, service: ?*const Notification) void {
     if (self.popup) |*live| {
         if ((count_changed and live.active().view.notifications) or (active_changed and live.active().view.active_notification))
             self.refreshPopup();
+    }
+}
+
+fn closeBanner(self: *Self) void {
+    if (self.banner) |panel| {
+        panel.close();
+        self.allocator.destroy(panel);
+    }
+    self.banner = null;
+    self.banner_deadline = null;
+}
+
+fn turnBanner(self: *Self, now: u64) !void {
+    const spec = self.banner_spec orelse return;
+    if (!self.mounted or self.staging) return;
+    const generation = self.notification_generation orelse {
+        self.closeBanner();
+        self.banner_generation = null;
+        return;
+    };
+    const changed = self.banner_generation != generation;
+    if (changed) {
+        self.banner_generation = generation;
+        if (self.banner == null) {
+            const name = self.selectOutput(spec) orelse return error.LayerOutputMissing;
+            const output = self.display.outputNamed(name) orelse return error.LayerOutputMissing;
+            const panel = try self.allocator.create(Panel);
+            errdefer self.allocator.destroy(panel);
+            const top = spec.edge == .top;
+            const margin: i32 = @intCast(spec.margin);
+            const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
+                .layer = .{
+                    .output = output,
+                    .namespace = "wayspot-notification",
+                    .level = .overlay,
+                    .anchor = .{ .top = top, .bottom = !top, .left = spec.alignment == .start, .right = spec.alignment == .end },
+                    .exclusive_zone = 0,
+                    .margin = .{ if (top) margin else 0, if (spec.alignment == .end) margin else 0, if (!top) margin else 0, if (spec.alignment == .start) margin else 0 },
+                    .keyboard = .none,
+                },
+            });
+            panel.* = .{
+                .allocator = self.allocator,
+                .config = spec,
+                .surface = surface,
+                .renderer = self.renderer,
+                .output_len = name.len,
+                .notifications = self.notifications,
+            };
+            @memcpy(panel.output[0..name.len], name);
+            self.banner = panel;
+            self.banner_deadline = now +| 3000;
+        }
+    }
+    const panel = self.banner orelse return;
+    if (panel.surface.closed) {
+        self.closeBanner();
+        return;
+    }
+    if (self.banner_deadline) |deadline| if (now >= deadline) return error.NotificationBannerNotReady;
+    const extent = panel.surface.logical orelse return;
+    if (changed or !std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
+        panel.extent = extent;
+        panel.view_extent = null;
+        panel.pressed = null;
+        panel.refresh(self.vm);
+        if (panel.view_extent == null) return error.NotificationBannerView;
+    }
+    for (0..64) |_| {
+        const event = self.display.input.popDeliveryFor(panel.surface.surface) orelse break;
+        if (event != .input) continue;
+        switch (event.input.value) {
+            .pointer_enter => |entry| panel.movePointer(.{ entry.at.x.toDouble(), entry.at.y.toDouble() }),
+            .motion => |motion| panel.movePointer(.{ motion.at.x.toDouble(), motion.at.y.toDouble() }),
+            .pointer_leave => {
+                panel.pressed = null;
+                panel.movePointer(null);
+            },
+            .button => |button| {
+                if (button.code != 272) continue;
+                const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                const action = if (hit) |value| value.target else null;
+                // A press can span a replacement or a compositor resize. Both
+                // ends must refer to the exact active, painted dismiss target.
+                if (button.pressed) {
+                    panel.pressed = if (action != null and action.? == .notification_dismiss and
+                        action.?.notification_dismiss == generation and currentAction(&panel.view, action.?)) hit else null;
+                } else {
+                    const pressed = panel.pressed;
+                    panel.pressed = null;
+                    if (pressed != null and std.meta.eql(pressed, hit) and action != null and
+                        action.? == .notification_dismiss and action.?.notification_dismiss == generation and
+                        currentAction(&panel.view, action.?))
+                        self.dismiss_generation = generation;
+                }
+            },
+            else => {},
+        }
+    }
+    switch (try panel.surface.draw(panel, paint)) {
+        .closed => self.closeBanner(),
+        .presented => {
+            panel.painted = panel.staged;
+            self.banner_deadline = null;
+        },
+        else => {},
     }
 }
 
@@ -1375,6 +1487,9 @@ pub fn wait(self: *const Self, now: u64) ?u64 {
         const end = (ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms;
         timeout = @min(timeout orelse end, end);
     }
+    if (!self.staging and self.mounted and self.banner_spec != null and self.banner_generation != self.notification_generation) return 0;
+    if (self.banner_deadline) |end| timeout = @min(timeout orelse end, end);
+    if (self.banner) |panel| if (self.display.input.hasFor(panel.surface.surface)) return 0;
     if (self.overlay) |*live| {
         if (live.retire or self.display.input.hasFor(live.panel.surface.surface)) return 0;
         if (live.panel.surface.presents == 0) timeout = @min(timeout orelse live.ready_by, live.ready_by);
@@ -1523,6 +1638,10 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
             },
             else => return err,
         };
+    };
+    self.turnBanner(now) catch |err| {
+        std.log.warn("notification banner unavailable: {t}", .{err});
+        self.closeBanner();
     };
     try self.turnPopup(now);
     self.openNextTrayPopup(now);
