@@ -182,7 +182,9 @@ It imports built-in modules by the capability they expose:
   `layout.rows { height, row_height, gap, children = function(capacity) ... end }`
   places a bounded list of equal-height rows. The callback returns up to
   `capacity` authored children. Gaps are not clickable; wrap the list to add
-  padding. The clipboard example uses this for its history list.
+  padding. `layout.row_range(total, slots, first)` returns the clamped one-based
+  start, visible count, and last possible start. It does not choose selection
+  or paging. The clipboard example uses row geometry for its history list.
   `layout.overlay { base, decoration, x, y }` places a passive decoration
   above its base without taking space or input.
 - `wattle.text` and `wattle.button` construct the visible content.

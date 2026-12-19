@@ -31,7 +31,16 @@ local function stack(spec, vertical)
     return node
 end
 
-local row_geometry
+local geometry
+local function row_geometry(height, row_height, gap, index)
+    return geometry(0, height, row_height, gap, index)
+end
+
+local function row_range(total, slots, first)
+    local start, count, last_start = geometry(1, total, slots, first, 0)
+    assert(start, "invalid row range")
+    return start, count, last_start
+end
 local input, extent, output_list, needs_snowman, needs_notifications, needs_tray, focus_allowed, tray_allowed
 
 local function list(name)
@@ -250,6 +259,7 @@ local modules = {
             node.overlay = { base = assert(spec.base), decoration = assert(spec.decoration), x = spec.x or 0, y = spec.y or 0 }
             return node
         end,
+        row_range = row_range,
         rows = function(spec)
             local node = box(spec)
             local gap = spec.gap or 0
@@ -493,7 +503,7 @@ end
 -- Retained by the host, never installed in either global environment.
 return function(config)
     if config == 0 then return environment() end
-    if type(config) == "function" then row_geometry = config; return end
+    if type(config) == "function" then geometry = config; return end
     if config == 1 then
         return function(compile, provider)
             local cache, loading = {}, {}

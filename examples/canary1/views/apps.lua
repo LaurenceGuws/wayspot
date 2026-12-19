@@ -58,21 +58,31 @@ return function()
             local results, status = apps.search(query)
             visible_apps = {}
             if results then
-                local capacity = (height - inset - 40 - gap) // (row_height + gap)
                 if app_index > #results then app_index = 1 end
-                if capacity > 0 then
-                    local first = ((app_index - 1) // capacity) * capacity + 1
-                    for i = first, math.min(#results, first + capacity - 1) do
-                        local app = results[i]
-                        rows[#rows + 1] = button.new {
-                            width = content_width, height = row_height, radius = 8,
-                            fill = i == app_index and 0x81e5c4 or 0x252d40,
-                            child = application_label(app, string.gsub(app.name, "%c", " "), content_width,
-                                row_height, i == app_index and 0x182b29 or 0xd3deff),
-                            action = apps.launch(app.id),
-                        }
-                    end
-                    visible_apps = results
+                local list_height = height - inset - 40 - 2 * gap
+                if #results ~= 0 and list_height > 0 then
+                    rows[#rows + 1] = layout.rows {
+                        height = list_height, row_height = row_height, gap = gap,
+                        children = function(slots)
+                            if slots == 0 then return {} end
+                            -- Apps has non-overlapping pages, including a short last page.
+                            local before_page = ((app_index - 1) // slots) * slots
+                            local _, count = layout.row_range(#results - before_page, slots, 1)
+                            local children = {}
+                            for i = before_page + 1, before_page + count do
+                                local app = results[i]
+                                children[#children + 1] = button.new {
+                                    width = content_width, height = row_height, radius = 8,
+                                    fill = i == app_index and 0x81e5c4 or 0x252d40,
+                                    child = application_label(app, string.gsub(app.name, "%c", " "), content_width,
+                                        row_height, i == app_index and 0x182b29 or 0xd3deff),
+                                    action = apps.launch(app.id),
+                                }
+                            end
+                            visible_apps = results
+                            return children
+                        end,
+                    }
                 end
                 if #results == 0 and height >= 85 then
                     rows[#rows + 1] = text.new { height = 30, text = "No matching apps", color = 0xd3deff }

@@ -18,14 +18,17 @@ return function()
     local first, slots, wheel_remainder = 1, 0, 0
 
     local function last_start()
-        return math.max(1, #menu.rows - slots + 1)
+        local _, _, last = layout.row_range(#menu.rows, slots, first)
+        return last
     end
 
     local function reveal_selected()
         if selected and slots > 0 then
             first = math.max(selected - slots + 1, math.min(first, selected))
         end
-        first = math.min(first, last_start())
+        local start, visible = layout.row_range(#menu.rows, slots, first)
+        first = start
+        return visible
     end
     local function action(row)
         if not row or row.separator or not row.enabled then return end
@@ -98,16 +101,14 @@ return function()
             local body_height = height - 2 * inset - header - gap
             local rows
             if menu then
-                slots = math.min(max_rows, (body_height + gap) // (row_height + gap))
-                reveal_selected()
-                local clipped = slots > 0 and #menu.rows > slots
                 local list_width = width - 2 * inset
                 rows = layout.rows {
                     width = list_width, height = body_height, row_height = row_height, gap = gap,
                     children = function(capacity)
+                        slots = math.min(max_rows, capacity)
+                        local count = reveal_selected()
                         local visible = {}
-                        if capacity < 1 then return visible end
-                        for i = first, math.min(#menu.rows, first + slots - 1) do
+                        for i = first, first + count - 1 do
                             local row = menu.rows[i]
                             if row.separator then
                                 visible[#visible + 1] = layout.column { height = row_height, fill = i == selected and 0x344d72 or nil, children = {
@@ -130,7 +131,7 @@ return function()
                         return visible
                     end,
                 }
-                if clipped then
+                if slots > 0 and last_start() > 1 then
                     local thumb = math.max(12, body_height * slots // #menu.rows)
                     local offset = (body_height - thumb) * (first - 1) // (#menu.rows - slots)
                     rows = layout.overlay {
@@ -151,7 +152,7 @@ return function()
             if wheel_remainder * delta < 0 then wheel_remainder = 0 end
             local total = wheel_remainder + delta
             local steps = (total < 0 and -1 or 1) * math.floor(math.abs(total) / units_per_row)
-            local next_first = math.max(1, math.min(last_start(), first + steps))
+            local next_first = layout.row_range(#menu.rows, slots, first + steps)
             wheel_remainder = next_first == first + steps and total - steps * units_per_row or 0
             if next_first == first then return false end
             -- Anchor the highlight to its slot, not to the item passing beneath it.

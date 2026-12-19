@@ -3,6 +3,7 @@ const std = @import("std");
 const Lua = @import("lua_mod");
 const Render = @import("wattle_render");
 const RowLayout = @import("wattle_ui").RowLayout;
+const RowRange = @import("wattle_ui").RowRange;
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
 const TrayFeed = @import("tray/feed.zig").Feed;
@@ -466,6 +467,21 @@ fn rowGeometry(args: [4]i64) ?[3]i64 {
     return .{ @intCast(rows.count()), row.y, row.height };
 }
 
+// The private VM adapter uses Lua's one-based rows. State and policy remain authored.
+fn layoutGeometry(args: [5]i64) ?[3]i64 {
+    switch (args[0]) {
+        0 => return rowGeometry(args[1..5].*),
+        1 => {
+            const total = std.math.cast(usize, args[1]) orelse return null;
+            const slots = std.math.cast(usize, args[2]) orelse return null;
+            const first = std.math.cast(usize, @max(args[3], 1) - 1) orelse return null;
+            const range = RowRange.fit(total, slots, first);
+            return .{ @intCast(range.first + 1), @intCast(range.len), @intCast(range.last_start + 1) };
+        },
+        else => return null,
+    }
+}
+
 /// Private interpreter and bootstrap, owned by one resident.
 pub const Runtime = struct {
     vm: Lua,
@@ -487,7 +503,7 @@ pub const Runtime = struct {
         self.install_imports = try self.vm.retain(try self.vm.call(self.bootstrap, 1, 100_000));
         // zig-audit: acknowledge discard
         // reason: The trusted bootstrap only retains the private geometry function.
-        _ = try self.vm.callWithIntegerFunction(self.bootstrap, 4, 3, rowGeometry);
+        _ = try self.vm.callWithIntegerFunction(self.bootstrap, 5, 3, layoutGeometry);
         self.vm.discardResult();
     }
 
