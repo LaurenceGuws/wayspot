@@ -7,7 +7,8 @@ local history_directory = nil
 
 return {
     notifications = false,
-    tray = false,
+    tray = true,
+    tray_item = "apps",
     clipboard = history_directory and { directory = history_directory } or nil,
     layers = taskbar.layers,
     surfaces = {

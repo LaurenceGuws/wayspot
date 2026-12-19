@@ -2,6 +2,7 @@
 //! The UI host opens on demand; application registration must outlive the picker.
 const std = @import("std");
 const dbus = @import("dbus_c");
+const Indicator = @import("indicator.zig");
 const Stop = @import("../stop.zig");
 
 /// Maximum simultaneously registered status notifier items.
@@ -120,6 +121,8 @@ pub const Watcher = struct {
     connection: ?*dbus.DBusConnection = null,
     state: State = .{},
     observe_items: bool = false,
+    indicator: bool = false,
+    indicator_toggle_pending: bool = false,
     revision: u64 = 0,
     membership: u64 = 0,
     next_item_id: u32 = 1,
@@ -139,6 +142,16 @@ pub const Watcher = struct {
         try ownName(conn, fd_name);
         try subscribeOwnerChanges(conn);
         if (self.observe_items) try subscribeItemChanges(conn);
+        if (self.indicator) {
+            // Use the same admission path as any item, without waiting on ourselves.
+            const call = dbus.dbus_message_new_method_call(kde_name, watcher_path, kde_interface, "RegisterStatusNotifierItem") orelse return error.OutOfMemory;
+            defer dbus.dbus_message_unref(call);
+            dbus.dbus_message_set_no_reply(call, 1);
+            var args: dbus.DBusMessageIter = undefined;
+            dbus.dbus_message_iter_init_append(call, &args);
+            try appendString(&args, Indicator.path);
+            try self.send(call);
+        }
     }
 
     /// Start metadata observations only after a view reads the collection.
@@ -177,6 +190,7 @@ pub const Watcher = struct {
             self.connection = null;
         }
         self.state = .{};
+        self.indicator_toggle_pending = false;
         self.revision +%= 1;
         self.membership +%= 1;
     }
@@ -219,8 +233,17 @@ pub const Watcher = struct {
             self.itemChanged(message);
             return;
         }
-        if (dbus.dbus_message_get_type(message) != dbus.DBUS_MESSAGE_TYPE_METHOD_CALL or
-            dbus.dbus_message_has_path(message, watcher_path) == 0) return;
+        if (dbus.dbus_message_get_type(message) != dbus.DBUS_MESSAGE_TYPE_METHOD_CALL) return;
+        if (self.indicator and dbus.dbus_message_has_path(message, Indicator.path) != 0) {
+            const result = try Indicator.reply(message);
+            if (result.activate) self.indicator_toggle_pending = !self.indicator_toggle_pending;
+            if (result.message) |response| {
+                defer dbus.dbus_message_unref(response);
+                try self.send(response);
+            }
+            return;
+        }
+        if (dbus.dbus_message_has_path(message, watcher_path) == 0) return;
         if (dbus.dbus_message_has_interface(message, properties_interface) != 0) {
             return self.propertyCall(message);
         }
@@ -328,7 +351,7 @@ pub const Watcher = struct {
             self.revision +%= 1;
             self.membership +%= 1;
         }
-        try self.replyEmpty(message);
+        if (dbus.dbus_message_get_no_reply(message) == 0) try self.replyEmpty(message);
         if (item) |value| try self.signalItem("StatusNotifierItemRegistered", value);
     }
 

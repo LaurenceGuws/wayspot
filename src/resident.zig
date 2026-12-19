@@ -8,6 +8,7 @@ const Notification = @import("notifications/root.zig").Service;
 const wallpaper_service = @import("wallpaper/service.zig");
 const Wallpaper = wallpaper_service.Service;
 const Clipboard = @import("clipboard/watch.zig");
+const SurfaceName = @import("surface_name.zig");
 const Watcher = @import("tray/watcher.zig").Watcher;
 const TrayFeed = @import("tray/feed.zig").Feed;
 const LayerSurface = @import("layer_surface.zig");
@@ -45,6 +46,7 @@ pub const Config = struct {
     picker: bool = true,
     notifications: bool = true,
     tray: bool = true,
+    tray_item: ?SurfaceName = null,
     icon_theme: []const u8 = "hicolor",
     wallpaper: ?wallpaper_service.Config = null,
     clipboard: ?Clipboard.Config = null,
@@ -144,6 +146,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.notifications = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "tray")) {
             config.tray = entry.value.boolean() orelse return error.ExpectedBoolean;
+        } else if (std.mem.eql(u8, key, "tray_item")) {
+            config.tray_item = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "icon_theme")) {
             const name = entry.value.string() orelse return error.ExpectedString;
             if (!IconSource.validName(name)) return error.IconThemeInvalid;
@@ -170,6 +174,12 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
         } else return error.UnknownField;
     }
     if (config.layer != null and config.layers != null) return error.ConflictingLayerConfig;
+    if (config.tray_item) |target| {
+        if (!config.tray) return error.TrayItemRequiresTray;
+        for (config.surfaces) |surface| {
+            if (std.mem.eql(u8, target.slice(), surface.name.slice())) break;
+        } else return error.TrayItemRequiresNamedSurface;
+    }
     return config;
 }
 
@@ -279,7 +289,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var wallpaper: ?Wallpaper = if (config.wallpaper) |policy| try Wallpaper.init(init, policy) else null;
     defer if (wallpaper) |*service| service.deinit();
     if (wallpaper) |*service| try service.reserveStandalone(&identity);
-    var tray: ?Watcher = if (config.tray) .{} else null;
+    var tray: ?Watcher = if (config.tray) .{ .indicator = config.tray_item != null } else null;
     defer if (tray) |*service| service.close();
     if (tray) |*service| try service.open();
     var tray_feed: ?TrayFeed = null;
@@ -356,6 +366,13 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 };
             }
         }
+        if (tray) |*service| if (service.indicator_toggle_pending) {
+            service.indicator_toggle_pending = false;
+            if (config.tray_item) |target| {
+                if (layer) |panel| panel.toggleSurface(target, tick) catch |err|
+                    std.log.warn("tray item could not toggle surface: {t}", .{err});
+            }
+        };
         const command = if (control_ready or due(control.deadline, tick)) try control.advance(tick) else null;
         control_ready = false;
         if (command) |action| {
@@ -703,6 +720,28 @@ test "clipboard capture requires explicit private path and validated limits" {
     }
     const invalid: Clipboard.Config = .{ .directory = "/private", .limits = .{ .total_bytes = 1 } };
     try t.expectError(error.InvalidClipboardLimits, invalid.validate());
+}
+
+test "resident tray item is opt-in and targets a configured surface" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const allocator = arena.allocator();
+    try t.expect((try parseLuaConfig(allocator, &vm, "return {}")).tray_item == null);
+    try t.expectError(error.TrayItemRequiresTray, parseLuaConfig(allocator, &vm, "return { tray = false, tray_item = 'apps' }"));
+    try t.expectError(error.TrayItemRequiresNamedSurface, parseLuaConfig(allocator, &vm, "return { tray_item = 'apps' }"));
+    const configured = try parseLuaConfig(allocator, &vm,
+        \\local layer = require("wattle.layer")
+        \\local text = require("wattle.text")
+        \\return { tray_item = "apps", surfaces = { apps = layer.new {
+        \\    width = 120, height = 40,
+        \\    view = function() return text.new { text = "test" } end, on_key = function() end,
+        \\} } }
+    );
+    try t.expectEqualStrings("apps", configured.tray_item.?.slice());
 }
 
 test "resident Lua config copies its service policy out of Lua" {

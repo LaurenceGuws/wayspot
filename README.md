@@ -177,6 +177,10 @@ Left or Back to return. Escape or clicking elsewhere on the bar dismisses
 it. Wattle's current layer popup is non-grabbing, so clicks in other
 clients are not intercepted.
 
+Set `tray_item = "apps"` alongside `tray = true` to publish Wayspot’s own tray icon.
+Left-clicking it toggles the named Lua surface. It uses the same D-Bus registration, icon,
+and activation path as other apps. Omit the setting to leave the tray item off.
+
 Wayspot does not embed the bar, app picker, or clipboard layout.
 The canary includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:
