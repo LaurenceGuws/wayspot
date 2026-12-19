@@ -1499,13 +1499,6 @@ fn ellipsize(painter: *ui.Painter, text: []const u8, available: f32, out: []u8) 
     return out[0 .. end + ellipsis.len];
 }
 
-fn textLineTop(height: f32, line_height: f32, scale: u32) f32 {
-    const centered = @max(0, (height - line_height) / 2);
-    // At 1x the glyph mask is already rasterized for the destination grid.
-    // Don't turn a one-pixel stroke into two soft rows just to split an odd pixel of leading.
-    return if (scale == 120) @floor(centered) else centered;
-}
-
 fn paint(self: *Panel, frame: Window.Frame) !void {
     if (self.scale != frame.scale) {
         self.resetPainters();
@@ -1587,20 +1580,12 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
                 .center => @max(legacy_inset, (width - try painter.width(label)) / 2),
                 .right => @max(legacy_inset, width - try painter.width(label) - legacy_inset),
             };
-            const y = textLineTop(height, painter.lineHeight(), frame.scale);
-            try painter.draw(inner, label, rgb(node.color), x, y);
+            const y = @max(0, (height - painter.lineHeight()) / 2);
+            try painter.drawPixelAligned(inner, label, rgb(node.color), x, y);
         }
         self.staged.add(rect, node.action);
     }
     try pass.end();
-}
-
-test "1x text leading stays on whole pixels without changing the fractional path" {
-    const t = std.testing;
-    try t.expectEqual(@as(f32, 0), textLineTop(21, 20, 120));
-    try t.expectEqual(@as(f32, 1), textLineTop(22, 20, 120));
-    try t.expectEqual(@as(f32, 0), textLineTop(18, 20, 120));
-    try t.expectEqual(@as(f32, 0.5), textLineTop(21, 20, 180));
 }
 
 test "painted task targets include only their actual logical geometry" {
