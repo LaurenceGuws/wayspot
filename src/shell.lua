@@ -122,6 +122,10 @@ local modules = {
             tray_allowed = true
             return { kind = "tray_menu", id = id }
         end,
+        navigate_menu = function(item, generation, row)
+            tray_allowed = true
+            return { kind = "tray_navigate", id = item, generation = generation, row = row }
+        end,
         invoke_menu = function(item, generation, row)
             tray_allowed = true
             return { kind = "tray_invoke", id = item, generation = generation, row = row }
@@ -262,7 +266,7 @@ local modules = {
         new = function(spec)
             assert(spec.action, "button requires an action")
             local node = box(spec)
-            node.child = spec.child
+            node.child, node.secondary = spec.child, spec.secondary
             return node
         end,
     },
@@ -300,7 +304,7 @@ end
 
 local function action_available(action)
     if not action then return true end
-    if action.kind == "tray_activate" or action.kind == "tray_menu" or action.kind == "tray_invoke" then return tray_allowed end
+    if action.kind == "tray_activate" or action.kind == "tray_menu" or action.kind == "tray_invoke" or action.kind == "tray_navigate" then return tray_allowed end
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
     if action.kind == "clipboard_restore" or action.kind == "clipboard_pin"
@@ -348,7 +352,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         assert(inner_w > 0 and inner_h > 0, "padding consumes the node")
     end
     if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image or node.search_field then
-        assert(action_available(node.action), "action must come from a Wayspot module")
+        assert(action_available(node.action) and action_available(node.secondary), "action must come from a Wayspot module")
         assert(not node.image or needs_tray, "tray image source must come from the live tray")
         assert(not node.app_image or app_image_allowed, "application image source must come from the catalogue")
         assert(not node.clipboard_image or node.clipboard_image == clipboard_image_allowed, "clipboard image source must come from the selected preview")
@@ -356,7 +360,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset,
             text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, color = color,
-            hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
+            hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }
     end
     if node.child then

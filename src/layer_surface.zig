@@ -37,7 +37,16 @@ fn same(a: []const u8, b: []const u8) bool {
 
 const EditableLineCache = ui.field_line.Cache(Shell.text_capacity);
 const FieldHit = struct { revision: u64, origin: f32, font: Shell.Font, scale: u32 };
-const Hit = struct { bounds: render.Rect, target: Shell.Action, field: ?FieldHit = null };
+const Hit = struct {
+    bounds: render.Rect,
+    target: Shell.Action,
+    field: ?FieldHit = null,
+    secondary_menu: ?u32 = null,
+
+    fn trayMenu(hit: Hit) ?u32 {
+        return hit.secondary_menu orelse if (hit.target == .tray_menu) hit.target.tray_menu else null;
+    }
+};
 fn hitContains(b: render.Rect, x: f64, y: f64) bool {
     return x >= @as(f64, @floatFromInt(b.x)) and x < @as(f64, @floatFromInt(@as(i64, b.x) + b.width)) and
         y >= @as(f64, @floatFromInt(b.y)) and y < @as(f64, @floatFromInt(@as(i64, b.y) + b.height));
@@ -110,6 +119,7 @@ const Panel = struct {
     painted: Hits = .{},
     pressed: ?Hit = null,
     right_pressed: bool = false,
+    secondary_pressed: ?Hit = null,
     clipboard: ?struct {
         page: ClipboardList.Page = .{},
         status: Shell.ClipboardView.Status = .loading,
@@ -332,7 +342,11 @@ const Panel = struct {
 const Popup = struct {
     parent: *Panel,
     panel: Panel,
+    tray_item: ?u32 = null,
+    anchor: render.Rect,
 };
+
+const TrayPopupIntent = struct { surface: u64, item: u32 };
 
 const Launcher = struct {
     output: Window.OutputId,
@@ -364,6 +378,7 @@ display: *Window.Display = undefined,
 renderer: *render.Renderer,
 panels: [Shell.max_layers]?Panel = @splat(null),
 popup: ?Popup = null,
+next_tray_popup: ?TrayPopupIntent = null,
 mounted: bool = false,
 notifications: ?*const Notification = null,
 notification_count: ?u8 = null,
@@ -688,6 +703,7 @@ fn closePopup(self: *Self) void {
         const parent = live.parent;
         self.display.input.cancelActiveRepeat();
         self.closeClipboardRequest();
+        if (live.tray_item) |item| if (self.tray_feed) |feed| feed.dismissMenu(item);
         live.panel.close();
         self.popup = null;
         parent.popup_visible = false;
@@ -1405,6 +1421,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         };
     };
     try self.turnPopup(now);
+    self.openNextTrayPopup(now);
     try self.turnOverlay(now);
     if (self.activeTransient() == null) if (self.paste) |*paste| paste.cancel();
     // Input may change the query without invalidating the surface. Launch
@@ -1446,6 +1463,12 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             const feed = self.tray_feed orelse return;
             const watcher = self.tray_watcher orelse return;
             feed.openMenu(watcher, id) catch |err| std.log.info("tray menu not opened: {t}", .{err});
+        },
+        .tray_navigate => |target| {
+            const feed = self.tray_feed orelse return;
+            const watcher = self.tray_watcher orelse return;
+            feed.navigateMenu(watcher, target.item, target.generation, target.row) catch |err|
+                std.log.info("tray menu level unchanged: {t}", .{err});
         },
         .tray_invoke => |target| {
             const feed = self.tray_feed orelse return;
@@ -1523,18 +1546,16 @@ pub fn togglePopup(self: *Self, now: u64) !void {
     if (self.popup == null) return error.PopupKeyboardBusy;
 }
 
-fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
-    if (self.popup != null or self.overlay != null or parent.keyboard != .idle) return;
-    const spec = parent.config.popup orelse return;
+fn popupPlacement(edge: @FieldType(Shell.Layer, "edge"), anchor: render.Rect, tray: bool) Window.PopupPlacement {
     var placement: Window.PopupPlacement = .{ .x = anchor.x, .y = anchor.y, .width = anchor.width, .height = anchor.height };
-    switch (parent.config.edge) {
+    switch (edge) {
         .bottom => {
-            placement.anchor = .top_left;
-            placement.gravity = .top_right;
+            placement.anchor = if (tray) .top_right else .top_left;
+            placement.gravity = if (tray) .top_left else .top_right;
         },
         .top => {
-            placement.anchor = .bottom_left;
-            placement.gravity = .bottom_right;
+            placement.anchor = if (tray) .bottom_right else .bottom_left;
+            placement.gravity = if (tray) .bottom_left else .bottom_right;
         },
         .left => {
             placement.anchor = .top_right;
@@ -1545,6 +1566,17 @@ fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
             placement.gravity = .bottom_left;
         },
     }
+    return placement;
+}
+
+fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
+    try self.openAnchoredPopup(parent, anchor, null, now);
+}
+
+fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item: ?u32, now: u64) !void {
+    if (self.popup != null or self.overlay != null or parent.keyboard != .idle) return;
+    const spec = parent.config.popup orelse return;
+    const placement = popupPlacement(parent.config.edge, anchor, tray_item != null);
     const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer_popup = .{
         .parent = parent.surface,
         .placement = placement,
@@ -1558,7 +1590,7 @@ fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
         try surface.destroy();
         return;
     }
-    self.popup = .{ .parent = parent, .panel = .{
+    self.popup = .{ .parent = parent, .tray_item = tray_item, .anchor = anchor, .panel = .{
         .allocator = self.allocator,
         .config = .{ .width = spec.width, .height = spec.height, .view = spec.view, .on_key = spec.on_key, .key_repeat = spec.key_repeat },
         .output_len = parent.output_len,
@@ -1572,6 +1604,43 @@ fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
     parent.refresh(self.vm);
 }
 
+fn paintedTrayAnchor(parent: *const Panel, item: u32) ?render.Rect {
+    for (parent.painted.items[0..parent.painted.count]) |hit| {
+        if (hit.trayMenu() == item) return hit.bounds;
+    }
+    return null;
+}
+
+fn chooseTrayPopup(self: *Self, parent: *Panel, item: u32, now: u64) !void {
+    if (self.popup) |*live| {
+        if (live.tray_item == null) return;
+        if (live.parent != parent or live.tray_item != item)
+            self.next_tray_popup = .{ .surface = parent.surface.surface.stamp, .item = item };
+        try self.leaveKeyboard(live.parent, null, now);
+        return;
+    }
+    if (self.overlay != null or parent.keyboard != .idle) return;
+    const anchor = paintedTrayAnchor(parent, item) orelse return;
+    const feed = self.tray_feed orelse return;
+    const watcher = self.tray_watcher orelse return;
+    try feed.openMenu(watcher, item);
+    errdefer feed.dismissMenu(item);
+    if (feed.menuItem() != item) return;
+    try self.openAnchoredPopup(parent, anchor, item, now);
+    if (self.popup == null) feed.dismissMenu(item);
+}
+
+fn openNextTrayPopup(self: *Self, now: u64) void {
+    if (self.popup != null or self.overlay != null) return;
+    const pending = self.next_tray_popup orelse return;
+    self.next_tray_popup = null;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.surface.surface.stamp != pending.surface) continue;
+        self.chooseTrayPopup(panel, pending.item, now) catch |err| std.log.info("tray menu not opened: {t}", .{err});
+        return;
+    };
+}
+
 fn turnPopup(self: *Self, now: u64) !void {
     const live = if (self.popup) |*value| value else return;
     const parent = live.parent;
@@ -1582,6 +1651,25 @@ fn turnPopup(self: *Self, now: u64) !void {
         parent.after_leave = null;
         try self.leaveKeyboard(parent, null, now);
         return;
+    }
+    if (live.tray_item) |item| {
+        const anchor = paintedTrayAnchor(parent, item);
+        const active = if (self.tray_feed) |feed| feed.menuItem() else null;
+        if (active != item or anchor == null) {
+            self.closePopup();
+            parent.after_leave = null;
+            try self.leaveKeyboard(parent, null, now);
+            return;
+        }
+        if (!std.meta.eql(anchor.?, live.anchor) and surface.presents != 0) {
+            surface.repositionPopup(.{ .width = panel.config.width, .height = panel.config.height }, popupPlacement(parent.config.edge, anchor.?, true)) catch |err| {
+                std.log.info("tray menu anchor retired: {t}", .{err});
+                self.closePopup();
+                try self.leaveKeyboard(parent, null, now);
+                return;
+            };
+            live.anchor = anchor.?;
+        }
     }
     if (surface.logical) |extent| {
         if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
@@ -1598,6 +1686,20 @@ fn turnPopup(self: *Self, now: u64) !void {
             .pointer_leave => {
                 panel.pressed = null;
                 panel.movePointer(null);
+            },
+            .axis => |axis| {
+                if (live.tray_item == null or parent.keyboard != .focused or axis.axis != .vertical_scroll) continue;
+                const delta = axis.value.toDouble();
+                if (delta == 0) continue;
+                const handler = panel.config.on_key orelse continue;
+                const effect = Shell.onKey(self.vm, handler, .{ .name = if (delta < 0) "Up" else "Down", .pressed = true }) catch |err| {
+                    std.log.info("tray menu wheel ignored: {t}", .{err});
+                    continue;
+                };
+                if (effect == .redraw) {
+                    parent.keyboard_deadline = now + 15_000;
+                    self.refreshPopup();
+                }
             },
             .button => |button| {
                 if (button.code != 272 or parent.keyboard != .focused or clipboardBusy(panel)) continue;
@@ -1619,7 +1721,10 @@ fn turnPopup(self: *Self, now: u64) !void {
                     self.placeDraftCaret(panel, parent, hit.?, button.at.x.toDouble(), now);
                     continue;
                 }
-                if (!self.activateClipboard(panel, parent, target, now, now))
+                if (target == .tray_navigate) {
+                    self.sendAction(panel, target, now);
+                    parent.keyboard_deadline = now + 15_000;
+                } else if (!self.activateClipboard(panel, parent, target, now, now))
                     try self.leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
             },
             else => {},
@@ -1875,6 +1980,10 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     .activate => |target| {
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
                         if (view.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
+                            if (target == .tray_navigate) {
+                                self.sendAction(view, target, now);
+                                continue;
+                            }
                             if (!self.activateClipboard(view, panel, target, now, now))
                                 try self.leaveKeyboard(panel, target, now);
                         } else if (target == .app_launch or target == .clipboard_restore) {
@@ -1889,10 +1998,23 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             .pointer_leave => {
                 panel.pressed = null;
                 panel.right_pressed = false;
+                panel.secondary_pressed = null;
                 panel.movePointer(null);
             },
             .button => |button| {
-                if (button.code == 273 and panel.config.on_key != null) {
+                if (button.code == 273 and (panel.config.on_key != null or panel.config.popup != null)) {
+                    const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                    if (button.pressed) {
+                        panel.secondary_pressed = if (hit) |target| if (target.trayMenu() != null) target else null else null;
+                        if (panel.secondary_pressed != null) continue;
+                    } else if (panel.secondary_pressed) |prior| {
+                        panel.secondary_pressed = null;
+                        if (hit != null and std.meta.eql(prior, hit.?)) {
+                            self.chooseTrayPopup(panel, prior.trayMenu().?, now) catch |err|
+                                std.log.info("tray menu not opened: {t}", .{err});
+                        }
+                        continue;
+                    }
                     const inside = if (panel.extent) |extent| hitContains(
                         .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height },
                         button.at.x.toDouble(),
@@ -1917,12 +2039,21 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 }
                 const pressed = panel.pressed;
                 panel.pressed = null;
+                if (self.popup) |*live| if (live.tray_item != null) {
+                    if (hit == null or hit.?.target != .tray_menu or !std.meta.eql(hit, pressed)) {
+                        try self.leaveKeyboard(live.parent, null, now);
+                        continue;
+                    }
+                };
                 if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target)) continue;
                 if (clipboardBusy(panel)) continue;
                 if (self.popupPanel(panel)) |child| if (clipboardBusy(child)) continue;
-                if (target == .surface_toggle) {
+                if (target == .tray_menu and panel.config.popup != null) {
+                    self.chooseTrayPopup(panel, target.tray_menu, now) catch |err|
+                        std.log.info("tray menu not opened: {t}", .{err});
+                } else if (target == .surface_toggle) {
                     self.toggleInvocation(.{
                         .name = target.surface_toggle.name,
                         .launcher = self.fromLauncher(panel, hit.?),
@@ -2214,7 +2345,7 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             };
             try painter.drawPixelAligned(inner, label, rgb(node.color), x, y);
         }
-        self.staged.add(rect, node.action);
+        if (node.action) |intent| self.staged.append(.{ .bounds = rect, .target = intent, .secondary_menu = node.secondary_menu });
     }
     try pass.end();
 }

@@ -10,6 +10,9 @@ local windows = require("snowman.windows")
 local focus = require("snowman.focus")
 local notifications = require("wayspot.notifications")
 local tray = require("wayspot.tray")
+local popup = require("wattle.popup")
+local image = require("wattle.image")
+local tray_menu = require("views.tray_menu")
 local application_label = require("views.app_label")
 
 local previous_key, next_key = "Left", "Right"
@@ -23,6 +26,7 @@ local function taskbar(output)
         output = output.name,
         edge = "bottom", width = "fill", height = bar_height, margin = 8, reserve = true,
         key_repeat = "navigation",
+        popup = tray_menu(),
         on_key = function(key)
             if key.control or key.alt or key.logo then return end
             if not key.pressed then
@@ -42,18 +46,37 @@ local function taskbar(output)
         view = function()
             local width, height = layer.size()
             local gap, padding = 6, 8
+            if width <= 2 * padding or height < 2 then return text.new { fill = 0x121623 } end
             local children, used = {}, 0
             local inset = math.min(8, math.max(0, (height - 23) // 2))
             local content_height = math.max(1, height - 1 - 2 * inset)
+            local tray_icons = {}
+            local items = tray.items()
+            local icon_width = 38
+            local inner_width = width - 2 * padding
+            local limit = math.max(0, (inner_width - math.min(inner_width, 104)) // (icon_width + gap))
+            for i = 1, math.min(limit, #(items or {})) do
+                local item = items[i]
+                local icon_height = math.min(22, content_height)
+                local icon = item.icon and image.new { source = item.icon, width = 22, height = icon_height }
+                    or text.new { width = 22, height = icon_height, text = "•" }
+                local menu_action = item.can_menu and tray.open_menu(item.id) or nil
+                local action = item.can_activate and tray.activate(item.id) or menu_action
+                tray_icons[#tray_icons + 1] = action and button.new {
+                    width = icon_width, radius = 9, fill = 0x252d40, hover = 0x40516a,
+                    child = icon, action = action, secondary = menu_action,
+                } or layout.row { width = icon_width, fill = 0x252d40, children = { icon } }
+            end
+            local left_width = inner_width - #tray_icons * (icon_width + gap)
             local function add(node)
                 local space = #children > 0 and gap or 0
-                if used + space + node.width > width - 2 * padding then return false end
+                if used + space + node.width > left_width then return false end
                 children[#children + 1] = node
                 used = used + space + node.width
                 return true
             end
 
-            local focused = keyboard.focused()
+            local focused = keyboard.focused() and not popup.visible()
             if focused then
                 add(text.new {
                     width = 168, radius = 14, corner_style = "continuous",
@@ -73,7 +96,7 @@ local function taskbar(output)
             end
 
             local workspace_list, workspace_status = workspaces.list()
-            local workspace_room = width - 2 * padding - used + (#children == 0 and gap or 0)
+            local workspace_room = left_width - used + (#children == 0 and gap or 0)
             visible_workspaces = {}
             local selected_present, initial
             if not focused then selected = nil end
@@ -117,65 +140,26 @@ local function taskbar(output)
                 })
             end
 
-            local items, tray_status = tray.items()
-            local menu = tray.menu()
-            if tray_status == "unavailable" then
-                add(text.new { width = 68, radius = 8, fill = 0x232d3f, text = "Tray —" })
+            local window_list = windows.list()
+            for i = 1, math.min(3, #(window_list or {})) do
+                local window = window_list[i]
+                local chip_width = 130
+                if not add(button.new {
+                    width = chip_width, radius = 8,
+                    fill = window.active and 0xadc7fa or 0x252d40,
+                    child = application_label(window, window.title, chip_width, content_height,
+                        window.active and 0x18233b or 0xd3deff),
+                    action = focus.window(window.id),
+                }) then break end
             end
-            if menu then
-                add(button.new {
-                    width = 75, radius = 8, fill = 0x31537a, text = "Menu ×",
-                    action = tray.open_menu(menu.item),
-                })
-                for _, row in ipairs(menu.rows) do
-                    local prefix = row.checked == nil and "" or row.checked and "✓ " or "○ "
-                    local label = prefix .. string.gsub(row.label, "%c", " ")
-                    local chip = row.separator and text.new { width = 2, fill = 0x35415d }
-                        or row.enabled and not row.submenu and button.new {
-                            width = 112, radius = 8, fill = 0x252d40, text = label,
-                            action = tray.invoke_menu(menu.item, menu.generation, row.id),
-                        }
-                        or text.new { width = 112, radius = 8, fill = 0x252d40, color = 0x8b98ac, text = label }
-                    if not add(chip) then break end
-                end
-            else
-                for _, item in ipairs(items or {}) do
-                    local icon_height = math.min(22, content_height)
-                    local icon = item.icon and image.new { source = item.icon, width = 22, height = icon_height }
-                        or text.new { width = 22, height = icon_height, text = "•" }
-                    local action = item.can_activate and tray.activate(item.id)
-                        or item.can_menu and tray.open_menu(item.id)
-                    local chip = action and button.new {
-                        width = 38, radius = 9, fill = 0x252d40, hover = 0x40516a, child = icon, action = action,
-                    } or layout.row { width = 38, fill = 0x252d40, children = { icon } }
-                    if not add(chip) then break end
-                    if item.can_activate and item.can_menu then
-                        if not add(button.new {
-                            width = 24, radius = 8, fill = 0x252d40, text = "…",
-                            action = tray.open_menu(item.id),
-                        }) then break end
-                    end
-                end
-
-                local window_list = windows.list()
-                for i = 1, math.min(3, #(window_list or {})) do
-                    local window = window_list[i]
-                    local chip_width = 130
-                    if used + gap + chip_width > width - 2 * padding then break end
-                    add(button.new {
-                        width = chip_width, radius = 8,
-                        fill = window.active and 0xadc7fa or 0x252d40,
-                        child = application_label(window, window.title, chip_width, content_height,
-                            window.active and 0x18233b or 0xd3deff),
-                        action = focus.window(window.id),
-                    })
-                end
+            local groups = { layout.row { width = left_width, gap = gap, children = children } }
+            if #tray_icons > 0 then
+                local tray_width = #tray_icons * icon_width + (#tray_icons - 1) * gap
+                groups[2] = layout.row { width = tray_width, gap = gap, children = tray_icons }
             end
-
-            if width <= 2 * padding or height < 2 then return text.new { fill = 0x121623 } end
             local content = {}
             if inset > 0 then content[1] = layout.row { height = inset, children = {} } end
-            content[#content + 1] = layout.row { height = content_height, gap = gap, children = children }
+            content[#content + 1] = layout.row { height = content_height, gap = gap, children = groups }
             return layout.column {
                 fill = 0x121623,
                 children = {

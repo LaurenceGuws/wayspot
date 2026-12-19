@@ -165,6 +165,14 @@ and oversized entries aren’t editable. Search and image previews are not enabl
 
 ## Canaries exercise capabilities, not built-in views
 
+Set `tray = true` in the profile to show StatusNotifierItem icons at the
+right edge. Left-click activates the item (or opens its menu when the
+item only exposes a menu). Right-click opens the menu above the icon.
+Use the wheel or Up/Down to move, Right/Enter to open a submenu, and
+Left or Back to return. Escape or clicking elsewhere on the bar dismisses
+it. Wattle's current layer popup is non-grabbing, so clicks in other
+clients are not intercepted.
+
 Wayspot does not embed the bar, app picker, or clipboard layout.
 The canary includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:

@@ -29,10 +29,14 @@ const MenuTarget = struct {
     }
 };
 
+const max_depth = 8;
+
 const OpenMenu = struct {
     target: MenuTarget,
     watch: ?dbus_menu.Watch = null,
     snapshot: ?MenuSnapshot = null,
+    parents: [max_depth]i32 = @splat(0),
+    depth: usize = 0,
 };
 
 const MenuJob = struct {
@@ -40,7 +44,8 @@ const MenuJob = struct {
     generation: u64,
     operation: union(enum) {
         open,
-        refresh,
+        refresh: i32,
+        navigate: struct { layout: dbus_menu.Menu, parent: i32, depth: usize },
         click: struct { layout: dbus_menu.Menu, id: i32 },
     },
 };
@@ -183,10 +188,20 @@ pub const Feed = struct {
         return if (open.snapshot) |*snapshot| snapshot else null;
     }
 
-    /// Poll the selected application's exact signals while its inline menu is open.
+    /// Poll the selected application's exact signals while its menu is open.
     pub fn menuFd(self: *const Feed) i32 {
         const open = if (self.open_menu) |*value| value else return -1;
         return if (open.watch) |watch| watch.fd else -1;
+    }
+
+    /// Identify the active registration even before its first layout arrives.
+    pub fn menuItem(self: *const Feed) ?u32 {
+        return if (self.open_menu) |open| open.target.item.id else null;
+    }
+
+    /// Retire this exact menu when its visual owner disappears.
+    pub fn dismissMenu(self: *Feed, item: u32) void {
+        if (self.menuItem() == item) self.closeMenu();
     }
 
     /// Toggle a top-level menu by exact current tray registration.
@@ -218,7 +233,7 @@ pub const Feed = struct {
         const open = if (self.open_menu) |*value| value else return error.TrayMenuUnavailable;
         if (!open.target.registered(service) or !self.menuPathMatches(&open.target)) return error.TrayMenuStale;
         const visible = if (open.snapshot) |*value| value else return error.TrayMenuStale;
-        if (visible.item_id != item_id or visible.generation != generation) return error.TrayMenuStale;
+        if (visible.item_id != item_id or visible.generation != generation or generation != self.menu_generation) return error.TrayMenuStale;
         if (!admittedRow(&visible.layout, row_id)) return error.TrayMenuSelectionInvalid;
         if (self.worker != null) return error.TrayMenuBusy;
         const job: MenuJob = .{
@@ -228,6 +243,40 @@ pub const Feed = struct {
         };
         try self.startMenuJob(job);
         self.closeMenu();
+    }
+
+    /// Change level inside the existing popup without emitting a clicked event.
+    /// The worker rechecks the painted layout before querying the new parent.
+    pub fn navigateMenu(self: *Feed, service: *const watcher.Watcher, item: u32, generation: u64, row_id: i32) !void {
+        self.observeMenu();
+        if (!self.current or self.seen_revision != service.revision or self.worker != null) return error.TrayMenuStale;
+        const open = if (self.open_menu) |*value| value else return error.TrayMenuUnavailable;
+        if (!open.target.registered(service) or !self.menuPathMatches(&open.target)) return error.TrayMenuStale;
+        const shown = if (open.snapshot) |*value| value else return error.TrayMenuStale;
+        if (shown.item_id != item or shown.generation != generation) return error.TrayMenuStale;
+        var depth = open.depth;
+        const parent = if (row_id == -1) back: {
+            if (depth == 0) return error.TrayMenuSelectionInvalid;
+            depth -= 1;
+            break :back open.parents[depth];
+        } else child: {
+            if (row_id <= 0 or depth + 1 >= max_depth or std.mem.indexOfScalar(i32, open.parents[0 .. depth + 1], row_id) != null)
+                return error.TrayMenuSelectionInvalid;
+            for (shown.layout.rows[0..shown.layout.count]) |row| {
+                if (row.id != row_id or !row.enabled or !row.visible or row.separator or !row.submenu) continue;
+                depth += 1;
+                break :child row_id;
+            }
+            return error.TrayMenuSelectionInvalid;
+        };
+        if (self.menu_generation == std.math.maxInt(i64)) return error.TrayMenuGenerationExhausted;
+        const next = self.menu_generation + 1;
+        try self.startMenuJob(.{ .target = open.target, .generation = next, .operation = .{
+            .navigate = .{ .layout = shown.layout, .parent = parent, .depth = depth },
+        } });
+        self.menu_generation = next;
+        // Keep the old page painted until the replacement is ready. It is
+        // already inert: the worker is active and the generation advanced.
     }
 
     fn admittedRow(layout: *const dbus_menu.Menu, id: i32) bool {
@@ -281,7 +330,7 @@ pub const Feed = struct {
         self.startMenuJob(.{
             .target = open.target,
             .generation = self.menu_generation,
-            .operation = if (open.watch == null) .open else .refresh,
+            .operation = if (open.watch == null) .open else .{ .refresh = open.parents[open.depth] },
         }) catch |err| {
             self.closeMenu();
             std.log.warn("tray menu worker unavailable: {t}", .{err});
@@ -308,9 +357,19 @@ pub const Feed = struct {
             return;
         }
         const result = if (self.menu_result) |*value| value else {
-            self.closeMenu();
+            if (job.operation == .navigate) {
+                // A vanished or empty submenu is not permission to act on
+                // the old rows. Reload the previously active level.
+                open.snapshot = null;
+                self.revision +%= 1;
+            } else self.closeMenu();
             return;
         };
+        if (job.operation == .navigate) {
+            const next = job.operation.navigate;
+            open.depth = next.depth;
+            open.parents[next.depth] = next.parent;
+        }
         if (result.watch) |watch| {
             open.watch = watch;
             result.watch = null;
@@ -334,14 +393,20 @@ pub const Feed = struct {
                 transferred = true;
                 return .{ .watch = watch, .layout = layout };
             },
-            .refresh => {
-                const layout = try dbus_menu.refresh(name, path, 0) orelse return null;
+            .refresh => |parent| {
+                const layout = try dbus_menu.refresh(name, path, parent) orelse return null;
+                return .{ .layout = layout };
+            },
+            .navigate => |request| {
+                const prior = try dbus_menu.refresh(name, path, request.layout.parent) orelse return error.TrayMenuStale;
+                if (!prior.same(&request.layout)) return error.TrayMenuStale;
+                const layout = try dbus_menu.fetch(name, path, request.parent) orelse return null;
                 return .{ .layout = layout };
             },
             .click => |request| {
                 // Re-read the live layout before sending the event, refusing stale
                 // IDs or properties. Only the registration's unique owner can receive it.
-                const layout = try dbus_menu.refresh(name, path, 0) orelse return error.TrayMenuStale;
+                const layout = try dbus_menu.refresh(name, path, request.layout.parent) orelse return error.TrayMenuStale;
                 if (!layout.same(&request.layout)) return error.TrayMenuStale;
                 try dbus_menu.click(name, path, request.id);
                 return null;
@@ -396,6 +461,7 @@ test "top-level menu action admits exactly a live enabled leaf from its generati
         .target = .{ .item = item, .path = collection.snapshot.entries[0].menu_path, .path_len = 2 },
         .snapshot = .{ .item_id = item.id, .generation = 7, .layout = layout },
     };
+    collection.menu_generation = 7;
     try std.testing.expect(Feed.admittedRow(&layout, 1));
     try std.testing.expectError(error.TrayMenuStale, collection.invokeMenu(&service, item.id, 6, 1));
     try std.testing.expectError(error.TrayMenuStale, collection.invokeMenu(&service, item.id + 1, 7, 1));

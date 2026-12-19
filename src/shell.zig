@@ -204,6 +204,7 @@ pub const Action = union(enum) {
     tray_activate: u32,
     tray_menu: u32,
     tray_invoke: MenuTarget,
+    tray_navigate: MenuTarget,
     notification_dismiss: u64,
     app_launch: AppId,
     keyboard_capture: Capture,
@@ -246,6 +247,7 @@ pub const Node = struct {
     bytes: [text_capacity]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
+    secondary_menu: ?u32 = null,
     image: ?union(enum) { tray: u32, app: u32, clipboard: u64 } = null,
 };
 
@@ -357,6 +359,10 @@ pub const Frame = struct {
                     node.text_align = std.meta.stringToEnum(@FieldType(Node, "text_align"), alignment) orelse return error.TextAlignment;
                 } else if (eq(key, "action")) {
                     node.action = try action(entry.value);
+                } else if (eq(key, "secondary")) {
+                    const secondary = try action(entry.value);
+                    if (secondary != .tray_menu) return error.ViewAction;
+                    node.secondary_menu = secondary.tray_menu;
                 } else if (eq(key, "image")) {
                     if (node.image != null) return error.MultipleImageSources;
                     node.image = .{ .tray = try number(entry.value, std.math.maxInt(u32)) };
@@ -386,6 +392,15 @@ pub const Frame = struct {
                 return error.NodeOutOfBounds;
             if (node.padding) |pad| {
                 if (pad[1] + pad[3] >= node.width or pad[0] + pad[2] >= node.height) return error.ViewPadding;
+            }
+            if (node.secondary_menu) |item| {
+                const primary = node.action orelse return error.ViewAction;
+                const same_item = switch (primary) {
+                    .tray_activate => |id| id == item,
+                    .tray_menu => |id| id == item,
+                    else => false,
+                };
+                if (!same_item) return error.ViewAction;
             }
             if (search_field) {
                 if (frame.search_field or node.action != null or node.image != null) return error.ViewAction;
@@ -685,8 +700,8 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try out.writeByte('}');
     }
     if (state.tray_feed) |feed| if (feed.menu()) |menu| {
-        try out.print(",tray_menu={{item={d},generation={d},rows={{", .{ menu.item_id, menu.generation });
-        for (menu.layout.rows[0..@min(menu.layout.count, 24)]) |*row| {
+        try out.print(",tray_menu={{item={d},generation={d},parent={d},rows={{", .{ menu.item_id, menu.generation, menu.layout.parent });
+        for (menu.layout.rows[0..menu.layout.count]) |*row| {
             try out.print("{{id={d},enabled={},separator={},submenu={},label=", .{ row.id, row.enabled, row.separator, row.submenu });
             try literal(&out, row.text());
             if (row.checked) |checked| try out.print(",checked={}", .{checked});
@@ -819,7 +834,7 @@ fn appId(value: Lua.Value) !AppId {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -865,11 +880,14 @@ fn action(value: Lua.Value) !Action {
         .window => .{ .focus = .{ .kind = .window, .id = target } },
         .tray_activate => .{ .tray_activate = std.math.cast(u32, target) orelse return error.ViewAction },
         .tray_menu => .{ .tray_menu = std.math.cast(u32, target) orelse return error.ViewAction },
-        .tray_invoke => .{ .tray_invoke = .{
-            .item = std.math.cast(u32, target) orelse return error.ViewAction,
-            .generation = generation orelse return error.ViewAction,
-            .row = row orelse return error.ViewAction,
-        } },
+        .tray_invoke, .tray_navigate => blk: {
+            const selection: MenuTarget = .{
+                .item = std.math.cast(u32, target) orelse return error.ViewAction,
+                .generation = generation orelse return error.ViewAction,
+                .row = row orelse return error.ViewAction,
+            };
+            break :blk if (tag == .tray_invoke) .{ .tray_invoke = selection } else .{ .tray_navigate = selection };
+        },
         .notification_dismiss => .{ .notification_dismiss = target },
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
