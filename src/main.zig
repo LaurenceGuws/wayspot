@@ -71,7 +71,7 @@ const command_tree: G.Command = .{
             .{ .name = "ROOT", .description = "Wallpaper directory" },
         }, .children = &.{.{ .name = "rotate", .description = "Request wallpaper rotation", .action = .rotate, .delimiter = .forbidden }} },
         .{ .name = "tray", .description = "Run the status notifier watcher", .action = .tray, .delimiter = .forbidden },
-        .{ .name = "resident", .description = "Run the unified desktop resident", .action = .resident, .literal_arguments = true, .arguments = &.{
+        .{ .name = "resident", .description = "Run the unified desktop resident", .action = .resident, .help_standalone = true, .arguments = &.{
             .{ .name = "CONFIG", .description = "Override the default Lua config in the XDG config directory", .min = 0 },
         }, .children = &.{
             .{ .name = "status", .description = "Query the resident status", .action = .status, .delimiter = .forbidden },
@@ -575,17 +575,23 @@ test "grammar preserves capability routing and literal argument boundaries" {
         .{ .argv = &.{ "resident", "reload" }, .action = .reload },
         .{ .argv = &.{ "popup", "toggle" }, .action = .popup_toggle },
         .{ .argv = &.{ "surface", "toggle", "apps" }, .action = .surface_toggle },
-        .{ .argv = &.{ "resident", "-config" }, .action = .resident },
+        .{ .argv = &.{ "resident", "--", "-config" }, .action = .resident },
+        .{ .argv = &.{ "resident", "--", "--help" }, .action = .resident },
         .{ .argv = &.{ "clipboard", "watch", "/private", "{}" }, .action = .clipboard_watch },
         .{ .argv = &.{ "completion", "bash" }, .action = .completion },
         .{ .argv = &.{ "completion", "pwsh" }, .action = .completion },
     }) |case| try std.testing.expectEqual(case.action, admit(case.argv, &scratch).invoke.action);
     for ([_][]const []const u8{
-        &.{"wallpaper"},          &.{ "resident", "one", "extra" },    &.{"clipboard"},            &.{"completion"},
-        &.{ "tray", "extra" },    &.{ "resident", "status", "extra" }, &.{ "clipboard", "watch" }, &.{ "notifications", "unknown" },
-        &.{ "completion", "sh" },
+        &.{"wallpaper"},          &.{ "resident", "one", "extra" },          &.{"clipboard"},               &.{"completion"},
+        &.{ "tray", "extra" },    &.{ "resident", "status", "extra" },       &.{ "clipboard", "watch" },    &.{ "notifications", "unknown" },
+        &.{ "completion", "sh" }, &.{ "resident", "profile.lua", "--help" }, &.{ "resident", "--unknown" },
     }) |argv| try std.testing.expect(admit(argv, &scratch) == .failure);
     try std.testing.expect(admit(&.{"--help"}, &scratch) == .help);
+    try std.testing.expectEqualStrings("resident", admit(&.{ "resident", "--help" }, &scratch).help.current().name);
+    try std.testing.expectEqualStrings("resident", admit(&.{ "resident", "-h" }, &scratch).help.current().name);
+    try std.testing.expectEqualStrings("reload", admit(&.{ "resident", "reload", "--help" }, &scratch).help.current().name);
+    const literal = admit(&.{ "resident", "--", "--help" }, &scratch).invoke;
+    try std.testing.expectEqualStrings("--help", literal.argument(0).?.text);
     try std.testing.expectEqualStrings("apps", admit(&.{ "help", "apps" }, &scratch).help.current().name);
 }
 
