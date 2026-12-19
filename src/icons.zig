@@ -1,15 +1,23 @@
-//! Resolve a named PNG from trusted XDG icon roots; decode them off the render loop.
+//! Resolve installed PNG icons off the render loop; tray and desktop entry inputs have different authority.
 const std = @import("std");
 const codec = @import("wattle_image");
 const regularFile = @import("config_file.zig");
 
 const index_limit = 64 * 1024;
-const image_limit = 256 * 1024;
+const Limits = struct {
+    encoded: usize,
+    side: u16,
+    memory: usize,
+
+    const tray: Limits = .{ .encoded = 256 * 1024, .side = 128, .memory = 2 * 1024 * 1024 };
+    const desktop: Limits = .{ .encoded = 1024 * 1024, .side = 512, .memory = 8 * 1024 * 1024 };
+};
 const directory_limit = 1024;
-const side_limit = 128;
 const theme_limit = 12;
 /// Maximum bytes in an admitted icon or theme name.
 pub const name_capacity = 160;
+/// Maximum path bytes obtained from an installed desktop entry.
+pub const desktop_hint_capacity = 256;
 
 /// Decoded straight RGBA pixels from the existing Wattle codec.
 pub const Image = codec.Image;
@@ -22,6 +30,17 @@ pub const Source = struct {
 
     /// Resolve one bounded name. Neither app-supplied paths nor SVGs are admitted.
     pub fn load(source: Source, allocator: std.mem.Allocator, name: []const u8, size: u16) error{OutOfMemory}!?Image {
+        return source.loadName(allocator, name, size, .tray);
+    }
+
+    /// Read the icon hint from a catalogued desktop entry, not from a tray client or Lua.
+    pub fn loadDesktop(source: Source, allocator: std.mem.Allocator, hint: []const u8, size: u16) error{OutOfMemory}!?Image {
+        if (!validDesktopHint(hint)) return null;
+        if (std.fs.path.isAbsolute(hint)) return source.decode(allocator, hint, .desktop);
+        return source.loadName(allocator, hint, size, .desktop);
+    }
+
+    fn loadName(source: Source, allocator: std.mem.Allocator, name: []const u8, size: u16, limits: Limits) error{OutOfMemory}!?Image {
         if (!validName(name)) return null;
         var root_paths: [10][std.fs.max_path_bytes]u8 = undefined;
         var roots: Roots = .{};
@@ -40,34 +59,34 @@ pub const Source = struct {
 
         var visited: Visited = .{};
         if (validName(source.theme) and !same(source.theme, "hicolor")) {
-            if (try source.fromTheme(allocator, &roots, &visited, source.theme, name, size)) |icon| return icon;
+            if (try source.fromTheme(allocator, &roots, &visited, source.theme, name, size, limits)) |icon| return icon;
         }
-        if (try source.fromTheme(allocator, &roots, &visited, "hicolor", name, size)) |icon| return icon;
+        if (try source.fromTheme(allocator, &roots, &visited, "hicolor", name, size, limits)) |icon| return icon;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         for (roots.items[0..roots.count]) |root| {
             const path = std.fmt.bufPrint(&path_buf, "{s}/{s}.png", .{ root, name }) catch continue;
-            if (try source.decode(allocator, path)) |icon| return icon;
+            if (try source.decode(allocator, path, limits)) |icon| return icon;
         }
         const path = std.fmt.bufPrint(&path_buf, "/usr/share/pixmaps/{s}.png", .{name}) catch return null;
-        return source.decode(allocator, path);
+        return source.decode(allocator, path, limits);
     }
 
-    fn fromTheme(source: Source, allocator: std.mem.Allocator, roots: *const Roots, visited: *Visited, theme: []const u8, icon: []const u8, size: u16) error{OutOfMemory}!?Image {
+    fn fromTheme(source: Source, allocator: std.mem.Allocator, roots: *const Roots, visited: *Visited, theme: []const u8, icon: []const u8, size: u16, limits: Limits) error{OutOfMemory}!?Image {
         if (!validName(theme) or !visited.add(theme)) return null;
         // Each inheritance level only retains small metadata across recursion.
         var parents: [1024]u8 = undefined;
-        const len, const match = try source.themeLookup(allocator, roots, theme, icon, size, &parents);
+        const len, const match = try source.themeLookup(allocator, roots, theme, icon, size, &parents, limits);
         if (match) |image| return image;
         var inherited = std.mem.splitScalar(u8, parents[0..len], ',');
         while (inherited.next()) |raw| {
             const parent = std.mem.trim(u8, raw, " \t");
             if (same(parent, "hicolor")) continue;
-            if (try source.fromTheme(allocator, roots, visited, parent, icon, size)) |image| return image;
+            if (try source.fromTheme(allocator, roots, visited, parent, icon, size, limits)) |image| return image;
         }
         return null;
     }
 
-    fn themeLookup(source: Source, allocator: std.mem.Allocator, roots: *const Roots, theme: []const u8, icon: []const u8, size: u16, parents: []u8) error{OutOfMemory}!struct { usize, ?Image } {
+    fn themeLookup(source: Source, allocator: std.mem.Allocator, roots: *const Roots, theme: []const u8, icon: []const u8, size: u16, parents: []u8, limits: Limits) error{OutOfMemory}!struct { usize, ?Image } {
         var index: [index_limit + 1]u8 = undefined;
         var candidate_buf: [std.fs.max_path_bytes]u8 = undefined;
         const metadata = for (roots.items[0..roots.count]) |root| {
@@ -88,12 +107,12 @@ pub const Source = struct {
             const dir = names.next() orelse break;
             if (!directoryName(dir)) continue;
             const metadata_section = section(metadata, dir) orelse continue;
-            const distance = metadata_section.distance(size) orelse continue;
+            const distance = metadata_section.distance(size, limits.side) orelse continue;
             if (distance >= best_distance) continue;
             for (roots.items[0..roots.count]) |root| {
                 const candidate = std.fmt.bufPrint(&candidate_buf, "{s}/{s}/{s}/{s}.png", .{ root, theme, dir, icon }) catch continue;
                 const stat = std.Io.Dir.cwd().statFile(source.io, candidate, .{ .follow_symlinks = true }) catch continue;
-                if (stat.kind != .file or stat.size > image_limit) continue;
+                if (stat.kind != .file or stat.size > limits.encoded) continue;
                 @memcpy(best[0..candidate.len], candidate);
                 best_len = candidate.len;
                 best_distance = distance;
@@ -102,18 +121,22 @@ pub const Source = struct {
             if (best_distance == 0) break;
         }
         if (best_len == 0) return .{ parent_len, null };
-        return .{ parent_len, try source.decode(allocator, best[0..best_len]) };
+        return .{ parent_len, try source.decode(allocator, best[0..best_len], limits) };
     }
 
-    fn decode(source: Source, allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?Image {
-        var storage: [image_limit + 1]u8 = undefined;
-        const encoded = regularFile.read(source.io, path, &storage) catch return null;
+    fn decode(source: Source, allocator: std.mem.Allocator, path: []const u8, limits: Limits) error{OutOfMemory}!?Image {
+        const stat = std.Io.Dir.cwd().statFile(source.io, path, .{ .follow_symlinks = true }) catch return null;
+        if (stat.kind != .file or stat.size > limits.encoded) return null;
+        const storage = try allocator.alloc(u8, @as(usize, @intCast(stat.size)) + 1);
+        defer allocator.free(storage);
+        const encoded = regularFile.read(source.io, path, storage) catch return null;
+        const side: u32 = limits.side;
         return codec.decode(allocator, .png, encoded, .{
-            .max_encoded_bytes = image_limit,
-            .max_side = side_limit,
-            .max_pixels = side_limit * side_limit,
-            .max_output_bytes = side_limit * side_limit * 4,
-            .max_allocated_bytes = 2 * 1024 * 1024,
+            .max_encoded_bytes = limits.encoded,
+            .max_side = side,
+            .max_pixels = side * side,
+            .max_output_bytes = side * side * 4,
+            .max_allocated_bytes = limits.memory,
             .max_chunks = 512,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -164,6 +187,15 @@ pub fn validName(value: []const u8) bool {
     return true;
 }
 
+/// The app catalogue can admit a name or an absolute PNG path. The tray never uses this.
+pub fn validDesktopHint(hint: []const u8) bool {
+    if (validName(hint)) return true;
+    if (hint.len > desktop_hint_capacity or !std.fs.path.isAbsolute(hint) or
+        !std.ascii.endsWithIgnoreCase(hint, ".png")) return false;
+    for (hint) |byte| if (byte < 32 or byte == 127) return false;
+    return true;
+}
+
 fn directoryName(value: []const u8) bool {
     if (value.len > name_capacity) return false;
     var pieces = std.mem.splitScalar(u8, value, '/');
@@ -188,7 +220,7 @@ const Section = struct {
         return if (group.get(key)) |value| std.fmt.parseInt(u16, value, 10) catch null else default;
     }
 
-    fn distance(group: Section, requested: u16) ?u32 {
+    fn distance(group: Section, requested: u16, side_limit: u16) ?u32 {
         const size = group.number("Size", 0) orelse return null;
         const scale = group.number("Scale", 1) orelse return null;
         if (size == 0 or size > side_limit or scale == 0 or scale > 4 or size * scale > side_limit) return null;
@@ -230,8 +262,8 @@ test "theme names cannot be paths and directory distances use logical size" {
     try std.testing.expect(!directoryName("22x22/../../apps"));
     const metadata = "[Icon Theme]\r\nDirectories=16x16/apps,24x24/apps\r\n[16x16/apps]\r\nSize=16\r\nType=Fixed\r\n[24x24/apps]\nSize=24\nType=Threshold\n";
     try std.testing.expectEqualStrings("16x16/apps,24x24/apps", section(metadata, "Icon Theme").?.get("Directories").?);
-    try std.testing.expectEqual(@as(?u32, 6), section(metadata, "16x16/apps").?.distance(22));
-    try std.testing.expectEqual(@as(?u32, 0), section(metadata, "24x24/apps").?.distance(22));
+    try std.testing.expectEqual(@as(?u32, 6), section(metadata, "16x16/apps").?.distance(22, Limits.tray.side));
+    try std.testing.expectEqual(@as(?u32, 0), section(metadata, "24x24/apps").?.distance(22, Limits.tray.side));
 }
 
 test "resolves a real user PNG override and keeps unresolvable names empty" {

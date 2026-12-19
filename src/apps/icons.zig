@@ -7,11 +7,23 @@ const resolver = @import("../icons.zig");
 const max_names = 128;
 const max_pixel_bytes = 4 * 1024 * 1024;
 const icon_size = 24;
+const thumbnail_side = 48;
+
+/// Cache-owned straight RGBA pixels, reduced once if the artwork is large.
+pub const Thumbnail = struct {
+    width: u32,
+    height: u32,
+    pixels: []u8,
+
+    fn deinit(self: Thumbnail) void {
+        std.heap.page_allocator.free(self.pixels);
+    }
+};
 
 const Entry = struct {
-    name: [resolver.name_capacity]u8 = undefined,
+    name: [resolver.desktop_hint_capacity]u8 = undefined,
     len: usize,
-    image: ?resolver.Image = null,
+    image: ?Thumbnail = null,
 };
 
 /// Append-only positive and negative results; handles never retarget. Keep the
@@ -25,7 +37,7 @@ pub const Cache = struct {
     pixel_bytes: usize = 0,
     worker: ?std.Thread = null,
     ready: std.atomic.Value(bool) = .init(false),
-    result: ?resolver.Image = null,
+    result: ?Thumbnail = null,
 
     /// Allocate only the completion descriptor. No worker starts without a hint.
     pub fn init(source: resolver.Source) !Cache {
@@ -44,7 +56,7 @@ pub const Cache = struct {
     }
 
     fn find(self: *const Cache, name: []const u8) ?usize {
-        if (name.len == 0 or name.len > resolver.name_capacity) return null;
+        if (name.len == 0 or name.len > resolver.desktop_hint_capacity) return null;
         for (self.entries[0..self.count], 0..) |*entry, index| {
             if (std.mem.eql(u8, entry.name[0..entry.len], name)) return index;
         }
@@ -63,7 +75,7 @@ pub const Cache = struct {
 
     /// Submit a used desktop-entry icon hint. A pending/missing name is a fallback.
     pub fn request(self: *Cache, name: []const u8) ?u32 {
-        if (!resolver.validName(name)) return null;
+        if (!resolver.validDesktopHint(name)) return null;
         if (self.find(name)) |index| return self.handle(index);
         if (self.count == self.entries.len or self.pixel_bytes >= max_pixel_bytes) return null;
         const entry = &self.entries[self.count];
@@ -75,7 +87,7 @@ pub const Cache = struct {
     }
 
     /// Borrow immutable RGBA8 pixels until the owner is retired.
-    pub fn image(self: *const Cache, id: u32) ?*const resolver.Image {
+    pub fn image(self: *const Cache, id: u32) ?*const Thumbnail {
         if (id == 0 or id > self.completed) return null;
         return if (self.entries[id - 1].image) |*pixels| pixels else null;
     }
@@ -100,8 +112,7 @@ pub const Cache = struct {
                 self.entries[self.completed].image = pixels;
                 changed = true;
             } else {
-                var excess = pixels;
-                excess.deinit();
+                pixels.deinit();
             }
         }
         self.completed += 1;
@@ -124,7 +135,7 @@ pub const Cache = struct {
 
     fn fetch(self: *Cache, index: usize) void {
         const entry = &self.entries[index];
-        self.result = self.source.load(std.heap.page_allocator, entry.name[0..entry.len], icon_size) catch |err| blk: {
+        self.result = self.loadThumbnail(entry.name[0..entry.len]) catch |err| blk: {
             std.log.warn("app icon resolution failed: {t}", .{err});
             break :blk null;
         };
@@ -141,7 +152,54 @@ pub const Cache = struct {
         }
         std.log.warn("app icon completion wake failed", .{});
     }
+
+    fn loadThumbnail(self: *const Cache, hint: []const u8) !?Thumbnail {
+        var decoded = (try self.source.loadDesktop(std.heap.page_allocator, hint, icon_size)) orelse return null;
+        defer decoded.deinit();
+        const largest = @max(decoded.width, decoded.height);
+        if (largest <= thumbnail_side) return .{
+            .width = decoded.width,
+            .height = decoded.height,
+            .pixels = try std.heap.page_allocator.dupe(u8, decoded.pixels),
+        };
+        const width = @max(1, (decoded.width * thumbnail_side + largest / 2) / largest);
+        const height = @max(1, (decoded.height * thumbnail_side + largest / 2) / largest);
+        const pixels = try std.heap.page_allocator.alloc(u8, @as(usize, width) * height * 4);
+        downsample(decoded.pixels, decoded.width, decoded.height, pixels, width, height);
+        return .{ .width = width, .height = height, .pixels = pixels };
+    }
 };
+
+// Average each source box in premultiplied alpha, then store straight RGBA.
+// Otherwise invisible RGB around the source border leaks into small icons.
+fn downsample(input: []const u8, iw: u32, ih: u32, output: []u8, ow: u32, oh: u32) void {
+    for (0..oh) |y| {
+        const top = y * ih / oh;
+        const bottom = (y + 1) * ih / oh;
+        for (0..ow) |x| {
+            const left = x * iw / ow;
+            const right = (x + 1) * iw / ow;
+            var alpha: u64 = 0;
+            var rgb: [3]u64 = @splat(0);
+            for (top..bottom) |sy| for (left..right) |sx| {
+                const pixel = input[(sy * iw + sx) * 4 ..][0..4];
+                alpha += pixel[3];
+                inline for (0..3) |channel| rgb[channel] += @as(u64, pixel[channel]) * pixel[3];
+            };
+            const samples = (right - left) * (bottom - top);
+            const pixel = output[(y * ow + x) * 4 ..][0..4];
+            pixel[3] = @intCast((alpha + samples / 2) / samples);
+            inline for (0..3) |channel| pixel[channel] = if (alpha == 0) 0 else @intCast((rgb[channel] + alpha / 2) / alpha);
+        }
+    }
+}
+
+test "thumbnail averaging does not bleed transparent color into opaque pixels" {
+    const source = [_]u8{ 255, 0, 0, 0, 0, 100, 200, 255, 255, 0, 0, 0, 0, 100, 200, 255 };
+    var result: [4]u8 = undefined;
+    downsample(&source, 2, 2, &result, 1, 1);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 100, 200, 128 }, &result);
+}
 
 test "cache publishes one borrowed PNG and remembers misses without retargeting" {
     const io = std.testing.io;
