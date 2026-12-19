@@ -1,4 +1,4 @@
--- The only import path is this built-in module catalogue. No filesystem loader.
+-- Built-in capabilities and the profile module loader are the authored shell boundary.
 local function copy(from)
     local to = {}
     for k, v in pairs(from) do to[k] = v end
@@ -7,7 +7,7 @@ end
 
 local function box(spec)
     return {
-        width = spec.width, height = spec.height,
+        width = spec.width, height = spec.height, padding = spec.padding,
         text = spec.text, text_align = spec.text_align, fill = spec.fill, color = spec.color,
         hover = spec.hover, radius = spec.radius, corner_style = spec.corner_style, action = spec.action,
     }
@@ -255,6 +255,23 @@ local function action_available(action)
     return focus_allowed
 end
 
+local function padding(value)
+    local function pixels(n)
+        assert(type(n) == "number" and n >= 0 and n <= 8192 and n % 1 == 0, "padding must be nonnegative logical pixels")
+        return n
+    end
+    if type(value) == "number" then
+        local n = pixels(value)
+        return { n, n, n, n }
+    end
+    assert(type(value) == "table", "expected padding number or sides")
+    for side in pairs(value) do
+        assert(side == "top" or side == "right" or side == "bottom" or side == "left", "unknown padding side")
+        pixels(value[side])
+    end
+    return { value.top or 0, value.right or 0, value.bottom or 0, value.left or 0 }
+end
+
 -- Compile the authored tree to bounded geometry. This is the same geometry
 -- the host paints and hit-tests. No widget here knows what a workspace is.
 local function resolve(node, x, y, available_w, available_h, frame, depth)
@@ -262,28 +279,36 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
     local width, height = node.width or available_w, node.height or available_h
     assert(width > 0 and height > 0 and width <= available_w and height <= available_h,
            "node does not fit")
+    local inset = node.padding ~= nil and padding(node.padding) or nil
+    local inner_x, inner_y, inner_w, inner_h = x, y, width, height
+    if inset then
+        local top, right, bottom, left = inset[1], inset[2], inset[3], inset[4]
+        inner_x, inner_y = x + left, y + top
+        inner_w, inner_h = width - left - right, height - top - bottom
+        assert(inner_w > 0 and inner_h > 0, "padding consumes the node")
+    end
     if node.text or node.fill or node.action or node.image or node.app_image then
         assert(action_available(node.action), "action must come from a Wayspot module")
         assert(not node.image or needs_tray, "tray image source must come from the live tray")
         assert(not node.app_image or app_image_allowed, "application image source must come from the catalogue")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
-            x = x, y = y, width = width, height = height,
+            x = x, y = y, width = width, height = height, padding = inset,
             text = node.text, text_align = node.text_align, fill = node.fill, color = node.color,
             hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image,
         }
     end
     if node.child then
-        local child_width = node.child.width or width
-        local child_height = node.child.height or height
-        assert(child_width <= width and child_height <= height, "button child does not fit")
-        resolve(node.child, x + (width - child_width) // 2, y + (height - child_height) // 2,
-                width, height, frame, depth + 1)
+        local child_width = node.child.width or inner_w
+        local child_height = node.child.height or inner_h
+        assert(child_width <= inner_w and child_height <= inner_h, "button child does not fit")
+        resolve(node.child, inner_x + (inner_w - child_width) // 2, inner_y + (inner_h - child_height) // 2,
+                inner_w, inner_h, frame, depth + 1)
     end
     if node.children then
         local dx, dy = 0, 0
         for _, child in ipairs(node.children) do
-            local w, h = resolve(child, x + dx, y + dy, width - dx, height - dy, frame, depth + 1)
+            local w, h = resolve(child, inner_x + dx, inner_y + dy, inner_w - dx, inner_h - dy, frame, depth + 1)
             if node.vertical then dy = dy + h + node.gap else dx = dx + w + node.gap end
             assert(dx >= 0 and dy >= 0, "negative layout offset")
         end

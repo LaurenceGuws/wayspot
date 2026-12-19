@@ -1440,15 +1440,15 @@ fn rgb(value: u32) render.Rgb {
 
 const Pixels = struct { bytes: []const u8, width: u32, height: u32 };
 
-fn drawIcon(canvas: render.Canvas, node: Shell.Node, icon: Pixels) !void {
+fn drawIcon(canvas: render.Canvas, content: render.Rect, icon: Pixels) !void {
     const source = try render.PixelView.init(icon.bytes, .{
         .extent = .{ .width = icon.width, .height = icon.height },
         .stride_bytes = @as(usize, icon.width) * 4,
         .max_bytes = icon.bytes.len,
         .format = .rgba8,
     });
-    const box_width: f64 = @floatFromInt(node.width);
-    const box_height: f64 = @floatFromInt(node.height);
+    const box_width: f64 = @floatFromInt(content.width);
+    const box_height: f64 = @floatFromInt(content.height);
     const image_width: f64 = @floatFromInt(icon.width);
     const image_height: f64 = @floatFromInt(icon.height);
     const scale = @min(box_width / image_width, box_height / image_height);
@@ -1484,6 +1484,14 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             render.FractionalRect.fromRect(.{ .x = 0, .y = 0, .width = node.width, .height = node.height }),
             .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .corner_style = node.corner_style, .color = rgb(fill) },
         );
+        const content: render.Rect = if (node.padding) |pad| .{
+            .x = @intCast(pad[3]),
+            .y = @intCast(pad[0]),
+            .width = node.width - pad[3] - pad[1],
+            .height = node.height - pad[0] - pad[2],
+        } else .{ .x = 0, .y = 0, .width = node.width, .height = node.height };
+        // The inner canvas clips content, not the background or painted hit area.
+        const inner = if (node.padding != null and (node.image != null or node.len != 0)) try child.child(content) else child;
         if (node.image) |handle| {
             const icon: ?Pixels = switch (handle) {
                 .tray => |id| tray_pixels: {
@@ -1498,18 +1506,21 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
                     break :app_pixels .{ .bytes = image.pixels, .width = image.width, .height = image.height };
                 },
             };
-            if (icon) |source| try drawIcon(child, node, source);
+            if (icon) |source| try drawIcon(inner, content, source);
         }
         if (node.len > 0) {
             const label = node.bytes[0..node.len];
             const painter = self.painter.?;
+            const legacy_inset: f32 = if (node.padding == null) 4 else 0;
+            const width: f32 = @floatFromInt(content.width);
+            const height: f32 = @floatFromInt(content.height);
             const x: f32 = switch (node.text_align) {
-                .left => 4,
-                .center => @max(4, (@as(f32, @floatFromInt(node.width)) - try painter.width(label)) / 2),
-                .right => @max(4, @as(f32, @floatFromInt(node.width)) - try painter.width(label) - 4),
+                .left => legacy_inset,
+                .center => @max(legacy_inset, (width - try painter.width(label)) / 2),
+                .right => @max(legacy_inset, width - try painter.width(label) - legacy_inset),
             };
-            const y: f32 = @floatFromInt((node.height -| 17) / 2);
-            try painter.draw(child, label, rgb(node.color), x, y);
+            const y = @max(0, (height - painter.lineHeight()) / 2);
+            try painter.draw(inner, label, rgb(node.color), x, y);
         }
         self.staged.add(rect, node.action);
     }

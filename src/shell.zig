@@ -195,6 +195,8 @@ pub const Node = struct {
     y: u32 = 0,
     width: u32 = 0,
     height: u32 = 0,
+    /// Explicit logical top, right, bottom, left; null preserves legacy text inset.
+    padding: ?[4]u32 = null,
     radius: u32 = 0,
     corner_style: Render.CornerStyle = .circular,
     fill: ?u32 = null,
@@ -290,6 +292,12 @@ pub const Frame = struct {
                     const label = try checkedText(entry.value, node.bytes.len);
                     @memcpy(node.bytes[0..label.len], label);
                     node.len = label.len;
+                } else if (eq(key, "padding")) {
+                    var sides = try entry.value.array(4);
+                    defer sides.deinit();
+                    var inset: [4]u32 = undefined;
+                    for (&inset) |*side| side.* = try number(sides.next() orelse return error.ViewPadding, 8192);
+                    node.padding = inset;
                 } else if (eq(key, "text_align")) {
                     const alignment = entry.value.string() orelse return error.ExpectedString;
                     node.text_align = std.meta.stringToEnum(@FieldType(Node, "text_align"), alignment) orelse return error.TextAlignment;
@@ -319,6 +327,9 @@ pub const Frame = struct {
             }
             if (node.width == 0 or node.height == 0 or node.x + node.width > width or node.y + node.height > height)
                 return error.NodeOutOfBounds;
+            if (node.padding) |pad| {
+                if (pad[1] + pad[3] >= node.width or pad[0] + pad[2] >= node.height) return error.ViewPadding;
+            }
             frame.nodes[frame.count] = node;
             frame.count += 1;
         }

@@ -1200,3 +1200,53 @@ test "clipboard excerpts are available before the exact selected preview arrives
     const shown = try Shell.render(&vm, config.layer.?, state);
     try t.expectEqualStrings("quoted \"text\": selected", shown.nodes[0].bytes[0..shown.nodes[0].len]);
 }
+
+test "nested Lua padding insets contents without shrinking the painted button" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layout = require("wattle.layout")
+        \\local button = require("wattle.button")
+        \\local text = require("wattle.text")
+        \\local clipboard = require("wayspot.clipboard")
+        \\return { layer = { view = function()
+        \\    return layout.column { padding = 5, gap = 3, children = {
+        \\        button.new {
+        \\            height = 32, padding = {left=10,right=2,top=3,bottom=1},
+        \\            fill = 1, action = clipboard.restore({handle=7}),
+        \\            child = layout.row { padding = 2, children = {text.new {text="a",padding=0}} },
+        \\        },
+        \\        text.new { height = 20, text = "next" },
+        \\    } }
+        \\end } }
+    );
+    const frame = try Shell.render(&vm, config.layer.?, .{ .width = 100, .height = 70 });
+    try t.expectEqual(3, frame.count);
+    const box = frame.nodes[0];
+    try t.expectEqual(@as([4]u32, .{ 5, 5, 90, 32 }), .{ box.x, box.y, box.width, box.height });
+    try t.expectEqual(@as(?[4]u32, .{ 3, 2, 1, 10 }), box.padding);
+    try t.expectEqual(@as(u64, 7), box.action.?.clipboard_restore);
+    const child = frame.nodes[1];
+    try t.expectEqual(@as([4]u32, .{ 17, 10, 74, 24 }), .{ child.x, child.y, child.width, child.height });
+    try t.expectEqual(@as(?[4]u32, @splat(0)), child.padding);
+    try t.expectEqual(@as(u32, 40), frame.nodes[2].y);
+    try t.expectEqual(@as(?[4]u32, null), frame.nodes[2].padding);
+    try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 20, .height = 70 }));
+}
+
+test "Lua padding rejects invalid units and unknown sides at render time" {
+    const t = std.testing;
+    for ([_][:0]const u8{
+        "return {layer={view=function() return require('wattle.text').new{text='a',padding=-1} end}}",
+        "return {layer={view=function() return require('wattle.text').new{text='a',padding=2.5} end}}",
+        "return {layer={view=function() return require('wattle.text').new{text='a',padding={inside=1}} end}}",
+    }) |source| {
+        var vm: Shell.Runtime = undefined;
+        try vm.init();
+        defer vm.deinit();
+        const config = try parseLuaConfig(t.allocator, &vm, source);
+        try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 60, .height = 40 }));
+    }
+}

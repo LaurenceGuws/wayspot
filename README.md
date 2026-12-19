@@ -148,6 +148,10 @@ It imports built-in modules by the capability they expose:
 - `wattle.layer` declares the surface.
 - `wattle.layout` supplies rows and columns.
 - `wattle.text` and `wattle.button` construct the visible content.
+  Rows, columns, buttons and text accept `padding = 8` or named sides like
+  `padding = { left = 12, right = 12 }` (omitted sides are zero). Padding is
+  inside the box and does not shrink a button's hit rectangle. `gap` separates
+  siblings; a layer's `margin` remains outside the surface.
 - `snowman.workspaces` and `snowman.windows` expose `list()` for the
   current output. When the Snowman feed is unavailable, the result is
   `nil, "unavailable"`, not an empty list.
