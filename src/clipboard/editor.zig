@@ -7,11 +7,13 @@ const Draft = @import("draft.zig");
 const History = @import("history.zig");
 const Self = @This();
 
-/// Display-only lines; scrolling and the cursor never change the stored bytes.
+/// Display rows plus their exact mapping back to the unmodified source.
 pub const View = struct {
-    /// One bounded row with the caret projected into the label, not its bytes.
+    /// One bounded display row; the caret is separate from the shaped text.
     pub const Line = struct {
         storage: [112]u8 = undefined,
+        source_offsets: [113]u16 = undefined,
+        caret_byte: ?u32 = null,
         len: usize = 0,
         number: usize,
         active: bool,
@@ -21,10 +23,18 @@ pub const View = struct {
             return line.storage[0..line.len];
         }
 
-        fn append(line: *Line, text: []const u8) void {
-            if (line.len + text.len > line.storage.len) return;
-            @memcpy(line.storage[line.len..][0..text.len], text);
-            line.len += text.len;
+        /// Resolve a shaped display stop to an original grapheme boundary.
+        pub fn source(line: *const Line, byte: usize) ?usize {
+            if (byte > line.len) return null;
+            return line.source_offsets[byte];
+        }
+
+        fn append(line: *Line, bytes: []const u8, from: usize, to: usize) void {
+            std.debug.assert(line.len + bytes.len <= line.storage.len);
+            @memcpy(line.storage[line.len..][0..bytes.len], bytes);
+            @memset(line.source_offsets[line.len..][0..bytes.len], @intCast(from));
+            line.len += bytes.len;
+            line.source_offsets[line.len] = @intCast(to);
         }
     };
     lines: [12]Line = undefined,
@@ -36,6 +46,8 @@ key: History.Key,
 buffer: [Draft.capacity]u8 = undefined,
 len: usize,
 caret: ui.Editor = .{},
+first_column: usize = 0,
+revision: u64 = 0,
 newline: enum { lf, cr, crlf },
 
 /// Bind editable bytes to the history generation that supplied them.
@@ -129,19 +141,51 @@ pub fn input(self: *Self, name: []const u8, utf8: []const u8, control: bool) !bo
     const changed = self.slice();
     if (!try grapheme.isBoundary(changed, self.caret.cursor))
         try self.caret.jump(changed, try grapheme.adjacent(changed, self.caret.cursor, .next), false);
+    self.revision +%= 1;
     return true;
 }
 
-/// Project a moving viewport over the exact text. Editable tabs are visible;
-/// line endings and the caret marker used here never enter the saved payload.
-pub fn view(self: *const Self, width: u32, height: u32) View {
+/// Place the caret at a checked original grapheme boundary.
+pub fn click(self: *Self, byte: usize) !void {
+    if (!try grapheme.isBoundary(self.slice(), byte)) return error.InteriorGrapheme;
+    try self.caret.jump(self.slice(), byte, false);
+    self.revision +%= 1;
+}
+
+fn displayCluster(bytes: []const u8) []const u8 {
+    if (std.mem.eql(u8, bytes, "\t")) return "⇥";
+    return if (bytes.len <= 12) bytes else "…";
+}
+
+fn boundCaretPrefix(text: []const u8, first: usize) usize {
+    var bytes: usize = 0;
+    var scan = unicode.Iterator.init(text) catch return first;
+    var index: usize = 0;
+    while (scan.next()) |g| : (index += 1) {
+        if (index >= first) bytes += displayCluster(text[g.start..g.end]).len;
+    }
+    if (bytes <= 90) return first;
+    scan = unicode.Iterator.init(text) catch return first;
+    index = 0;
+    while (scan.next()) |g| : (index += 1) {
+        if (index < first) continue;
+        if (bytes <= 90) return index;
+        bytes -= displayCluster(text[g.start..g.end]).len;
+    }
+    return index;
+}
+
+/// Project a moving viewport. Editable tabs are visible, but the tab,
+/// CRLF, and remaining original bytes stay untouched.
+pub fn view(self: *Self, width: u32, height: u32) View {
     var result: View = .{ .empty = self.len == 0 };
     const text = self.slice();
     const active_start = lineStart(text, self.caret.cursor);
     const rows = std.math.clamp((height -| 112) / 21, 1, result.lines.len);
     const columns = std.math.clamp((width -| 96) / 10, 6, 60);
     const cursor_col = column(text[active_start..self.caret.cursor]);
-    const left = cursor_col -| (columns - 2);
+    const left = boundCaretPrefix(text[active_start..self.caret.cursor], std.math.clamp(self.first_column, cursor_col -| (columns - 2), cursor_col));
+    self.first_column = left;
     var start = active_start;
     for (1..rows) |_| {
         if (start == 0) break;
@@ -158,22 +202,21 @@ pub fn view(self: *const Self, width: u32, height: u32) View {
         var line: View.Line = .{ .number = number, .active = start == active_start };
         var it = unicode.Iterator.init(text[start..end]) catch break;
         var index: usize = 0;
-        if (left != 0) line.append("‹");
+        line.source_offsets[0] = @intCast(end);
         while (it.next()) |g| : (index += 1) {
+            const from = start + g.start;
+            const to = start + g.end;
             if (index < left) continue;
-            if (index == left + columns) {
-                line.append("›");
+            if (line.len == 0 and index != 0) line.append("‹", from, from);
+            if (index >= left + columns or line.len > 96) {
+                line.append("›", from, from);
                 break;
             }
-            if (line.active and start + g.start == self.caret.cursor) line.append("▏");
-            if (line.active and start + g.end <= self.caret.cursor and line.len >= 86) continue;
-            const bytes = text[start + g.start .. start + g.end];
-            // Reserve enough room for the caret and overflow marker, even
-            // when a single grapheme has a long combining sequence.
-            const visual = if (std.mem.eql(u8, bytes, "\t")) "⇥" else if (bytes.len > 12 or line.len + bytes.len > 104) "…" else bytes;
-            line.append(visual);
+            if (line.active and from == self.caret.cursor) line.caret_byte = @intCast(line.len);
+            const bytes = text[from..to];
+            line.append(displayCluster(bytes), from, to);
         }
-        if (line.active and end == self.caret.cursor) line.append("▏");
+        if (line.active and end == self.caret.cursor) line.caret_byte = @intCast(line.len);
         result.lines[result.len] = line;
         result.len += 1;
         if (end == text.len) break;
@@ -198,5 +241,9 @@ test "editor preserves original CRLF, tabs, trailing-newline state and complete 
     try t.expectEqualStrings("a\t\r\nz", draft.slice());
     const display = draft.view(680, 420);
     try t.expectEqualStrings("a⇥", display.lines[0].slice());
-    try t.expectEqualStrings("z▏", display.lines[1].slice());
+    try t.expectEqualStrings("z", display.lines[1].slice());
+    try t.expectEqual(@as(?u32, 1), display.lines[1].caret_byte);
+    try t.expectEqual(@as(?usize, 2), display.lines[0].source("a⇥".len));
+    try draft.click(display.lines[0].source(1).?);
+    try t.expectEqual(@as(usize, 1), draft.caret.cursor);
 }

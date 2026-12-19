@@ -104,7 +104,10 @@ local function draft_pane(width, height, status)
                 height = 21, gap = space.gap, fill = line.active and palette.selected or nil,
                 children = {
                     text.new { width = 32, style = style.gutter, text = tostring(line.number) },
-                    text.new { style = style.code_line, text = line.text, overflow = "ellipsis" },
+                    button.new {
+                        style = style.code_line, text = line.text,
+                        action = clipboard.place_caret(line),
+                    },
                 },
             }
         end

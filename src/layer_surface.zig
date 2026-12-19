@@ -31,7 +31,9 @@ fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Hit = struct { bounds: render.Rect, target: Shell.Action };
+const DraftLineCache = ui.field_line.Cache(Shell.text_capacity);
+const FieldHit = struct { revision: u64, origin: f32, font: Shell.Font, scale: u32 };
+const Hit = struct { bounds: render.Rect, target: Shell.Action, field: ?FieldHit = null };
 fn hitContains(b: render.Rect, x: f64, y: f64) bool {
     return x >= @as(f64, @floatFromInt(b.x)) and x < @as(f64, @floatFromInt(@as(i64, b.x) + b.width)) and
         y >= @as(f64, @floatFromInt(b.y)) and y < @as(f64, @floatFromInt(@as(i64, b.y) + b.height));
@@ -59,8 +61,12 @@ const Hits = struct {
 
     fn add(self: *Hits, bounds: render.Rect, target: ?Shell.Action) void {
         const id = target orelse return;
+        self.append(.{ .bounds = bounds, .target = id });
+    }
+
+    fn append(self: *Hits, hit: Hit) void {
         if (self.count == self.items.len) return;
-        self.items[self.count] = .{ .bounds = bounds, .target = id };
+        self.items[self.count] = hit;
         self.count += 1;
     }
 };
@@ -76,6 +82,9 @@ const Panel = struct {
     renderer: *render.Renderer,
     painters: [@typeInfo(Shell.Font).@"enum".field_names.len]?*ui.Painter = @splat(null),
     scale: u32 = 0,
+    field_cache: ?*DraftLineCache = null,
+    field_scroll: f32 = 0,
+    field_start: ?usize = null,
     extent: ?Window.Extent = null,
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
@@ -210,7 +219,28 @@ const Panel = struct {
         if (!std.meta.eql(before, after)) panel.surface.invalidate();
     }
 
+    fn clearFieldCache(panel: *Panel) void {
+        if (panel.field_cache) |cache| {
+            std.crypto.secureZero(u8, std.mem.asBytes(cache));
+            panel.allocator.destroy(cache);
+            for (panel.painters) |slot| if (slot) |painter| painter.releaseVisualScratch();
+            panel.field_cache = null;
+        }
+        panel.field_scroll = 0;
+        panel.field_start = null;
+    }
+
+    fn draftCache(panel: *Panel) !*DraftLineCache {
+        if (panel.field_cache) |cache| return cache;
+        const cache = try panel.allocator.create(DraftLineCache);
+        errdefer panel.allocator.destroy(cache);
+        try cache.init();
+        panel.field_cache = cache;
+        return cache;
+    }
+
     fn resetPainters(panel: *Panel) void {
+        panel.clearFieldCache();
         for (&panel.painters) |*slot| {
             if (slot.*) |painter| painter.deinit();
             slot.* = null;
@@ -218,6 +248,7 @@ const Panel = struct {
     }
 
     fn clearDraft(panel: *Panel) void {
+        panel.clearFieldCache();
         const clip = if (panel.clipboard) |*state| state else return;
         if (clip.draft) |draft| {
             std.crypto.secureZero(u8, &draft.buffer);
@@ -931,6 +962,7 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
             self.cancelDraft(view, owner, now);
             return true;
         },
+        .clipboard_caret => return true, // Only a painted pointer occurrence can place it.
         .clipboard_pin => |id| .{ .pin, id },
         .clipboard_unpin => |id| .{ .unpin, id },
         .clipboard_remove => |id| .{ .remove, id },
@@ -1286,7 +1318,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
         },
-        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel => {}, // Surface actions are handled by their parent.
+        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -1440,6 +1472,10 @@ fn turnPopup(self: *Self, now: u64) !void {
                 if (hit == null or prior == null or !std.meta.eql(hit.?, prior.?)) continue;
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target) or target == .keyboard_capture) continue;
+                if (target == .clipboard_caret) {
+                    self.placeDraftCaret(panel, parent, hit.?, button.at.x.toDouble(), now);
+                    continue;
+                }
                 if (!self.activateClipboard(panel, parent, target, now, now))
                     try self.leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
             },
@@ -1457,6 +1493,31 @@ fn turnPopup(self: *Self, now: u64) !void {
         },
         else => {},
     }
+}
+
+fn placeDraftCaret(self: *Self, panel: *Panel, owner: *Panel, hit: Hit, x: f64, now: u64) void {
+    const field = hit.field orelse return;
+    const clip = if (panel.clipboard) |*state| state else return;
+    const draft = clip.draft orelse return;
+    if (clip.status != .draft_ready or field.revision != draft.revision or field.scale != panel.scale) return;
+    const dimensions = panel.extent orelse return;
+    const inspected = draft.view(dimensions.width, dimensions.height);
+    const line = for (inspected.lines[0..inspected.len]) |*candidate| {
+        if (candidate.number == hit.target.clipboard_caret) break candidate;
+    } else return;
+    const painter = panel.painters[@backingInt(field.font)] orelse return;
+    const cache = panel.field_cache orelse return;
+    // zig-audit: acknowledge discard
+    // reason: Hit uses the exact line just prepared in the shared cache.
+    _ = cache.prepare(painter, line.slice()) catch return;
+    const scale = @as(f32, @floatFromInt(field.scale)) / 120;
+    const position = @as(f32, @floatCast(x - @as(f64, @floatFromInt(hit.bounds.x)))) - field.origin;
+    const stop = cache.hit(position * scale) catch return;
+    const source = line.source(stop.byte) orelse return;
+    draft.click(source) catch return;
+    self.display.input.cancelActiveRepeat();
+    owner.keyboard_deadline = now + draft_idle_ms;
+    self.refreshTransient(panel);
 }
 
 fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
@@ -1656,6 +1717,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         .name = target.surface_toggle.name,
                         .launcher = self.fromLauncher(panel, hit.?),
                     }, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
+                } else if (target == .clipboard_caret) {
+                    if (panel.standalone and panel.keyboard == .focused)
+                        self.placeDraftCaret(panel, panel, hit.?, button.at.x.toDouble(), now);
                 } else if (panel.standalone and panel.keyboard == .focused and self.activateClipboard(panel, panel, target, now, now)) {
                     continue;
                 } else if (target == .popup_toggle) {
@@ -1744,6 +1808,38 @@ fn ellipsize(painter: *ui.Painter, text: []const u8, available: f32, out: []u8) 
     return out[0 .. end + ellipsis.len];
 }
 
+fn paintDraftLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, line: *const ClipboardEditor.View.Line, node: Shell.Node, y: f32, revision: u64) !void {
+    const cache = try panel.draftCache();
+    const prepared = cache.prepare(painter, line.slice()) catch |err| {
+        if (!ui.field_line.isLayoutRefusal(err)) return err;
+        // Unsupported visual layout remains display-only; don't guess a click offset.
+        return painter.drawPixelAligned(inner, line.slice(), rgb(node.color), 0, y);
+    };
+    const width: f32 = @floatFromInt(inner.bounds.width);
+    const height: f32 = @floatFromInt(inner.bounds.height);
+    var origin: f32 = 0;
+    var caret_x: ?f32 = null;
+    if (line.caret_byte) |at| {
+        const stop = try prepared.caret(try cache.displayOffset(at), .downstream);
+        const caret = painter.logicalPosition(stop.x);
+        const start = line.source(0);
+        if (panel.field_start != start) panel.field_scroll = 0;
+        panel.field_start = start;
+        panel.field_scroll = ui.field_line.reveal(painter.logicalPosition(try prepared.width()), caret, @max(0, width - 1), panel.field_scroll);
+        origin = -panel.field_scroll;
+        caret_x = @min(@max(0, width - 1), caret + origin);
+    }
+    try painter.drawVisualPixelAligned(inner, prepared, rgb(node.color), origin, y);
+    if (caret_x) |x| {
+        try inner.fillFractionalRect(.{ .x = x, .y = y, .width = 1, .height = @min(height - y, painter.lineHeight()) }, rgb(0x82beff));
+    }
+    panel.staged.append(.{
+        .bounds = inner.bounds,
+        .target = .{ .clipboard_caret = line.number },
+        .field = .{ .revision = revision, .origin = origin, .font = node.font, .scale = panel.scale },
+    });
+}
+
 fn paint(self: *Panel, frame: Window.Frame) !void {
     if (self.scale != frame.scale) {
         self.resetPainters();
@@ -1757,6 +1853,8 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     try pass.clear(rgb(0x10131e));
     const canvas = try pass.canvas();
     self.staged.count = 0;
+    const draft = if (self.clipboard) |clip| clip.draft else null;
+    const projected = if (draft) |editor| editor.view(frame.logical.width, frame.logical.height) else null;
     for (self.view.nodes[0..self.view.count]) |node| {
         if (node.x + node.width > frame.logical.width or node.y + node.height > frame.logical.height) continue;
         const rect: render.Rect = .{ .x = @intCast(node.x), .y = @intCast(node.y), .width = node.width, .height = node.height };
@@ -1773,7 +1871,8 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             .height = node.height - pad[0] - pad[2],
         } else .{ .x = 0, .y = 0, .width = node.width, .height = node.height };
         // The inner canvas clips content, not the background or painted hit area.
-        const inner = if (node.padding != null and (node.image != null or node.len != 0)) try child.child(content) else child;
+        const field = if (node.action) |action| action == .clipboard_caret else false;
+        const inner = if (node.padding != null and (node.image != null or node.len != 0 or field)) try child.child(content) else child;
         if (node.image) |handle| {
             const icon: ?Pixels = switch (handle) {
                 .tray => |id| tray_pixels: {
@@ -1790,7 +1889,7 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             };
             if (icon) |source| try drawIcon(inner, content, source);
         }
-        if (node.len > 0) {
+        if (node.len > 0 or field) {
             var label: []const u8 = node.bytes[0..node.len];
             const slot = &self.painters[@backingInt(node.font)];
             if (slot.* == null) {
@@ -1817,6 +1916,15 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             const legacy_inset: f32 = if (node.padding == null) 4 else 0;
             const width: f32 = @floatFromInt(content.width);
             const height: f32 = @floatFromInt(content.height);
+            const y = @max(0, (height - painter.lineHeight()) / 2);
+            if (field) {
+                const view = if (projected) |*value| value else continue;
+                const line = for (view.lines[0..view.len]) |*row| {
+                    if (row.number == node.action.?.clipboard_caret and same(row.slice(), label)) break row;
+                } else continue;
+                try paintDraftLine(self, inner, painter, line, node, y, draft.?.revision);
+                continue;
+            }
             var shortened: [Shell.text_capacity + ellipsis.len]u8 = undefined;
             if (node.overflow == .ellipsis)
                 label = try ellipsize(painter, label, width - 2 * legacy_inset, &shortened);
@@ -1825,7 +1933,6 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
                 .center => @max(legacy_inset, (width - try painter.width(label)) / 2),
                 .right => @max(legacy_inset, width - try painter.width(label) - legacy_inset),
             };
-            const y = @max(0, (height - painter.lineHeight()) / 2);
             try painter.drawPixelAligned(inner, label, rgb(node.color), x, y);
         }
         self.staged.add(rect, node.action);

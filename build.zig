@@ -9,6 +9,7 @@ pub fn build(b: *Build) void {
         .packages = @as([]const []const u8, &.{ "ui", "image", "window" }),
         .@"window-backends" = .wattle,
         .@"ui-grapheme-editor" = true,
+        .@"text-visual-layout" = true,
     });
     const clipboard = wattle.module("wattle_data_control");
     const wallpaper_window = wattle.module("wattle_window_cpu");

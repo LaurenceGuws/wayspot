@@ -72,6 +72,7 @@ local modules = {
         edit = function(entry) return clipboard_action("clipboard_edit", entry) end,
         save_as_new = function() return clipboard_action("clipboard_save", { handle = 0 }) end,
         cancel_edit = function() return clipboard_action("clipboard_cancel", { handle = 0 }) end,
+        place_caret = function(line) return clipboard_action("clipboard_caret", { handle = line.number }) end,
         restore = function(entry) return clipboard_action("clipboard_restore", entry) end,
         pin = function(entry) return clipboard_action("clipboard_pin", entry) end,
         unpin = function(entry) return clipboard_action("clipboard_unpin", entry) end,
@@ -268,7 +269,7 @@ local function action_available(action)
     if action.kind == "app_launch" then return apps_allowed end
     if action.kind == "clipboard_restore" or action.kind == "clipboard_pin"
        or action.kind == "clipboard_unpin" or action.kind == "clipboard_remove" or action.kind == "clipboard_edit"
-       or action.kind == "clipboard_save" or action.kind == "clipboard_cancel" then return clipboard_allowed end
+       or action.kind == "clipboard_save" or action.kind == "clipboard_cancel" or action.kind == "clipboard_caret" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
     if action.kind == "surface_toggle" then return surface_allowed end

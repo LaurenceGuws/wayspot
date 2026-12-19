@@ -215,6 +215,7 @@ pub const Action = union(enum) {
     clipboard_edit: u64,
     clipboard_save: u64,
     clipboard_cancel: u64,
+    clipboard_caret: u64,
 };
 
 /// The shell's two font roles. Renderers own their actual painter instances.
@@ -770,7 +771,7 @@ fn appId(value: Lua.Value) !AppId {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -833,5 +834,6 @@ fn action(value: Lua.Value) !Action {
         .clipboard_edit => .{ .clipboard_edit = target },
         .clipboard_save => .{ .clipboard_save = target },
         .clipboard_cancel => .{ .clipboard_cancel = target },
+        .clipboard_caret => .{ .clipboard_caret = target },
     };
 }
