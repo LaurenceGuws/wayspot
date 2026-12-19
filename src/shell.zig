@@ -6,6 +6,7 @@ const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
 const TrayFeed = @import("tray/feed.zig").Feed;
 const ClipboardList = @import("clipboard/list.zig");
+const Preview = @import("clipboard/preview.zig");
 const Notice = @import("notifications/history.zig").Presentation;
 
 const Applications = @import("apps/desktop_files.zig");
@@ -215,6 +216,7 @@ pub const Frame = struct {
     icon_count: usize = 0,
     tray: bool = false,
     clipboard: bool = false,
+    clipboard_preview: ?u64 = null,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
         var frame: Frame = .{};
@@ -242,6 +244,11 @@ pub const Frame = struct {
             var use = try value.field("clipboard");
             defer use.deinit();
             if (use.value) |field| frame.clipboard = field.boolean() orelse return error.ExpectedBoolean;
+        }
+        {
+            var field = try value.field("clipboard_preview");
+            defer field.deinit();
+            if (field.value) |n| frame.clipboard_preview = std.math.cast(u64, n.integer() orelse return error.ExpectedInteger) orelse return error.ViewValueBounds;
         }
         {
             var field = try value.field("apps_query");
@@ -463,7 +470,7 @@ pub const ViewState = struct {
     clipboard: ?ClipboardView = null,
 };
 
-/// Borrow metadata only while rendering the popup that requested it.
+/// Borrow clipboard metadata and at most one selected preview for this view.
 pub const ClipboardView = struct {
     /// Presentation state of the one live watcher request.
     pub const Status = enum { loading, ready, restoring, refused, unavailable };
@@ -471,6 +478,7 @@ pub const ClipboardView = struct {
     base: u64,
     time_seconds: i64,
     entries: []const ClipboardList.Entry,
+    preview: ?*const Preview.Result = null,
 };
 
 /// Render from the current Wayland and resident-owned facts.
@@ -507,6 +515,13 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
             .{ clip.base + index, @max(0, clip.time_seconds -| entry.created), entry.bytes, entry.image, entry.key.pinned },
         );
         try out.writeByte('}');
+        if (clip.preview) |preview| {
+            try out.print(",clipboard_preview_handle={d}", .{preview.handle});
+            if (preview.text) |*text| {
+                try out.print(",clipboard_preview_truncated={},clipboard_preview_text=", .{text.truncated});
+                try literal(&out, text.slice());
+            }
+        }
     }
     if (state.apps) |apps| {
         try out.writeAll(",apps_query=");

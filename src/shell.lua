@@ -37,6 +37,16 @@ local modules = {
             extent.needs_clipboard = true
             return extent.clipboard_entries, extent.clipboard_status
         end,
+        preview = function(entry)
+            assert(extent and extent.transient, "clipboard.preview() requires an open transient surface")
+            assert(type(entry) == "table" and type(entry.handle) == "number", "expected a clipboard entry")
+            if entry.image then return nil, "image" end
+            assert(not extent.requested_preview or extent.requested_preview == entry.handle, "one clipboard preview per view")
+            extent.needs_clipboard, extent.requested_preview = true, entry.handle
+            if extent.clipboard_preview_handle ~= entry.handle then return nil, "pending" end
+            if extent.clipboard_preview_text == nil then return nil, "unavailable" end
+            return extent.clipboard_preview_text, extent.clipboard_preview_truncated and "truncated" or "ready"
+        end,
         restore = function(entry)
             assert(type(entry) == "table" and type(entry.handle) == "number", "expected a clipboard entry")
             clipboard_allowed = true
@@ -316,7 +326,7 @@ local function wrap(spec)
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, apps = frame.needs_apps or false,
                  apps_query = frame.requested_query, icon_requests = frame.icon_requests, tray = needs_tray,
-                 clipboard = frame.needs_clipboard or false }
+                 clipboard = frame.needs_clipboard or false, clipboard_preview = frame.requested_preview }
     end
     return spec
 end

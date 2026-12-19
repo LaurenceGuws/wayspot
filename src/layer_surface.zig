@@ -6,6 +6,7 @@ const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const Control = @import("control.zig");
 const ClipboardList = @import("clipboard/list.zig");
+const Preview = @import("clipboard/preview.zig");
 const Restore = @import("clipboard/restore.zig");
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
@@ -88,6 +89,8 @@ const Panel = struct {
         base: u64,
         time_seconds: i64 = 0,
         requested: bool = false,
+        preview: ?Preview.Result = null,
+        restore_after_preview: ?[32]u8 = null,
     } = null,
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
@@ -127,6 +130,7 @@ const Panel = struct {
                     .base = clip.base,
                     .time_seconds = clip.time_seconds,
                     .entries = clip.page.slice(),
+                    .preview = if (clip.preview) |*preview| preview else null,
                 } else null,
             }) catch |err| {
                 std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
@@ -225,6 +229,7 @@ watch_attempted: bool = false,
 receipt: i32 = -1,
 clipboard_endpoint: ?[32]u8 = null,
 clipboard_fd: i32 = -1,
+clipboard_request: ?ClipboardRequest = null,
 clipboard_deadline: ?u64 = null,
 clipboard_base: u64 = 1,
 deadline: ?u64 = null,
@@ -673,42 +678,68 @@ fn refreshTransient(self: *Self, panel: *Panel) void {
     panel.refresh(self.vm);
 }
 
+const ClipboardRequest = union(enum) { list, preview: u64, restore };
+
 fn closeClipboardRequest(self: *Self) void {
     if (self.clipboard_fd >= 0) Restore.closeFd(self.clipboard_fd);
     self.clipboard_fd = -1;
     self.clipboard_deadline = null;
+    self.clipboard_request = null;
+}
+
+fn beginClipboardRequest(self: *Self, request: ClipboardRequest, bytes: []const u8, deadline: u64) bool {
+    const endpoint = if (self.clipboard_endpoint) |*value| value else return false;
+    std.debug.assert(self.clipboard_fd < 0);
+    self.clipboard_fd = Control.beginCall(endpoint, bytes) catch return false;
+    self.clipboard_request = request;
+    self.clipboard_deadline = deadline;
+    return true;
 }
 
 fn requestClipboardList(self: *Self, panel: *Panel, now: u64) void {
     const clip = if (panel.clipboard) |*value| value else return;
     if (!panel.view.clipboard or clip.requested) return;
     clip.requested = true;
-    self.clipboard_fd = if (self.clipboard_endpoint) |*endpoint|
-        Control.beginCall(endpoint, ClipboardList.request) catch -1
-    else
-        -1;
-    if (self.clipboard_fd < 0) {
+    if (!self.beginClipboardRequest(.list, ClipboardList.request, now + 2000)) {
         clip.status = .unavailable;
         self.refreshTransient(panel);
-        return;
     }
-    self.clipboard_deadline = now + 2000;
+}
+
+fn requestClipboardPreview(self: *Self, now: u64) void {
+    if (self.clipboard_fd >= 0) return;
+    const live = self.activeTransient() orelse return;
+    const panel = live.view;
+    const clip = if (panel.clipboard) |*value| value else return;
+    if (clip.status != .ready and clip.status != .refused) return;
+    const handle = panel.view.clipboard_preview orelse return;
+    if (handle < clip.base or handle - clip.base >= clip.page.len) return;
+    if (clip.preview) |preview| if (preview.handle == handle) return;
+    const entry = clip.page.items[handle - clip.base];
+    if (entry.image) return;
+    if (!self.beginClipboardRequest(.{ .preview = handle }, &Preview.packet(entry.key), now + 1000)) {
+        clip.preview = .{ .handle = handle };
+        self.refreshTransient(panel);
+    }
 }
 
 fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, now: u64) void {
     const clip = if (panel.clipboard) |*value| value else return;
-    const endpoint = if (self.clipboard_endpoint) |*value| value else return;
-    if (self.clipboard_fd >= 0 or handle < clip.base) return;
+    if (handle < clip.base) return;
     const index = handle - clip.base;
     if (index >= clip.page.len or (clip.status != .ready and clip.status != .refused)) return;
-    self.clipboard_fd = Control.beginCall(endpoint, &Restore.packet(clip.page.items[index].key, now)) catch -1;
-    if (self.clipboard_fd < 0) {
-        clip.status = .refused;
-    } else {
+    const packet = Restore.packet(clip.page.items[index].key, now);
+    if (self.clipboard_request) |request| {
+        if (request != .preview) return;
+        // Preserve the selected key and the original action time. Do not
+        // bypass the watcher's selection fence while a preview drains.
+        clip.restore_after_preview = packet;
         clip.status = .restoring;
-        self.clipboard_deadline = now + 30_000;
         parent.keyboard_deadline = now + 31_000;
-    }
+    } else if (self.beginClipboardRequest(.restore, &packet, now + 30_000)) {
+        clip.status = .restoring;
+        parent.keyboard_deadline = now + 31_000;
+    } else clip.status = .refused;
     self.refreshTransient(panel);
 }
 
@@ -716,32 +747,48 @@ fn clipboardRestoring(panel: *const Panel) bool {
     return if (panel.clipboard) |*clip| clip.status == .restoring else false;
 }
 
-/// Read completion before relinquishing the popup's authenticated restore request.
+/// Read the serialized watcher receipt before relinquishing its request.
 pub fn receiveClipboard(self: *Self, io: std.Io, now: u64) !void {
+    var bytes: [@max(128, ClipboardList.receipt_capacity, Preview.receipt_capacity)]u8 = undefined;
+    const result = Control.receive(self.clipboard_fd, &bytes) catch &.{};
+    const packet = result orelse return;
+    try self.finishClipboard(packet, std.Io.Clock.real.now(io).toSeconds(), now);
+}
+
+fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !void {
+    const request = self.clipboard_request orelse return;
+    self.closeClipboardRequest();
     const live = self.activeTransient() orelse return;
     const clip = if (live.view.clipboard) |*value| value else return;
-    var buffer: [ClipBufferSize]u8 = undefined;
-    const bytes = Control.receive(self.clipboard_fd, &buffer) catch &.{};
-    const packet = bytes orelse return;
-    self.closeClipboardRequest();
-    if (clip.status == .restoring) {
-        if (same(packet, "ok\n")) {
-            try leaveKeyboard(live.keyboard, null, now);
-            return;
-        }
-        clip.status = .refused;
-        live.keyboard.keyboard_deadline = now + 15_000;
-    } else if (ClipboardList.decode(packet)) |page| {
-        clip.page = page;
-        clip.time_seconds = std.Io.Clock.real.now(io).toSeconds();
-        clip.status = .ready;
-    } else |_| {
-        clip.status = .unavailable;
+    switch (request) {
+        .restore => {
+            if (same(packet, "ok\n")) {
+                try leaveKeyboard(live.keyboard, null, now);
+                return;
+            }
+            clip.status = .refused;
+            live.keyboard.keyboard_deadline = now + 15_000;
+        },
+        .list => if (ClipboardList.decode(packet)) |page| {
+            clip.page = page;
+            clip.time_seconds = wall_time;
+            clip.status = .ready;
+        } else |_| {
+            clip.status = .unavailable;
+        },
+        .preview => |handle| {
+            if (clip.restore_after_preview) |restore| {
+                clip.restore_after_preview = null;
+                if (self.beginClipboardRequest(.restore, &restore, now + 30_000)) return;
+                clip.status = .refused;
+                live.keyboard.keyboard_deadline = now + 15_000;
+            } else if (live.view.view.clipboard_preview == handle) {
+                clip.preview = .{ .handle = handle, .text = Preview.decode(packet) catch null };
+            } else return;
+        },
     }
     self.refreshTransient(live.view);
 }
-
-const ClipBufferSize = @max(128, ClipboardList.receipt_capacity);
 
 /// Next bounded startup or action wait, or immediate queued input.
 pub fn wait(self: *const Self, now: u64) ?u64 {
@@ -843,14 +890,9 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         self.deadline = null;
         std.log.warn("layer focus receipt timed out", .{});
     };
-    if (self.clipboard_deadline) |end| if (now >= end) {
-        self.closeClipboardRequest();
-        if (self.activeTransient()) |live| if (live.view.clipboard) |*clip| {
-            clip.status = if (clip.status == .restoring) .refused else .unavailable;
-            live.keyboard.keyboard_deadline = now + 15_000;
-            self.refreshTransient(live.view);
-        };
-    };
+    if (self.clipboard_deadline) |end| {
+        if (now >= end) try self.finishClipboard(&.{}, 0, now);
+    }
     if (!self.mounted and self.display.ready()) self.mounted = try self.mount();
     if (self.startup_deadline) |end| {
         if (self.mounted) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
@@ -882,6 +924,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     };
     try self.turnPopup(now);
     try self.turnOverlay(now);
+    self.requestClipboardPreview(now);
     for (0..16) |_| switch (try self.display.flushSome()) {
         .transferred => continue,
         .idle, .blocked, .interrupted => break,

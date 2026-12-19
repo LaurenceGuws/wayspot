@@ -19,13 +19,61 @@ local function label(entry)
     return string.format("%s%s   %s   %s", entry.pinned and "Pinned · " or "", kind, size, age(entry.age))
 end
 
+local function preview_line(line)
+    if #line <= 52 then return line end
+    local cut = 53
+    while cut > 1 and string.byte(line, cut) & 0xc0 == 0x80 do cut = cut - 1 end
+    return string.sub(line, 1, cut - 1) .. "…"
+end
+
+local function preview_rows(entry, height)
+    local content, status
+    if entry then content, status = clipboard.preview(entry) end
+    local rows = {
+        text.new {
+            height = 34, text = "Text preview", fill = 0x25334c,
+            color = 0xdce7fa, radius = 7,
+        },
+    }
+    if content == nil then
+        local caption = ({
+            pending = "Loading preview…",
+            unavailable = "Preview unavailable",
+            image = "Image preview isn’t enabled",
+        })[status] or "Select a copy"
+        rows[#rows + 1] = text.new { height = 28, text = caption, color = 0xb3c2d6 }
+        return rows
+    end
+
+    local limit = math.min(8, math.max(0, (height - 68) // 28))
+    local lines, clipped = 0, status == "truncated"
+    for line in string.gmatch(content .. "\n", "([^\n]*)\n") do
+        if lines == limit then
+            clipped = true
+            break
+        end
+        lines = lines + 1
+        if line == "" then
+            rows[#rows + 1] = layout.row { height = 24, children = {} }
+        else
+            rows[#rows + 1] = text.new {
+                height = 24, text = preview_line(line), fill = 0x212c42, color = 0xf0f4fc, radius = 4,
+            }
+        end
+    end
+    if clipped then rows[#rows + 1] = text.new { height = 24, text = "Preview shortened", color = 0xb3c2d6 } end
+    return rows
+end
+
 return function()
     local selected, visible, last_handle = 1, {}, nil
     return layer.new {
-        width = 360, height = 356,
+        width = 648, height = 356,
         view = function()
             local entries, status = clipboard.list()
             local width, height = layer.size()
+            local gap = 12
+            local list_width = math.min(252, math.floor((width - gap) / 2))
             local header = ({
                 loading = "Loading clipboard history…",
                 unavailable = "Clipboard history unavailable",
@@ -52,8 +100,14 @@ return function()
                     rows[#rows + 1] = text.new(row)
                 end
             end
-            return layout.column {
-                width = width, height = height, gap = 4, fill = 0x121a29, children = rows,
+            return layout.row {
+                width = width, height = height, gap = gap, fill = 0x121a29, children = {
+                    layout.column { width = list_width, height = height, gap = 4, children = rows },
+                    layout.column {
+                        width = width - list_width - gap, height = height, gap = 4,
+                        children = preview_rows(visible[selected], height),
+                    },
+                },
             }
         end,
         on_key = function(key)

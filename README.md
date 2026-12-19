@@ -131,7 +131,7 @@ returns focus.
 
 Set `history_directory` in the profile to an existing owner-only directory
 to opt in to clipboard capture. Open Clipboard, choose a copy, then paste
-manually in the previous app. No search or content preview is shown.
+manually in the previous app. The Lua view shows a bounded text preview for\njust the selected row. Search and image previews are not enabled.
 
 ## Canaries exercise capabilities, not built-in views
 

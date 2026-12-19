@@ -8,6 +8,7 @@ const History = @import("history.zig");
 const Control = @import("../control.zig");
 const Restore = @import("restore.zig");
 const List = @import("list.zig");
+const Preview = @import("preview.zig");
 const Self = @This();
 
 /// Resident configuration is independent of the standalone picker environment.
@@ -305,6 +306,11 @@ fn command(self: *Self, directory: i32) !void {
         if (std.mem.eql(u8, packet, List.request)) {
             var buffer: [List.receipt_capacity]u8 = undefined;
             const receipt = List.list(self.history, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);
+            return self.control.reply(receipt);
+        }
+        if (packet[0] == Preview.operation) {
+            var buffer: [Preview.receipt_capacity]u8 = undefined;
+            const receipt = Preview.read(self.history, packet, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);
             return self.control.reply(receipt);
         }
         self.staging = Restore.open(self.history, directory, packet, now, self.selection_at) catch |err| {

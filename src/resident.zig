@@ -1162,3 +1162,38 @@ test "a profile can define independent surfaces without a bar" {
     try t.expectEqualStrings("Open", frame.nodes[0].bytes[0..frame.nodes[0].len]);
     try t.expectError(error.SurfaceNameInvalid, parseLuaConfig(arena.allocator(), &vm, "return {surfaces={['../apps']={view=function() end,on_key=function() end}}}"));
 }
+
+test "a newly selected row cannot draw the previous clipboard preview" {
+    const t = std.testing;
+    const List = @import("clipboard/list.zig");
+    const Preview = @import("clipboard/preview.zig");
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local clipboard = require("wayspot.clipboard")
+        \\local text = require("wattle.text")
+        \\return { layer = { view = function()
+        \\    local copies = clipboard.list()
+        \\    local value, status = clipboard.preview(copies[2])
+        \\    return text.new { text = value or status }
+        \\end } }
+    );
+    const entries = [_]List.Entry{
+        .{ .key = .{ .id = 1, .token = @splat(1), .pinned = false }, .created = 100, .bytes = 8, .image = false },
+        .{ .key = .{ .id = 2, .token = @splat(2), .pinned = false }, .created = 101, .bytes = 8, .image = false },
+    };
+    var result: Preview.Result = .{ .handle = 9, .text = try Preview.decode("\x02\x00previous") };
+    const state: Shell.ViewState = .{
+        .width = 150,
+        .height = 60,
+        .transient = true,
+        .clipboard = .{ .status = .ready, .base = 9, .time_seconds = 102, .entries = &entries, .preview = &result },
+    };
+    const pending = try Shell.render(&vm, config.layer.?, state);
+    try t.expectEqual(@as(?u64, 10), pending.clipboard_preview);
+    try t.expectEqualStrings("pending", pending.nodes[0].bytes[0..pending.nodes[0].len]);
+    result = .{ .handle = 10, .text = try Preview.decode("\x02\x00selected") };
+    const shown = try Shell.render(&vm, config.layer.?, state);
+    try t.expectEqualStrings("selected", shown.nodes[0].bytes[0..shown.nodes[0].len]);
+}
