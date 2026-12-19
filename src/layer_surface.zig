@@ -1405,8 +1405,11 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
         if (node.len > 0) {
             const label = node.bytes[0..node.len];
             const painter = self.painter.?;
-            const width = try painter.width(label);
-            const x: f32 = @max(4, (@as(f32, @floatFromInt(node.width)) - width) / 2);
+            const x: f32 = switch (node.text_align) {
+                .left => 4,
+                .center => @max(4, (@as(f32, @floatFromInt(node.width)) - try painter.width(label)) / 2),
+                .right => @max(4, @as(f32, @floatFromInt(node.width)) - try painter.width(label) - 4),
+            };
             const y: f32 = @floatFromInt((node.height -| 17) / 2);
             try painter.draw(child, label, rgb(node.color), x, y);
         }

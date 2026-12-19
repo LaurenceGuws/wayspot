@@ -8,7 +8,7 @@ end
 local function box(spec)
     return {
         width = spec.width, height = spec.height,
-        text = spec.text, fill = spec.fill, color = spec.color,
+        text = spec.text, text_align = spec.text_align, fill = spec.fill, color = spec.color,
         hover = spec.hover, radius = spec.radius, corner_style = spec.corner_style, action = spec.action,
     }
 end
@@ -263,7 +263,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height,
-            text = node.text, fill = node.fill, color = node.color,
+            text = node.text, text_align = node.text_align, fill = node.fill, color = node.color,
             hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image,
         }
     end

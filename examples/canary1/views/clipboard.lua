@@ -20,49 +20,62 @@ local function label(entry)
 end
 
 local function preview_line(line)
-    if #line <= 52 then return line end
-    local cut = 53
+    if #line <= 120 then return line end
+    local cut = 121
     while cut > 1 and string.byte(line, cut) & 0xc0 == 0x80 do cut = cut - 1 end
     return string.sub(line, 1, cut - 1) .. "…"
 end
 
-local function preview_rows(entry, height)
+local function preview_pane(entry, width, height)
     local content, status
     if entry then content, status = clipboard.preview(entry) end
     local rows = {
         text.new {
-            height = 34, text = "Text preview", fill = 0x25334c,
-            color = 0xdce7fa, radius = 7,
+            height = 30, text = "Preview", text_align = "left", fill = 0x1c2433,
+            color = 0xcbdaec,
         },
+        layout.row { height = 10, children = {} },
     }
+    local body = {}
     if content == nil then
         local caption = ({
             pending = "Loading preview…",
             unavailable = "Preview unavailable",
-            image = "Image preview isn’t enabled",
+            image = "No image preview",
         })[status] or "Select a copy"
-        rows[#rows + 1] = text.new { height = 28, text = caption, color = 0xb3c2d6 }
-        return rows
-    end
-
-    local limit = math.min(8, math.max(0, (height - 68) // 28))
-    local lines, clipped = 0, status == "truncated"
-    for line in string.gmatch(content .. "\n", "([^\n]*)\n") do
-        if lines == limit then
-            clipped = true
-            break
-        end
-        lines = lines + 1
-        if line == "" then
-            rows[#rows + 1] = layout.row { height = 24, children = {} }
-        else
-            rows[#rows + 1] = text.new {
-                height = 24, text = preview_line(line), fill = 0x212c42, color = 0xf0f4fc, radius = 4,
+        body[1] = text.new { height = 25, text = caption, text_align = "left", color = 0xa1b0c3 }
+    else
+        local limit = math.min(12, math.max(0, (height - 70) // 21))
+        local lines, clipped = 0, status == "truncated"
+        for line in string.gmatch(content .. "\n", "([^\n]*)\n") do
+            if lines == limit then
+                clipped = true
+                break
+            end
+            lines = lines + 1
+            clipped = clipped or #line > 120
+            local columns = {
+                text.new { width = 28, text = tostring(lines), text_align = "right", color = 0x6b7e96 },
             }
+            if line ~= "" then
+                columns[2] = text.new {
+                    width = width - 60, text = preview_line(line), text_align = "left", color = 0xe0eaf6,
+                }
+            end
+            body[#body + 1] = layout.row { height = 21, gap = 10, children = columns }
+        end
+        if clipped then
+            body[#body + 1] = text.new { height = 24, text = "Preview shortened", text_align = "left", color = 0xa1b0c3 }
         end
     end
-    if clipped then rows[#rows + 1] = text.new { height = 24, text = "Preview shortened", color = 0xb3c2d6 } end
-    return rows
+    rows[#rows + 1] = layout.row {
+        height = height - 40,
+        children = {
+            layout.row { width = 10, children = {} },
+            layout.column { width = width - 20, children = body },
+        },
+    }
+    return layout.column { width = width, height = height, fill = 0x111822, radius = 9, children = rows }
 end
 
 return function()
@@ -86,12 +99,12 @@ return function()
                 last_handle, selected = visible[1].handle, 1
             end
             local rows = {
-                text.new { height = 38, text = header or "Clipboard history   ↑↓ / Enter / Esc", fill = 0x25334c, color = 0xdce7fa, radius = 7 },
+                text.new { height = 34, text = header or "Clipboard history", text_align = "left", fill = 0x25334c, color = 0xdce7fa, radius = 7 },
             }
             local count = math.min(#visible, math.max(0, math.floor((height - 42) / 36)))
             for i = count + 1, #visible do visible[i] = nil end
             for i, entry in ipairs(visible) do
-                local row = { height = 32, text = label(entry), fill = i == selected and 0x344d72 or 0x1c273b, color = 0xdce7fa, radius = 6 }
+                local row = { height = 32, text = label(entry), text_align = "left", fill = i == selected and 0x344d72 or 0x1c273b, color = 0xdce7fa, radius = 6 }
                 if status == "ready" or status == "refused" then
                     row.action = clipboard.restore(entry)
                     row.hover = 0x415d85
@@ -103,10 +116,7 @@ return function()
             return layout.row {
                 width = width, height = height, gap = gap, fill = 0x121a29, children = {
                     layout.column { width = list_width, height = height, gap = 4, children = rows },
-                    layout.column {
-                        width = width - list_width - gap, height = height, gap = 4,
-                        children = preview_rows(visible[selected], height),
-                    },
+                    preview_pane(visible[selected], width - list_width - gap, height),
                 },
             }
         end,

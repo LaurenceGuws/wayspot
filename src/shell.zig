@@ -197,6 +197,7 @@ pub const Node = struct {
     fill: ?u32 = null,
     hover: ?u32 = null,
     color: u32 = 0xffffff,
+    text_align: enum { left, center, right } = .center,
     bytes: [128]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
@@ -286,6 +287,9 @@ pub const Frame = struct {
                     const label = try checkedText(entry.value, node.bytes.len);
                     @memcpy(node.bytes[0..label.len], label);
                     node.len = label.len;
+                } else if (eq(key, "text_align")) {
+                    const alignment = entry.value.string() orelse return error.ExpectedString;
+                    node.text_align = std.meta.stringToEnum(@FieldType(Node, "text_align"), alignment) orelse return error.TextAlignment;
                 } else if (eq(key, "action")) {
                     node.action = try action(entry.value);
                 } else if (eq(key, "image")) {
