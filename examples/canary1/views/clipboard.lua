@@ -57,15 +57,21 @@ local function pin_action(entry)
 end
 
 local function history_actions(entry, width)
+    local hints = width >= 264
+    local pin = entry.pinned and "Unpin" or "Pin"
     return layout.row {
         width = width, height = 36, gap = 8,
         children = {
             button.new {
-                width = (width - 8) // 2, text = entry.pinned and "Unpin  [P]" or "Pin  [P]",
+                width = (width - 16) // 3, text = hints and "Copy  [Enter]" or "Copy", radius = 6,
+                fill = 0x344d72, hover = 0x415d85, color = 0xe0eaf6, action = clipboard.restore(entry),
+            },
+            button.new {
+                width = (width - 16) // 3, text = hints and pin .. "  [P]" or pin,
                 radius = 6, fill = 0x223248, hover = 0x344d72, color = 0xe0eaf6, action = pin_action(entry),
             },
             button.new {
-                text = "Remove  [Del]", radius = 6, fill = 0x402b39, hover = 0x573748,
+                text = hints and "Remove  [Del]" or "Remove", radius = 6, fill = 0x402b39, hover = 0x573748,
                 color = 0xf2c4ce, action = clipboard.remove(entry),
             },
         },

@@ -118,6 +118,15 @@ pub fn open(path: [:0]const u8, limits: Limits, now: i64) !Self {
             else => return error.ClipboardSchemaFailed,
         }
     }
+    {
+        const column = try prepare(db, "SELECT 1 FROM pragma_table_info('copies') WHERE name='recency'");
+        defer finalize(column);
+        switch (sql.sqlite3_step(column)) {
+            sql.SQLITE_ROW => {},
+            sql.SQLITE_DONE => try exec(db, "ALTER TABLE copies ADD COLUMN recency INTEGER"),
+            else => return error.ClipboardSchemaFailed,
+        }
+    }
     const policy = try prepare(db, "INSERT OR REPLACE INTO retention VALUES(1,?1)");
     defer finalize(policy);
     try check(sql.sqlite3_bind_int64(policy, 1, @as(i64, limits.days) * 86400));
@@ -153,6 +162,22 @@ pub fn prune(self: *Self, now: i64) !void {
     try check(sql.sqlite3_bind_int64(stmt, 2, self.limits.entries));
     try check(sql.sqlite3_bind_int64(stmt, 3, self.limits.total_bytes));
     if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardPruneFailed;
+}
+
+// Older databases start in insertion order. Both capture and an acknowledged
+// restore advance the same order, independent of clocks and retention age.
+const next_recency = "(SELECT max(coalesce(recency,id))+1 FROM copies)";
+
+/// Promote the exact echoed restore without touching its age, pin, or bytes.
+pub fn markUsed(self: *Self, key: Key, now: i64) !void {
+    const stmt = try prepare(self.db, "UPDATE copies SET recency=" ++ next_recency ++
+        " WHERE id=?1 AND token=?2 AND pinned=?3 AND created>?4-(SELECT seconds FROM retention WHERE singleton=1)");
+    defer finalize(stmt);
+    try check(sql.sqlite3_bind_int64(stmt, 1, key.id));
+    try check(sql.sqlite3_bind_blob(stmt, 2, &key.token, key.token.len, sql.SQLITE_TRANSIENT));
+    try check(sql.sqlite3_bind_int(stmt, 3, @intFromBool(key.pinned)));
+    try check(sql.sqlite3_bind_int64(stmt, 4, now));
+    if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardUpdateFailed;
 }
 
 /// Wake at the oldest expiry, rechecking wall time at least hourly.
@@ -259,7 +284,7 @@ pub fn finish(self: *Self, now: i64) !void {
         sql.SQLITE_DONE => break,
         else => return error.ClipboardComparisonFailed,
     };
-    const stmt = try prepare(self.db, "UPDATE copies SET bytes=?1,created=min(created,?2),xxh64=?4,pinned=?5 WHERE id=?3");
+    const stmt = try prepare(self.db, "UPDATE copies SET bytes=?1,created=min(created,?2),xxh64=?4,pinned=?5,recency=" ++ next_recency ++ " WHERE id=?3");
     defer finalize(stmt);
     try check(sql.sqlite3_bind_int64(stmt, 1, self.bytes));
     try check(sql.sqlite3_bind_int64(stmt, 2, oldest));

@@ -256,6 +256,10 @@ fn onRestoreSync(self: *Self, conn: *Clipboard, callback: Clipboard.Fence) !void
             stage.source = null;
             return self.discardStage();
         }
+        // The compositor confirmed the copy. Failure to record recency must
+        // not turn an already successful clipboard write into a refused one.
+        self.history.markUsed(stage.key, std.Io.Clock.real.now(self.io).toSeconds()) catch |err|
+            self.storageFailure(@errorName(err));
         self.active = stage.*;
         self.staging = null;
         self.control.reply("ok\n");

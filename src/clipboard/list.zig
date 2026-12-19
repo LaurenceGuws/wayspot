@@ -45,15 +45,15 @@ pub const Page = struct {
 pub fn list(history: *const History, now: i64, buffer: *[receipt_capacity]u8) ![]const u8 {
     const stmt = try History.prepare(history.db,
         \\WITH page AS MATERIALIZED (
-        \\  SELECT id,token,pinned,created,bytes,mime
+        \\  SELECT id,token,pinned,created,bytes,mime,coalesce(recency,id) AS recent
         \\  FROM copies CROSS JOIN retention
         \\  WHERE singleton=1 AND created > ?1-seconds AND bytes > 0
-        \\  ORDER BY pinned DESC,id DESC LIMIT ?2
+        \\  ORDER BY pinned DESC,recent DESC,id DESC LIMIT ?2
         \\)
         \\SELECT id,token,pinned,created,bytes,mime='image/png',substr(chunks.data,1,?3)
         \\FROM page LEFT JOIN chunks ON chunks.copy=page.id AND chunks.part=0
         \\  AND page.mime IN ('text/plain','text/plain;charset=utf-8','text/plain;charset=UTF-8','UTF8_STRING')
-        \\ORDER BY pinned DESC,id DESC
+        \\ORDER BY pinned DESC,recent DESC,id DESC
     );
     defer History.finalize(stmt);
     try History.check(sql.sqlite3_bind_int64(stmt, 1, now));
@@ -194,4 +194,39 @@ test "excerpts are bounded UTF-8, and image rows never include pixel bytes" {
     try t.expectEqualStrings("…", excerpt[content.len..]);
     buffer[2 + 41] = 1;
     try t.expectError(error.ClipboardMetadataInvalid, decode(buffer[0 .. 2 + 2 * entry_bytes]));
+}
+
+test "use order is exact, stable across pins, and independent of retention age" {
+    const t = std.testing;
+    var history = try History.open(":memory:", .{}, 100);
+    defer history.deinit();
+    for ([_][]const u8{ "first", "second", "pinned" }, 100..) |value, at| {
+        try history.begin("text/plain", @intCast(at));
+        try t.expect(try history.append(value));
+        try history.finish(@intCast(at));
+    }
+    // An existing database's rows have no use counter yet.
+    try History.exec(history.db, "UPDATE copies SET recency=NULL,pinned=(id=3)");
+    var buffer: [receipt_capacity]u8 = undefined;
+    var page = try decode(try list(&history, 104, &buffer));
+    const first = page.items[2].key;
+    var stale = first;
+    stale.token[0] ^= 1;
+    try history.markUsed(stale, 105);
+    page = try decode(try list(&history, 105, &buffer));
+    try t.expectEqualStrings("second", page.items[1].excerpt());
+    try history.markUsed(first, 105);
+    page = try decode(try list(&history, 105, &buffer));
+    try t.expectEqualStrings("pinned", page.items[0].excerpt());
+    try t.expectEqualStrings("first", page.items[1].excerpt());
+    try t.expectEqual(100, page.items[1].created);
+    try t.expect(History.Key.same(first, page.items[1].key));
+    try history.markUsed(first, 105);
+    try history.begin("text/plain", 105);
+    try t.expect(try history.append("fresh"));
+    try history.finish(105);
+    page = try decode(try list(&history, 105, &buffer));
+    try t.expectEqualStrings("fresh", page.items[1].excerpt());
+    try t.expectEqualStrings("first", page.items[2].excerpt());
+    try t.expectEqual(4, page.len);
 }
