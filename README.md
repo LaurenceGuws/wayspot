@@ -102,16 +102,16 @@ return {
 
 ## Example flavors
 
-Each directory is an ordinary profile with one entrypoint, `resident.lua`.
+Each directory is an ordinary profile with one entrypoint, `wayspot.lua`.
 Use one flavor at a time in a Wayland session. From the checkout:
 
 ```sh
-./zig-out/bin/wayspot resident examples/windows/resident.lua
+./zig-out/bin/wayspot resident examples/windows/wayspot.lua
 ```
 
-- [Windows-inspired](examples/windows/resident.lua): bottom taskbar and Apps popup.
-- [GNOME-inspired](examples/gnome/resident.lua): top panel with workspaces and a focused-window title.
-- [myBeautifulDesktop](examples/myBeautifulDesktop/resident.lua): small clipboard popup playground. Set `history_directory` to an existing, owner-only directory to enable capture and restore.
+- [Windows-inspired](examples/windows/wayspot.lua): bottom taskbar and Apps popup.
+- [GNOME-inspired](examples/gnome/wayspot.lua): top panel with workspaces and a focused-window title.
+- [myBeautifulDesktop](examples/myBeautifulDesktop/wayspot.lua): small clipboard popup playground. Set `history_directory` to an existing, owner-only directory to enable capture and restore.
 
 To make your own, copy a flavor directory and edit its entrypoint or its local
 `views/` files. No new build target or directory discovery is involved.
