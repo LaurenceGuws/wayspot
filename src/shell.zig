@@ -245,7 +245,7 @@ pub const Node = struct {
     bytes: [text_capacity]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
-    image: ?union(enum) { tray: u32, app: u32 } = null,
+    image: ?union(enum) { tray: u32, app: u32, clipboard: u64 } = null,
 };
 
 /// Bounded, validated geometry shared by painting and hit testing.
@@ -355,6 +355,9 @@ pub const Frame = struct {
                 } else if (eq(key, "image")) {
                     if (node.image != null) return error.MultipleImageSources;
                     node.image = .{ .tray = try number(entry.value, std.math.maxInt(u32)) };
+                } else if (eq(key, "clipboard_image")) {
+                    if (node.image != null) return error.MultipleImageSources;
+                    node.image = .{ .clipboard = std.math.cast(u64, entry.value.integer() orelse return error.ExpectedInteger) orelse return error.ViewValueBounds };
                 } else if (eq(key, "app_image")) {
                     if (node.image != null) return error.MultipleImageSources;
                     node.image = .{ .app = try number(entry.value, std.math.maxInt(u32)) };
@@ -584,6 +587,7 @@ pub const ClipboardView = struct {
     preferred: usize = 0,
     listed_query: []const u8 = "",
     preview: ?*const Preview.Result = null,
+    preview_image: ?@import("wattle_render").Extent = null,
     draft: ?*const ClipboardEditor.View = null,
     draft_notice: ?DraftNotice = null,
 };
@@ -640,6 +644,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         }
         if (clip.preview) |preview| {
             try out.print(",clipboard_preview_handle={d}", .{preview.handle});
+            if (clip.preview_image) |size| try out.print(",clipboard_preview_image={{clipboard={d},width={d},height={d}}}", .{ preview.handle, size.width, size.height });
             if (preview.text) |*text| {
                 try out.print(",clipboard_preview_truncated={},clipboard_preview_text=", .{text.truncated});
                 try literal(&out, text.slice());

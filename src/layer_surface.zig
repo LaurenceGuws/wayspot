@@ -14,6 +14,7 @@ const Edit = @import("clipboard/edit.zig");
 const History = @import("clipboard/history.zig");
 const ClipboardList = @import("clipboard/list.zig");
 const Preview = @import("clipboard/preview.zig");
+const ImagePreview = @import("clipboard/image_preview.zig");
 const Restore = @import("clipboard/restore.zig");
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
@@ -73,6 +74,7 @@ const Hits = struct {
 };
 
 const PaintedAction = struct { action: Shell.Action, at: u64 };
+const PreviewImage = struct { handle: u64, raster: ImagePreview.Raster };
 
 const Panel = struct {
     allocator: std.mem.Allocator,
@@ -110,11 +112,13 @@ const Panel = struct {
         wanted_query: ClipboardList.Query = .{},
         listed_query: ClipboardList.Query = .{},
         preview: ?Preview.Result = null,
+        image: ?PreviewImage = null,
         preferred: usize = 0,
         after_preview: ?union(enum) { restore: [32]u8, edit: ClipboardEdit, draft: History.Key } = null,
         draft: ?*ClipboardEditor = null,
         draft_notice: ?Shell.ClipboardView.DraftNotice = null,
     } = null,
+    visible_image: ?PreviewImage = null,
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
     standalone: bool = false,
@@ -163,6 +167,7 @@ const Panel = struct {
                     .preferred = clip.preferred,
                     .listed_query = clip.listed_query.text(),
                     .preview = if (clip.preview) |*preview| preview else null,
+                    .preview_image = if (clip.preview) |preview| panel.previewImageSize(preview.handle) else null,
                     .draft = if (draft_view) |*draft| draft else null,
                     .draft_notice = clip.draft_notice,
                 } else null,
@@ -198,6 +203,20 @@ const Panel = struct {
             // Initial mapping and a changed surface size still need a frame.
             if ((page_pending or preview_pending) and panel.surface.presents != 0 and
                 std.meta.eql(panel.view_extent, @as(?Window.Extent, extent))) return;
+            if (panel.visible_image) |visible| if (frame.clipboard_preview != visible.handle) {
+                visible.raster.deinit();
+                panel.visible_image = null;
+                if (panel.clipboard) |*clip| if (clip.preview) |preview| {
+                    if (preview.handle == visible.handle) clip.preview = null;
+                };
+            };
+            if (panel.clipboard) |*clip| if (clip.image) |candidate| {
+                if (frame.clipboard_preview == candidate.handle) {
+                    if (panel.visible_image) |prior| prior.raster.deinit();
+                    panel.visible_image = candidate;
+                    clip.image = null;
+                } else panel.clearPendingPreview();
+            };
             panel.view_extent = extent;
             panel.view = frame;
             if (panel.app_icons) |icons| if (panel.catalogue) |catalogue| {
@@ -213,6 +232,21 @@ const Panel = struct {
             return;
         }
         std.log.warn("application query changed again during one view render", .{});
+    }
+
+    fn previewImageSize(panel: *const Panel, handle: u64) ?render.Extent {
+        if (panel.clipboard) |*clip| if (clip.image) |*pending| {
+            if (pending.handle == handle) return pending.raster.original;
+        };
+        if (panel.visible_image) |*current| if (current.handle == handle) return current.raster.original;
+        return null;
+    }
+
+    fn clearPendingPreview(panel: *Panel) void {
+        const clip = if (panel.clipboard) |*value| value else return;
+        if (clip.image) |pending| pending.raster.deinit();
+        clip.image = null;
+        clip.preview = null;
     }
 
     fn previewReady(panel: *const Panel, handle: u64) bool {
@@ -274,6 +308,9 @@ const Panel = struct {
 
     fn close(panel: *Panel) void {
         panel.clearDraft();
+        panel.clearPendingPreview();
+        if (panel.visible_image) |visible| visible.raster.deinit();
+        panel.visible_image = null;
         panel.surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
         panel.resetPainters();
     }
@@ -332,6 +369,8 @@ watch: i32 = -1,
 watch_attempted: bool = false,
 receipt: i32 = -1,
 clipboard_endpoint: ?[32]u8 = null,
+clipboard_images: ?*ImagePreview.Slot = null,
+clipboard_image_ticket: u64 = 0,
 clipboard_fd: i32 = -1,
 clipboard_request: ?ClipboardRequest = null,
 clipboard_deadline: ?u64 = null,
@@ -783,10 +822,13 @@ fn refreshTransient(self: *Self, panel: *Panel) void {
 }
 
 const ClipboardEdit = struct { kind: Edit.Kind, key: History.Key, index: usize };
-const ClipboardRequest = union(enum) { list: ClipboardList.Query, preview: u64, restore, edit: ClipboardEdit, draft_read: History.Key, draft_save: History.Key };
+const ClipboardRequest = union(enum) { list: ClipboardList.Query, preview: u64, image_preview: u64, restore, edit: ClipboardEdit, draft_read: History.Key, draft_save: History.Key };
 const draft_idle_ms = 300_000;
 
 fn closeClipboardRequest(self: *Self) void {
+    if (self.clipboard_request) |request| if (request == .image_preview) {
+        if (self.clipboard_images.?.replace(null)) |pixels| pixels.deinit();
+    };
     if (self.clipboard_fd >= 0) Restore.closeFd(self.clipboard_fd);
     self.clipboard_fd = -1;
     self.clipboard_deadline = null;
@@ -811,7 +853,7 @@ fn requestClipboardList(self: *Self, panel: *Panel, now: u64) void {
     clip.listed_query = query;
     clip.status = .loading;
     clip.page = .{};
-    clip.preview = null;
+    panel.clearPendingPreview();
     clip.preferred = 0;
     var packet: [ClipboardList.search_tag.len + query.bytes.len]u8 = undefined;
     defer std.crypto.secureZero(u8, &packet);
@@ -836,11 +878,18 @@ fn requestClipboardPreview(self: *Self, now: u64) void {
     if (handle < clip.base or handle - clip.base >= clip.page.len) return;
     if (clip.preview) |preview| if (preview.handle == handle) return;
     const entry = clip.page.items[handle - clip.base];
-    if (entry.image) return;
-    if (!self.beginClipboardRequest(.{ .preview = handle }, &Preview.packet(entry.key), now + 1000)) {
-        clip.preview = .{ .handle = handle };
-        self.refreshTransient(panel);
-    }
+    if (entry.image) {
+        if (self.clipboard_images) |slot| {
+            self.clipboard_image_ticket += 1;
+            const bytes = ImagePreview.packet(entry.key, self.clipboard_image_ticket);
+            if (slot.replace(bytes)) |prior| prior.deinit();
+            if (self.beginClipboardRequest(.{ .image_preview = handle }, &bytes, now + 1000)) return;
+            if (slot.replace(null)) |prior| prior.deinit();
+        }
+    } else if (self.beginClipboardRequest(.{ .preview = handle }, &Preview.packet(entry.key), now + 1000)) return;
+    panel.clearPendingPreview();
+    clip.preview = .{ .handle = handle };
+    self.refreshTransient(panel);
 }
 
 fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at: u64, now: u64) void {
@@ -851,7 +900,7 @@ fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at:
     self.display.input.cancelActiveRepeat();
     const packet = Restore.packet(clip.page.items[index].key, at);
     if (self.clipboard_request) |request| {
-        if (request != .preview) return;
+        if (request != .preview and request != .image_preview) return;
         // Preserve the selected key and the original action time. Do not
         // bypass the watcher's selection fence while a preview drains.
         clip.after_preview = .{ .restore = packet };
@@ -918,7 +967,7 @@ fn cancelDraft(self: *Self, view: *Panel, owner: *Panel, now: u64) void {
     // If a save may have committed, reload on this same lease instead of
     // offering a retry or showing a page whose ordering is no longer known.
     if (reload) {
-        clip.preview = null;
+        view.clearPendingPreview();
         clip.requested = false;
         clip.base = self.clipboard_base;
         self.clipboard_base += ClipboardList.capacity;
@@ -976,7 +1025,7 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
             if (entry.image or entry.bytes > Draft.capacity) return true;
             self.display.input.cancelActiveRepeat();
             if (self.clipboard_request) |request| {
-                if (request != .preview) return true;
+                if (request != .preview and request != .image_preview) return true;
                 clip.after_preview = .{ .draft = entry.key };
                 clip.status = .draft_loading;
             } else {
@@ -1008,7 +1057,7 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
     self.display.input.cancelActiveRepeat();
     const edit: ClipboardEdit = .{ .kind = kind, .key = key, .index = index };
     if (self.clipboard_request) |request| {
-        if (request != .preview) return true;
+        if (request != .preview and request != .image_preview) return true;
         clip.after_preview = .{ .edit = edit };
         clip.status = .updating;
     } else {
@@ -1031,6 +1080,8 @@ pub fn receiveClipboard(self: *Self, io: std.Io, now: u64) !void {
 
 fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !void {
     const request = self.clipboard_request orelse return;
+    var raster = if (request == .image_preview) self.clipboard_images.?.replace(null) else null;
+    defer if (raster) |pixels| pixels.deinit();
     self.closeClipboardRequest();
     const live = self.activeTransient() orelse return;
     const clip = if (live.view.clipboard) |*value| value else return;
@@ -1066,7 +1117,7 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
             // Never reuse a painted handle for a different row after reordering.
             clip.base = self.clipboard_base;
             self.clipboard_base += ClipboardList.capacity;
-            clip.preview = null;
+            live.view.clearPendingPreview();
             clip.preferred = @min(edit.index, page.len -| 1);
             if (edit.kind != .remove) for (page.slice(), 0..) |entry, index| {
                 if (entry.key.id != edit.key.id) continue;
@@ -1104,7 +1155,7 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
                 clip.status = if (id == key.id) .draft_unchanged else .draft_saved;
                 clip.base = self.clipboard_base;
                 self.clipboard_base += ClipboardList.capacity;
-                clip.preview = null;
+                live.view.clearPendingPreview();
                 clip.preferred = 0;
                 for (page.slice(), 0..) |entry, index| {
                     if (entry.key.id != id) continue;
@@ -1117,9 +1168,18 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
                 clip.draft_notice = if (same(packet, "error:ClipboardDraftNoRoom\n")) .full else if (same(packet, "error:ClipboardEntryChanged\n")) .changed else .refused;
             }
         },
-        .preview => |handle| {
+        .preview, .image_preview => |handle| {
             if (live.view.desired_preview == handle) {
-                clip.preview = .{ .handle = handle, .text = Preview.decode(packet) catch null };
+                live.view.clearPendingPreview();
+                clip.preview = .{ .handle = handle };
+                if (request == .preview) {
+                    clip.preview.?.text = Preview.decode(packet) catch null;
+                } else if (same(packet, &.{ImagePreview.operation})) {
+                    if (raster) |pixels| {
+                        clip.image = .{ .handle = handle, .raster = pixels };
+                        raster = null;
+                    }
+                }
             }
             if (clip.after_preview) |pending| {
                 clip.after_preview = null;
@@ -1948,6 +2008,11 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
                     const entry = snapshot.find(id) orelse break :tray_pixels null;
                     const bytes = entry.pixels orelse break :tray_pixels null;
                     break :tray_pixels .{ .bytes = bytes, .width = entry.width, .height = entry.height };
+                },
+                .clipboard => |id| clipboard_pixels: {
+                    const current = if (self.visible_image) |*value| value else break :clipboard_pixels null;
+                    if (current.handle != id) break :clipboard_pixels null;
+                    break :clipboard_pixels .{ .bytes = current.raster.pixels, .width = current.raster.size.width, .height = current.raster.size.height };
                 },
                 .app => |id| app_pixels: {
                     const cache = self.app_icons orelse break :app_pixels null;

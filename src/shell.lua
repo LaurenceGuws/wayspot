@@ -42,7 +42,7 @@ end
 
 local leave_keyboard = {}
 local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed, popup_allowed
-local clipboard_allowed, surface_allowed
+local clipboard_allowed, surface_allowed, clipboard_image_allowed
 local function clipboard_action(kind, entry)
     assert(type(entry) == "table" and type(entry.handle) == "number", "expected a clipboard entry")
     clipboard_allowed = true
@@ -63,10 +63,15 @@ local modules = {
         preview = function(entry)
             assert(extent and extent.transient, "clipboard.preview() requires an open transient surface")
             assert(type(entry) == "table" and type(entry.handle) == "number", "expected a clipboard entry")
-            if entry.image then return nil, "image" end
             assert(not extent.requested_preview or extent.requested_preview == entry.handle, "one clipboard preview per view")
             extent.needs_clipboard, extent.requested_preview = true, entry.handle
             if extent.clipboard_preview_handle ~= entry.handle then return nil, "pending" end
+            if entry.image then
+                local source = extent.clipboard_preview_image
+                if not source then return nil, "unavailable" end
+                clipboard_image_allowed = entry.handle
+                return source, "image"
+            end
             if extent.clipboard_preview_text == nil then return nil, "unavailable" end
             return extent.clipboard_preview_text, extent.clipboard_preview_truncated and "truncated" or "ready"
         end,
@@ -115,7 +120,11 @@ local modules = {
             node.action = nil
             local source = assert(spec.source, "image requires a supplied source")
             if type(source) == "table" then
-                node.app_image = assert(source.app, "unknown image source")
+                if source.clipboard then
+                    node.clipboard_image = source.clipboard
+                else
+                    node.app_image = assert(source.app, "unknown image source")
+                end
             else
                 node.image = source
             end
@@ -325,15 +334,16 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         inner_w, inner_h = width - left - right, height - top - bottom
         assert(inner_w > 0 and inner_h > 0, "padding consumes the node")
     end
-    if node.text or node.fill or node.action or node.image or node.app_image then
+    if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image then
         assert(action_available(node.action), "action must come from a Wayspot module")
         assert(not node.image or needs_tray, "tray image source must come from the live tray")
         assert(not node.app_image or app_image_allowed, "application image source must come from the catalogue")
+        assert(not node.clipboard_image or node.clipboard_image == clipboard_image_allowed, "clipboard image source must come from the selected preview")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset,
             text = node.text, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, color = color,
-            hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image,
+            hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }
     end
     if node.child then
@@ -428,7 +438,7 @@ local function wrap(spec)
     spec.view = function(frame)
         input, extent, needs_snowman, needs_notifications, needs_tray = frame.desktop, frame, false, false, false
         frame.icon_set, frame.icon_requests = {}, {}
-        app_image_allowed = false
+        app_image_allowed, clipboard_image_allowed = false, nil
         local tree = view()
         input, extent = nil, nil
         local nodes = {}

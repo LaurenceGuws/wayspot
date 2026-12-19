@@ -1,6 +1,7 @@
 local clipboard = require("wayspot.clipboard")
 local button = require("wattle.button")
 local keyboard = require("wattle.keyboard")
+local image = require("wattle.image")
 local layer = require("wattle.layer")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
@@ -144,11 +145,18 @@ local function preview_pane(entry, height)
     local body_height = height - title_height
     local line_height, footer_height = 21, 24
     local body = {}
-    if content == nil then
+    if status == "image" then
+        local available = body_height - 2 * space.inset
+        if available >= line_height + footer_height then
+            body[1] = image.new { height = available - footer_height, source = content }
+            body[2] = text.new { height = footer_height, style = style.hint,
+                text = string.format("%d × %d px", content.width, content.height),
+            }
+        end
+    elseif content == nil then
         local caption = ({
             pending = "Loading preview…",
-            unavailable = "Preview unavailable",
-            image = "No image preview",
+            unavailable = entry and entry.image and "Image preview unavailable" or "Preview unavailable",
         })[status] or "Select a copy"
         body[1] = text.new { height = line_height, style = style.hint, text = caption }
     else

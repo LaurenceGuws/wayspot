@@ -148,6 +148,10 @@ recent list. Search matches literal substrings in the first 4 KiB of each
 text copy (ASCII letters ignore case); images are not searched. Arrow keys
 choose a match and Enter copies it. Esc clears search, then closes the
 surface on a second press.
+
+The preview pane fits the selected PNG without stretching and shows its
+original dimensions. Previews are limited to 8 MiB encoded and 12 million
+pixels; an unavailable preview does not prevent copying the original image.
 An unchanged draft adds nothing. A full history refuses the save instead
 of evicting another entry. **Cancel** (Esc) discards only the draft. Use
 arrows, Home/End, or Ctrl+Home/End to navigate; Tab and Enter edit the

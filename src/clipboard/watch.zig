@@ -11,6 +11,7 @@ const Draft = @import("draft.zig");
 const Edit = @import("edit.zig");
 const List = @import("list.zig");
 const Preview = @import("preview.zig");
+const ImagePreview = @import("image_preview.zig");
 const Self = @This();
 
 /// Resident configuration is independent of the standalone picker environment.
@@ -33,6 +34,7 @@ pub const Resident = struct {
     state: std.atomic.Value(State) = .init(.disabled),
     thread: ?std.Thread = null,
     stop: [2]i32 = .{ -1, -1 },
+    images: ImagePreview.Slot = .{},
 
     /// Start after the main thread blocks process signals. The parsed config
     /// and environment remain immutable and alive until deinit joins the thread.
@@ -43,6 +45,7 @@ pub const Resident = struct {
             Restore.closeFd(self.stop[0]);
             Restore.closeFd(self.stop[1]);
         }
+        self.images.io = init.io;
         self.state.store(.starting, .release);
         self.thread = try std.Thread.spawn(.{}, worker, .{ self, init, config });
     }
@@ -65,6 +68,7 @@ pub const Resident = struct {
         const thread = self.thread orelse return;
         Restore.closeFd(self.stop[1]);
         thread.join();
+        if (self.images.replace(null)) |pixels| pixels.deinit();
         Restore.closeFd(self.stop[0]);
         self.* = .{};
     }
@@ -333,6 +337,18 @@ fn command(self: *Self, directory: i32) !void {
             const wall = std.Io.Clock.real.now(self.io).toSeconds();
             const receipt = (if (packet[0] == Draft.read_tag) Draft.read(self.history, packet, wall, &buffer) else Draft.save(self.history, packet, wall, &buffer)) catch |err| return self.control.reject(err);
             return self.control.reply(receipt);
+        }
+        if (packet[0] == ImagePreview.operation) {
+            const resident = self.resident orelse return self.control.reject(error.ClipboardPreviewUnavailable);
+            if (packet.len != @sizeOf(ImagePreview.Request)) return self.control.reject(error.ClipboardPreviewUnavailable);
+            const wanted = packet[0..@sizeOf(ImagePreview.Request)].*;
+            if (!resident.images.accepts(wanted)) return self.control.reject(error.ClipboardPreviewUnavailable);
+            const raster = ImagePreview.read(self.history, wanted, std.Io.Clock.real.now(self.io).toSeconds()) catch |err| return self.control.reject(err);
+            if (!resident.images.publish(wanted, raster)) {
+                raster.deinit();
+                return self.control.reject(error.ClipboardPreviewUnavailable);
+            }
+            return self.control.reply(&.{ImagePreview.operation});
         }
         if (packet[0] == Preview.operation) {
             var buffer: [Preview.receipt_capacity]u8 = undefined;

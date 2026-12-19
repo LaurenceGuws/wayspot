@@ -304,6 +304,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     } else null;
     if (layer) |panel| if (config.clipboard) |capture| {
         panel.clipboard_endpoint = try @import("clipboard/restore.zig").endpoint(init, capture.directory);
+        panel.clipboard_images = &clipboard.images;
     };
     defer if (layer) |panel| panel.close();
     if (layer) |panel| if (app_icons) |*cache| {
