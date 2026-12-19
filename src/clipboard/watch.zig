@@ -336,7 +336,8 @@ fn serve(init: std.process.Init, config: Config, stop_fd: i32, resident: ?*Resid
     if (!try dir.tryLock(init.io, .exclusive)) return error.ClipboardHistoryAlreadyOwned;
     defer dir.unlock(init.io);
     const path = try std.mem.printSentinel(&path_buffer, "{s}/clipboard.sqlite3", .{directory}, 0);
-    var conn = try Clipboard.open(init.io, init.environ_map, "seat0");
+    var conn: Clipboard = undefined;
+    try conn.open(init.gpa, init.environ_map, "seat0");
     defer conn.deinit();
     var history = try History.open(path, config.limits, std.Io.Clock.real.now(init.io).toSeconds());
     defer history.deinit();
@@ -381,7 +382,7 @@ fn serve(init: std.process.Init, config: Config, stop_fd: i32, resident: ?*Resid
         if (more) wake = at;
         var fds: [5 + Restore.capacity]std.posix.pollfd = @splat(.{ .fd = -1, .events = std.posix.POLL.IN, .revents = 0 });
         fds[0].fd = stop_fd;
-        fds[1].fd = conn.fd();
+        fds[1].fd = try conn.fd();
         if (conn.wantsWrite()) fds[1].events |= linux.POLL.OUT;
         fds[2].fd = if (self.transfer) |t| t.reader.handle else -1;
         fds[3].fd = self.control.listener;
@@ -451,7 +452,8 @@ test "initial, marked and primary offers only send destroy, clear and marked rep
     try testing.expectEqual(@as(usize, 0), linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
     const peer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
     defer peer.close(testing.io);
-    var conn = Clipboard.Test.adopt(fds[0]);
+    var conn: Clipboard = undefined;
+    try Clipboard.Test.adopt(&conn, fds[0]);
     defer conn.deinit();
     const Kind = enum { startup, sensitive, primary, ordinary };
     for ([_]Kind{ .startup, .sensitive, .primary, .ordinary }) |kind| {
@@ -464,7 +466,7 @@ test "initial, marked and primary offers only send destroy, clear and marked rep
         try testing.expect(self.pending == null);
         try testing.expectEqual(kind == .ordinary, self.transfer != null);
         if (kind == .ordinary) break;
-        try testing.expectEqual(@as(usize, 8), try Clipboard.Test.flush(&conn));
+        try testing.expectEqual(@as(usize, 8), try conn.flush());
         try Clipboard.Test.expectDestroy(peer.handle, object.raw.id);
     }
     try self.onDevice(&conn, .{ .selection = null });
@@ -509,7 +511,8 @@ test "denied restore without compositor echo retires the source and never retrie
     var fds: [2]i32 = undefined;
     try t.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds));
     defer Restore.closeFd(fds[1]);
-    var conn = Clipboard.Test.adopt(fds[0]);
+    var conn: Clipboard = undefined;
+    try Clipboard.Test.adopt(&conn, fds[0]);
     defer conn.deinit();
     var self: Self = .{ .io = t.io, .history = &h };
     const key: History.Key = .{ .id = 1, .pinned = false, .token = @splat(0) };
@@ -526,6 +529,6 @@ test "denied restore without compositor echo retires the source and never retrie
     try self.onRestoreSync(&conn, callback);
     try t.expect(self.active == null and self.staging == null and self.fence == null);
     try t.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(file, linux.F.GETFD, 0)));
-    try t.expectEqual(@as(usize, 8), try Clipboard.Test.flush(&conn));
+    try t.expectEqual(@as(usize, 8), try conn.flush());
     try Clipboard.Test.expectDestroy(fds[1], source.raw.id);
 }

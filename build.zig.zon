@@ -6,7 +6,7 @@
     .dependencies = .{
         .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#3ae8ffd3a00a2992df85124fa1a839390fb084f4", .hash = "lua_mod-0.1.0-dev-Y3AD4aN3AAA119cE4C9zcsViGZJmhAIXnJ98b_5SxG-J" },
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
-        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#05a2d5c17353a6d605cbd32fcb8d1d38130f75e5", .hash = "wattle-0.1.0-LJ0dhER0ugFIjivdttRa6eJ195og3OxPf9NJCg2DN9R_" },
+        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#bdced4948bb94a0da38c853c9fb9ab3917bcc699", .hash = "wattle-0.1.0-LJ0dhLyPuQF8W7aQKGYZmjkc20HriPdZ-BHAIJ_9x9WU" },
     },
     .paths = .{
         ".zigversion",
