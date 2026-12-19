@@ -1216,7 +1216,7 @@ test "nested Lua padding insets contents without shrinking the painted button" {
         \\        button.new {
         \\            height = 32, padding = {left=10,right=2,top=3,bottom=1},
         \\            fill = 1, action = clipboard.restore({handle=7}),
-        \\            child = layout.row { padding = 2, children = {text.new {text="a",padding=0}} },
+        \\            child = layout.row { padding = 2, children = {text.new {text="a",padding=0,font="monospace"}} },
         \\        },
         \\        text.new { height = 20, text = "next" },
         \\    } }
@@ -1231,6 +1231,8 @@ test "nested Lua padding insets contents without shrinking the painted button" {
     const child = frame.nodes[1];
     try t.expectEqual(@as([4]u32, .{ 17, 10, 74, 24 }), .{ child.x, child.y, child.width, child.height });
     try t.expectEqual(@as(?[4]u32, @splat(0)), child.padding);
+    try t.expectEqual(Shell.Font.monospace, child.font);
+    try t.expectEqual(Shell.Font.ui, frame.nodes[2].font);
     try t.expectEqual(@as(u32, 40), frame.nodes[2].y);
     try t.expectEqual(@as(?[4]u32, null), frame.nodes[2].padding);
     try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 20, .height = 70 }));
@@ -1249,4 +1251,50 @@ test "Lua padding rejects invalid units and unknown sides at render time" {
         const config = try parseLuaConfig(t.allocator, &vm, source);
         try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 60, .height = 40 }));
     }
+}
+
+test "explicit Lua fields beat styles and only typography passes to descendants" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layout = require("wattle.layout")
+        \\local text = require("wattle.text")
+        \\local pane = {font="monospace", color=0xabcdef, fill=0x101820, padding=4}
+        \\local label = {color=0x405060}
+        \\return { layer = { view = function()
+        \\    return layout.column {style=pane, children={
+        \\        text.new {height=21, text="inherited"},
+        \\        layout.row {height=21, children={
+        \\            text.new {width=40, text="styled", style=label},
+        \\            text.new {text="explicit", style=label, color=0x708090, font="ui"},
+        \\        }},
+        \\    }}
+        \\end } }
+    );
+    const frame = try Shell.render(&vm, config.layer.?, .{ .width = 100, .height = 65 });
+    try t.expectEqual(4, frame.count);
+    const inherited = frame.nodes[1];
+    try t.expectEqual(Shell.Font.monospace, inherited.font);
+    try t.expectEqual(@as(u32, 0xabcdef), inherited.color);
+    try t.expectEqual(@as(u32, 4), inherited.x);
+    try t.expect(inherited.fill == null and inherited.padding == null);
+    try t.expectEqual(@as(u32, 0x405060), frame.nodes[2].color);
+    try t.expectEqual(Shell.Font.monospace, frame.nodes[2].font);
+    try t.expectEqual(@as(u32, 0x708090), frame.nodes[3].color);
+    try t.expectEqual(Shell.Font.ui, frame.nodes[3].font);
+}
+
+test "Lua style tables cannot smuggle layout or actions" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\return {layer={view=function()
+        \\    return require("wattle.text").new {text="x",style={width=20}}
+        \\end}}
+    );
+    try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 50, .height = 32 }));
 }

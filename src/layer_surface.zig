@@ -4,6 +4,7 @@ const wattle = @import("wattle_panel_window");
 const Window = wattle.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
+const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
 const Control = @import("control.zig");
 const Edit = @import("clipboard/edit.zig");
 const History = @import("clipboard/history.zig");
@@ -70,7 +71,7 @@ const Panel = struct {
     output_len: usize,
     surface: *Window.Surface,
     renderer: *render.Renderer,
-    painter: ?*ui.Painter = null,
+    painters: [@typeInfo(Shell.Font).@"enum".field_names.len]?*ui.Painter = @splat(null),
     scale: u32 = 0,
     extent: ?Window.Extent = null,
     view: Shell.Frame = .{},
@@ -198,9 +199,16 @@ const Panel = struct {
         if (!std.meta.eql(before, after)) panel.surface.invalidate();
     }
 
+    fn resetPainters(panel: *Panel) void {
+        for (&panel.painters) |*slot| {
+            if (slot.*) |painter| painter.deinit();
+            slot.* = null;
+        }
+    }
+
     fn close(panel: *Panel) void {
         panel.surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
-        if (panel.painter) |painter| painter.deinit();
+        panel.resetPainters();
     }
 };
 
@@ -1468,10 +1476,8 @@ fn textLineTop(height: f32, line_height: f32, scale: u32) f32 {
 }
 
 fn paint(self: *Panel, frame: Window.Frame) !void {
-    if (self.scale != frame.scale or self.painter == null) {
-        if (self.painter) |painter| painter.deinit();
-        self.painter = null;
-        self.painter = try ui.Painter.init(self.allocator, self.renderer, .{ .font_size = 14, .scale = @as(f32, @floatFromInt(frame.scale)) / 120 });
+    if (self.scale != frame.scale) {
+        self.resetPainters();
         self.scale = frame.scale;
     }
     const pixels = std.mem.sliceAsBytes(frame.pixels);
@@ -1517,7 +1523,28 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
         }
         if (node.len > 0) {
             const label = node.bytes[0..node.len];
-            const painter = self.painter.?;
+            const slot = &self.painters[@backingInt(node.font)];
+            if (slot.* == null) {
+                const scale = @as(f32, @floatFromInt(frame.scale)) / 120;
+                const monospace = node.font == .monospace;
+                const path = if (monospace) self.config.monospace_font else null;
+                if (path) |file| {
+                    slot.* = ui.Painter.initPath(self.allocator, self.renderer, .{
+                        .font_size = 14,
+                        .scale = scale,
+                        .primary = file,
+                    }) catch |err| blk: {
+                        std.log.warn("shell monospace font unavailable; using bundled face: {t}", .{err});
+                        break :blk null;
+                    };
+                }
+                if (slot.* == null) slot.* = try ui.Painter.init(self.allocator, self.renderer, .{
+                    .font_size = 14,
+                    .scale = scale,
+                    .primary = if (monospace) mono_font else null,
+                });
+            }
+            const painter = slot.*.?;
             const legacy_inset: f32 = if (node.padding == null) 4 else 0;
             const width: f32 = @floatFromInt(content.width);
             const height: f32 = @floatFromInt(content.height);
@@ -1576,4 +1603,24 @@ test "launcher placement uses logical geometry and clamps at the output edges" {
     right_button.x = 1150;
     try t.expectEqual(920, launcherOffset(bar, panel, right_button, overlay, output, 8).?.x);
     try t.expect(launcherOffset(bar, .{ .width = 1000, .height = 45 }, button, overlay, output, 8) == null);
+}
+
+test "the preview face advances one cell for letters, whitespace and punctuation" {
+    const t = std.testing;
+    const renderer = try render.Renderer.init(t.allocator, .{ .limits = .{
+        .max_textures = 1,
+        .max_texture_bytes = 8192,
+        .max_total_texture_bytes = 8192,
+    } });
+    defer renderer.deinit();
+    for ([_]f32{ 1, 1.5 }) |scale| {
+        const painter = try ui.Painter.init(t.allocator, renderer, .{ .font_size = 14, .scale = scale, .primary = mono_font });
+        defer painter.deinit();
+        const cell = try painter.width("0");
+        try t.expect(cell > 0);
+        for ([_][]const u8{ "i", "W", " ", "+", "-", ">", "=", "[", "]", "(", ")", "{", "}" }) |glyph| {
+            try t.expectApproxEqAbs(cell, try painter.width(glyph), 0.0001);
+        }
+        try t.expectApproxEqAbs(cell * 8, try painter.width("-> == []"), 0.0001);
+    }
 }

@@ -5,12 +5,24 @@ local function copy(from)
     return to
 end
 
+-- Styles are just reusable values. Geometry and actions are authored on the box.
+local style_fields = { "padding", "text_align", "font", "color", "fill", "hover", "radius", "corner_style" }
+local allowed_style = {}
+for _, field in ipairs(style_fields) do allowed_style[field] = true end
+
 local function box(spec)
-    return {
-        width = spec.width, height = spec.height, padding = spec.padding,
-        text = spec.text, text_align = spec.text_align, fill = spec.fill, color = spec.color,
-        hover = spec.hover, radius = spec.radius, corner_style = spec.corner_style, action = spec.action,
-    }
+    local style = spec.style
+    if style ~= nil then
+        assert(type(style) == "table", "expected a style table")
+        for key in pairs(style) do assert(allowed_style[key], "unknown style field") end
+    end
+    local node = { width = spec.width, height = spec.height, text = spec.text, action = spec.action }
+    for _, field in ipairs(style_fields) do
+        local value = spec[field]
+        if value == nil and style then value = style[field] end
+        node[field] = value
+    end
+    return node
 end
 
 local function stack(spec, vertical)
@@ -274,8 +286,11 @@ end
 
 -- Compile the authored tree to bounded geometry. This is the same geometry
 -- the host paints and hit-tests. No widget here knows what a workspace is.
-local function resolve(node, x, y, available_w, available_h, frame, depth)
+local function resolve(node, x, y, available_w, available_h, frame, depth, font, color)
     assert(depth <= 12, "view nesting exceeds 12")
+    -- Only typography crosses a box boundary; padding/fill are not inherited.
+    if node.font ~= nil then font = node.font end
+    if node.color ~= nil then color = node.color end
     local width, height = node.width or available_w, node.height or available_h
     assert(width > 0 and height > 0 and width <= available_w and height <= available_h,
            "node does not fit")
@@ -294,7 +309,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset,
-            text = node.text, text_align = node.text_align, fill = node.fill, color = node.color,
+            text = node.text, text_align = node.text_align, font = font, fill = node.fill, color = color,
             hover = node.hover, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image,
         }
     end
@@ -303,12 +318,12 @@ local function resolve(node, x, y, available_w, available_h, frame, depth)
         local child_height = node.child.height or inner_h
         assert(child_width <= inner_w and child_height <= inner_h, "button child does not fit")
         resolve(node.child, inner_x + (inner_w - child_width) // 2, inner_y + (inner_h - child_height) // 2,
-                inner_w, inner_h, frame, depth + 1)
+                inner_w, inner_h, frame, depth + 1, font, color)
     end
     if node.children then
         local dx, dy = 0, 0
         for _, child in ipairs(node.children) do
-            local w, h = resolve(child, inner_x + dx, inner_y + dy, inner_w - dx, inner_h - dy, frame, depth + 1)
+            local w, h = resolve(child, inner_x + dx, inner_y + dy, inner_w - dx, inner_h - dy, frame, depth + 1, font, color)
             if node.vertical then dy = dy + h + node.gap else dx = dx + w + node.gap end
             assert(dx >= 0 and dy >= 0, "negative layout offset")
         end

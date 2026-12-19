@@ -98,6 +98,7 @@ pub const max_surfaces = 8;
 /// Placement and reservation policy for one authored surface.
 pub const Layer = struct {
     output: ?[]const u8 = null,
+    monospace_font: ?[]const u8 = null,
     edge: enum { top, bottom, left, right } = .bottom,
     width: u32 = 928,
     height: u32 = 52,
@@ -129,7 +130,7 @@ pub const Layer = struct {
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "width") or eq(key, "height") or eq(key, "output")))
+            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font")))
                 return error.SurfaceConfig;
             if (eq(key, "view")) {
                 config.view = try vm.retain(entry.value);
@@ -140,6 +141,10 @@ pub const Layer = struct {
                 config.popup = try Popup.parse(vm, entry.value);
             } else if (eq(key, "output")) {
                 config.output = try allocator.dupe(u8, try checkedText(entry.value, 96));
+            } else if (eq(key, "monospace_font")) {
+                const path = try checkedText(entry.value, 1024);
+                if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.ViewFontPath;
+                config.monospace_font = try allocator.dupe(u8, path);
             } else if (eq(key, "edge")) {
                 config.edge = std.meta.stringToEnum(@FieldType(Layer, "edge"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerEdge;
             } else if (eq(key, "reserve")) {
@@ -189,6 +194,9 @@ pub const Action = union(enum) {
     clipboard_remove: u64,
 };
 
+/// The shell's two font roles. Renderers own their actual painter instances.
+pub const Font = enum { ui, monospace };
+
 /// One copied rectangle with optional paint, text, and click action.
 pub const Node = struct {
     x: u32 = 0,
@@ -203,6 +211,7 @@ pub const Node = struct {
     hover: ?u32 = null,
     color: u32 = 0xffffff,
     text_align: enum { left, center, right } = .center,
+    font: Font = .ui,
     bytes: [128]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
@@ -298,6 +307,8 @@ pub const Frame = struct {
                     var inset: [4]u32 = undefined;
                     for (&inset) |*side| side.* = try number(sides.next() orelse return error.ViewPadding, 8192);
                     node.padding = inset;
+                } else if (eq(key, "font")) {
+                    node.font = std.meta.stringToEnum(Font, entry.value.string() orelse return error.ExpectedString) orelse return error.ViewFont;
                 } else if (eq(key, "text_align")) {
                     const alignment = entry.value.string() orelse return error.ExpectedString;
                     node.text_align = std.meta.stringToEnum(@FieldType(Node, "text_align"), alignment) orelse return error.TextAlignment;

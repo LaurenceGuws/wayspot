@@ -151,7 +151,16 @@ It imports built-in modules by the capability they expose:
   Rows, columns, buttons and text accept `padding = 8` or named sides like
   `padding = { left = 12, right = 12 }` (omitted sides are zero). Padding is
   inside the box and does not shrink a button's hit rectangle. `gap` separates
-  siblings; a layer's `margin` remains outside the surface.
+  siblings; a layer's `margin` remains outside the surface. Text defaults to
+  `font = "ui"`; `font = "monospace"` selects JetBrains Mono NL without
+  programming ligatures. The clipboard preview uses it for payload text and
+  line numbers, not for its buttons or list captions.
+  The example's `theme.lua` defines the palette, spacing and named styles.
+  A node's explicit fields override its `style` table; only `font` and `color`
+  inherit through child boxes. Styles do not set dimensions, actions or content.
+  Set `monospace_font` to an absolute font path on the surface (the clipboard
+  forwards this from its theme) to select another face. If it cannot be loaded,
+  Wayspot logs the failure and uses the bundled monospace face.
 - `snowman.workspaces` and `snowman.windows` expose `list()` for the
   current output. When the Snowman feed is unavailable, the result is
   `nil, "unavailable"`, not an empty list.

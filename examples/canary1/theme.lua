@@ -1,0 +1,33 @@
+-- This is ordinary profile Lua: shared values, not selectors or hidden defaults.
+local palette = {
+    surface = 0x121a29, pane = 0x111822, pane_heading = 0x1c2433,
+    title = 0x25334c, row = 0x1c273b, selected = 0x344d72,
+    hover = 0x415d85, button = 0x223248, warning = 0x402b39, warning_hover = 0x573748,
+    heading = 0xdce7fa, text = 0xe0eaf6, subheading = 0xcbdaec,
+    muted = 0xa6b8ce, hint = 0xa1b0c3, gutter = 0x6b7e96, warning_text = 0xf2c4ce,
+}
+local space = { inset = 12, pane_gap = 12, gap = 8, rows = 4, horizontal = { left = 10, right = 10 } }
+
+return {
+    palette = palette,
+    space = space,
+    -- Optional absolute path to the profile's monospace face (for example Iosevka).
+    -- With no override, the packaged no-ligature face keeps this example portable.
+    monospace_font = nil,
+    styles = {
+        surface = { fill = palette.surface, padding = space.inset },
+        title = { padding = space.horizontal, text_align = "left", radius = 7, fill = palette.title, color = palette.heading },
+        pane = { fill = palette.pane, radius = 9 },
+        pane_heading = { padding = space.horizontal, fill = palette.pane_heading, color = palette.subheading, text_align = "left" },
+        row = { padding = { left = space.horizontal.left, right = space.horizontal.right, top = 1, bottom = 1 }, fill = palette.row, hover = palette.hover, radius = 6 },
+        label = { padding = 0, text_align = "left", color = palette.text },
+        metadata = { padding = 0, text_align = "left", color = palette.muted },
+        code = { font = "monospace", color = palette.text, padding = space.inset },
+        gutter = { padding = 0, color = palette.gutter, text_align = "right" },
+        code_line = { padding = 0, text_align = "left" },
+        hint = { padding = 0, font = "ui", text_align = "left", color = palette.hint },
+        copy = { padding = 0, radius = 6, fill = palette.selected, hover = palette.hover, color = palette.text },
+        button = { padding = 0, radius = 6, fill = palette.button, hover = palette.selected, color = palette.text },
+        warning_button = { padding = 0, radius = 6, fill = palette.warning, hover = palette.warning_hover, color = palette.warning_text },
+    },
+}

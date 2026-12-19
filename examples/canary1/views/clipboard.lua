@@ -5,10 +5,10 @@ local layer = require("wattle.layer")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
 
-local inset, pane_gap, gap = 12, 12, 8
-local title_height, row_height, row_gap = 34, 42, 4
-local horizontal = { left = 10, right = 10 }
-local row_padding = { left = horizontal.left, right = horizontal.right, top = 1, bottom = 1 }
+local theme = require("theme")
+local palette, space, style = theme.palette, theme.space, theme.styles
+
+local title_height, row_height = 34, 42
 
 local function age(seconds)
     if seconds < 60 then return "just now" end
@@ -37,22 +37,22 @@ local function history_row(entry, width, selected, interactive)
     elseif not caption or caption == "" then
         caption = "Text without an excerpt"
     end
-    local fill = selected and 0x344d72 or 0x1c273b
-    local line_height = (row_height - row_padding.top - row_padding.bottom) // 2
+    local fill = selected and palette.selected or nil
+    local line_height = (row_height - style.row.padding.top - style.row.padding.bottom) // 2
     local children = {
         text.new {
-            height = line_height, padding = 0, text_align = "left", color = 0xe0eaf6,
-            text = shorten(caption, math.max(4, (width - horizontal.left - horizontal.right) // 8)),
+            height = line_height, style = style.label,
+            text = shorten(caption, math.max(4, (width - space.horizontal.left - space.horizontal.right) // 8)),
         },
-        text.new { height = line_height, padding = 0, text = metadata(entry), text_align = "left", color = 0xa6b8ce },
+        text.new { height = line_height, style = style.metadata, text = metadata(entry) },
     }
     if interactive then
         return button.new {
-            height = row_height, padding = row_padding, fill = fill, hover = 0x415d85, radius = 6,
+            height = row_height, style = style.row, fill = fill,
             action = clipboard.restore(entry), child = layout.column { children = children },
         }
     end
-    return layout.column { height = row_height, padding = row_padding, fill = fill, radius = 6, children = children }
+    return layout.column { height = row_height, style = style.row, fill = fill, children = children }
 end
 
 local function pin_action(entry)
@@ -63,19 +63,19 @@ local function history_actions(entry, width)
     local hints = width >= 264
     local pin = entry.pinned and "Unpin" or "Pin"
     return layout.row {
-        width = width, height = 36, gap = gap,
+        width = width, height = 36, gap = space.gap,
         children = {
             button.new {
-                width = (width - 2 * gap) // 3, text = hints and "Copy  [Enter]" or "Copy", radius = 6, padding = 0,
-                fill = 0x344d72, hover = 0x415d85, color = 0xe0eaf6, action = clipboard.restore(entry),
+                width = (width - 2 * space.gap) // 3, style = style.copy,
+                text = hints and "Copy  [Enter]" or "Copy", action = clipboard.restore(entry),
             },
             button.new {
-                width = (width - 2 * gap) // 3, text = hints and pin .. "  [P]" or pin, padding = 0,
-                radius = 6, fill = 0x223248, hover = 0x344d72, color = 0xe0eaf6, action = pin_action(entry),
+                width = (width - 2 * space.gap) // 3, style = style.button,
+                text = hints and pin .. "  [P]" or pin, action = pin_action(entry),
             },
             button.new {
-                text = hints and "Remove  [Del]" or width >= 188 and "Remove" or "Del", radius = 6, padding = 0, fill = 0x402b39, hover = 0x573748,
-                color = 0xf2c4ce, action = clipboard.remove(entry),
+                style = style.warning_button, text = hints and "Remove  [Del]" or width >= 188 and "Remove" or "Del",
+                action = clipboard.remove(entry),
             },
         },
     }
@@ -85,8 +85,7 @@ local function preview_pane(entry, width, height)
     local content, status
     if entry then content, status = clipboard.preview(entry) end
     local heading = text.new {
-        height = title_height, padding = horizontal, text = "Preview", text_align = "left",
-        fill = 0x1c2433, color = 0xcbdaec,
+        height = title_height, style = style.pane_heading, text = "Preview",
     }
     local body_height = height - title_height
     local line_height, footer_height = 21, 24
@@ -97,9 +96,9 @@ local function preview_pane(entry, width, height)
             unavailable = "Preview unavailable",
             image = "No image preview",
         })[status] or "Select a copy"
-        body[1] = text.new { height = line_height, padding = 0, text = caption, text_align = "left", color = 0xa1b0c3 }
+        body[1] = text.new { height = line_height, style = style.hint, text = caption }
     else
-        local limit = math.min(12, math.max(0, (body_height - 2 * inset - footer_height) // line_height))
+        local limit = math.min(12, math.max(0, (body_height - 2 * space.inset - footer_height) // line_height))
         local lines, clipped = 0, status == "truncated"
         for line in string.gmatch(content .. "\n", "([^\n]*)\n") do
             if lines == limit then
@@ -109,24 +108,24 @@ local function preview_pane(entry, width, height)
             lines = lines + 1
             clipped = clipped or #line > 120
             local columns = {
-                text.new { width = 28, padding = 0, text = tostring(lines), text_align = "right", color = 0x6b7e96 },
+                text.new { width = 28, style = style.gutter, text = tostring(lines) },
             }
             if line ~= "" then
                 columns[2] = text.new {
-                    padding = 0, text = shorten(line, 120), text_align = "left", color = 0xe0eaf6,
+                    style = style.code_line, text = shorten(line, 120),
                 }
             end
-            body[#body + 1] = layout.row { height = line_height, gap = gap, children = columns }
+            body[#body + 1] = layout.row { height = line_height, gap = space.gap, children = columns }
         end
         if clipped then
-            body[#body + 1] = text.new { height = footer_height, padding = 0, text = "Preview shortened", text_align = "left", color = 0xa1b0c3 }
+            body[#body + 1] = text.new { height = footer_height, style = style.hint, text = "Preview shortened" }
         end
     end
     return layout.column {
-        width = width, height = height, fill = 0x111822, radius = 9,
+        width = width, height = height, style = style.pane,
         children = {
             heading,
-            layout.column { height = body_height, padding = inset, children = body },
+            layout.column { height = body_height, style = style.code, children = body },
         },
     }
 end
@@ -134,16 +133,16 @@ end
 return function()
     local selected, visible, last_handle = 1, {}, nil
     return layer.new {
-        width = 684, height = 426,
+        width = 684, height = 426, monospace_font = theme.monospace_font,
         view = function()
             local entries, status, preferred = clipboard.list()
             local width, height = layer.size()
-            local inner_w, inner_h = width - 2 * inset, height - 2 * inset
+            local inner_w, inner_h = width - 2 * space.inset, height - 2 * space.inset
             if inner_w < 180 or inner_h < 96 then
                 visible = {}
-                return text.new { fill = 0x121a29, text = "Clipboard needs more room" }
+                return text.new { fill = palette.surface, text = "Clipboard needs more room" }
             end
-            local list_width = math.min(272, (inner_w - pane_gap) // 2)
+            local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
             local header = ({
                 loading = "Loading clipboard history…",
                 unavailable = "Clipboard history unavailable",
@@ -160,26 +159,26 @@ return function()
             local refused = status == "edit_refused" or status == "refused"
             local rows = {
                 text.new {
-                    height = title_height, padding = horizontal, text = header or "Clipboard history", text_align = "left", radius = 7,
-                    fill = refused and 0x402b39 or 0x25334c, color = refused and 0xf2c4ce or 0xdce7fa,
+                    height = title_height, style = style.title, text = header or "Clipboard history",
+                    fill = refused and palette.warning or nil, color = refused and palette.warning_text or nil,
                 },
             }
-            local count = math.min(#visible, math.max(0, (inner_h - title_height) // (row_height + row_gap)))
+            local count = math.min(#visible, math.max(0, (inner_h - title_height) // (row_height + space.rows)))
             selected = math.max(1, math.min(selected, count))
             for i = count + 1, #visible do visible[i] = nil end
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
             for i, entry in ipairs(visible) do
                 rows[#rows + 1] = history_row(entry, list_width, i == selected, interactive)
             end
-            local right_width = inner_w - list_width - pane_gap
+            local right_width = inner_w - list_width - space.pane_gap
             local entry = visible[selected]
             local actions = entry and interactive and inner_h >= 154 and right_width >= 150
-            local right = { preview_pane(entry, right_width, actions and inner_h - 36 - gap or inner_h) }
+            local right = { preview_pane(entry, right_width, actions and inner_h - 36 - space.gap or inner_h) }
             if actions then right[2] = history_actions(entry, right_width) end
             return layout.row {
-                width = width, height = height, padding = inset, gap = pane_gap, fill = 0x121a29, children = {
-                    layout.column { width = list_width, gap = row_gap, children = rows },
-                    layout.column { width = right_width, gap = gap, children = right },
+                width = width, height = height, style = style.surface, gap = space.pane_gap, children = {
+                    layout.column { width = list_width, gap = space.rows, children = rows },
+                    layout.column { width = right_width, gap = space.gap, children = right },
                 },
             }
         end,
