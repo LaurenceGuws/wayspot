@@ -66,7 +66,7 @@ pub const root: G.Command = .{
         }, .children = &.{.{ .name = "rotate", .description = "Request wallpaper rotation", .action = .rotate, .delimiter = .forbidden }} },
         .{ .name = "tray", .description = "Run the status notifier watcher", .action = .tray, .delimiter = .forbidden },
         .{ .name = "resident", .description = "Run the unified desktop resident", .action = .resident, .literal_arguments = true, .arguments = &.{
-            .{ .name = "CONFIG", .description = "Resident JSON configuration path" },
+            .{ .name = "CONFIG", .description = "Override the default Wayspot config in the XDG config directory", .min = 0 },
         }, .children = &.{.{ .name = "status", .description = "Query the resident status", .action = .status, .delimiter = .forbidden }} },
         .{ .name = "picker", .description = "Summon the resident picker", .action = .picker, .delimiter = .forbidden, .help_standalone = true, .children = &.{
             .{ .name = "dismiss", .description = "Dismiss the resident picker", .action = .dismiss, .delimiter = .forbidden },
@@ -149,6 +149,7 @@ test "grammar preserves capability routing and literal argument boundaries" {
         .{ .argv = &.{ "wallpaper", "rotate" }, .action = .rotate },
         .{ .argv = &.{ "wallpaper", "--" }, .action = .wallpaper },
         .{ .argv = &.{"tray"}, .action = .tray },
+        .{ .argv = &.{"resident"}, .action = .resident },
         .{ .argv = &.{ "resident", "status" }, .action = .status },
         .{ .argv = &.{ "resident", "-config" }, .action = .resident },
         .{ .argv = &.{"picker"}, .action = .picker },
@@ -158,7 +159,7 @@ test "grammar preserves capability routing and literal argument boundaries" {
         .{ .argv = &.{ "completion", "pwsh" }, .action = .completion },
     }) |case| try std.testing.expectEqual(case.action, admit(case.argv, &scratch).invoke.action);
     for ([_][]const []const u8{
-        &.{"wallpaper"},          &.{"resident"},                      &.{"clipboard"},            &.{"completion"},
+        &.{"wallpaper"},          &.{ "resident", "one", "extra" },    &.{"clipboard"},            &.{"completion"},
         &.{ "tray", "extra" },    &.{ "resident", "status", "extra" }, &.{ "clipboard", "watch" }, &.{ "notifications", "unknown" },
         &.{ "completion", "sh" }, &.{ "picker", "unknown" },
     }) |argv| try std.testing.expect(admit(argv, &scratch) == .failure);

@@ -199,7 +199,7 @@ def offline(root, env, marker, recorder, baseline):
     )]
     lists.append(("notifications", "history"))
     invalid = [
-        ("completion",), ("completion", "sh"), ("wallpaper",), ("resident",),
+        ("completion",), ("completion", "sh"), ("wallpaper",),
         ("clipboard",), ("clipboard", "watch"), ("picker", "unknown"),
         ("notifications", "unknown"), ("tray", "extra"),
         ("wallpaper", "root", "extra"), ("resident", "status", "extra"),
@@ -231,7 +231,6 @@ def offline(root, env, marker, recorder, baseline):
         (("completion",), b"missing required argument SHELL", b"wayspot completion --help"),
         (("completion", "sh"), b"invalid value for SHELL", b"wayspot completion --help"),
         (("clipboard", "watch"), b"missing required argument PRIVATE_DIRECTORY", b"wayspot help clipboard watch"),
-        (("resident",), b"missing required argument CONFIG", b"wayspot help resident"),
         (("apps", *("x",) * 64), b"too many arguments", None),
     )
     for argv, message, hint in diagnostics:
@@ -240,6 +239,50 @@ def offline(root, env, marker, recorder, baseline):
         assert message in actual.stderr, (argv, actual.stderr)
         if hint is not None:
             assert hint in actual.stderr, (argv, actual.stderr)
+    profiles = root / "config/wayspot"
+    profiles.mkdir()
+    generic = profiles / "resident.json"
+    snowman = profiles / "snowman.json"
+    explicit = root / "configs/explicit.json"
+
+    def resident(env, expected, *args):
+        with subprocess.Popen([EXE, "resident", *args], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                until = time.monotonic() + 4
+                while time.monotonic() < until and child.poll() is None:
+                    result = run(EXE, env, root, "resident", "status")
+                    if result.returncode == 0:
+                        status = json.loads(result.stdout)
+                        assert status["pid"] == child.pid and status["picker"] is expected, status
+                        assert not status["clipboard"], status
+                        return
+                    time.sleep(.005)
+                raise AssertionError(("resident not ready", args))
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                _, stderr = child.communicate(timeout=5)
+                assert child.returncode == 0, (args, stderr)
+
+    missing = run(EXE, env, root, "resident")
+    assert missing.returncode != 0 and os.fsencode(generic) in missing.stderr
+    for config, picker in ((generic, False), (snowman, True), (explicit, False)):
+        config.write_text(json.dumps({"picker": picker, "notifications": False, "tray": False}))
+    resident(env, True)
+    resident(dict(env, XDG_SESSION_DESKTOP="Hyprland"), False)
+    resident(env, False, explicit)
+    snowman.write_text("not JSON")
+    invalid_profile = run(EXE, env, root, "resident")
+    assert invalid_profile.returncode != 0 and b"SyntaxError" in invalid_profile.stderr
+    snowman.unlink()
+    resident(env, False)
+    home_config = root / "home/.config/wayspot"
+    home_config.mkdir(parents=True)
+    (home_config / "resident.json").write_bytes(generic.read_bytes())
+    resident(dict(env, XDG_CONFIG_HOME="relative-invalid"), False)
+    resident({k: v for k, v in env.items() if k != "XDG_CONFIG_HOME"}, False)
+
     secret = "not-a-shell-DO-NOT-ECHO"
     actual = run(EXE, env, root, "completion", secret)
     assert actual.returncode == 2 and not actual.stdout and secret.encode() not in actual.stderr

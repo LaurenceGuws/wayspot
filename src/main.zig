@@ -115,7 +115,7 @@ noinline fn perform(init: std.process.Init, call: cmd.G.Invocation, argv: []cons
         .completion => try cli.writeShell(init, call.argument(0).?.asEnum(cmd.Shell).?),
         .clipboard_show => try resident.request(init, .clipboard),
         .clipboard_watch => try runClipboard(init, call.argument(0).?.text, if (call.argument(1)) |value| value.text else "{}"),
-        .resident => try resident.run(init, call.argument(0).?.text),
+        .resident => try resident.run(init, if (call.argument(0)) |arg| arg.text else null),
         .status => try resident.request(init, .status),
         .picker => try resident.request(init, .summon),
         .dismiss => try resident.request(init, .dismiss),

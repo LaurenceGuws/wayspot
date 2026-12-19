@@ -236,8 +236,11 @@ There is no automatic retry.
 
 ### Unified resident
 
-Start one foreground process as a compositor-owned session child, with an
-explicit JSON configuration file:
+Start one foreground process, directly or as a compositor-owned session child.
+`wayspot resident` reads `$XDG_CONFIG_HOME/wayspot/resident.json` (normally
+`~/.config/wayspot/resident.json`). In a Snowman session, an existing
+`wayspot/snowman.json` takes precedence. An explicit JSON path overrides both.
+Missing config is an error; clipboard capture is never enabled by an implicit config.
 
 ```json
 {
@@ -250,6 +253,8 @@ explicit JSON configuration file:
 ```
 
 ```bash
+wayspot resident
+# Or choose a different config explicitly:
 wayspot resident /absolute/path/to/wayspot.json
 wayspot resident status
 wayspot picker

@@ -943,9 +943,10 @@ def verify_clipboard_view(names):
     directory.mkdir(mode=0o700)
     lua = root / "clipboard.lua"
     lua.write_text("return Shell { clipboard = Clipboard { width=840, height=440, list_width=300, background=0x233345, pane=0x332531, selected=0x356458 } }")
-    config = root / "clipboard-view.json"
+    config = root / "c/wayspot/snowman.json"
+    config.parent.mkdir()
     config.write_text(json.dumps({"picker": True, "clipboard": {"directory": str(directory)}, "shell": str(lua)}))
-    proc = start([candidate, "resident", config], "clipboard-view")
+    proc = start([candidate, "resident"], "clipboard-view")
     wait(lambda: status()["clipboard_state"] == "ready", "capture owner ready")
     assert status()["shell_lua_bytes"] == 0
     keys = start([actor, "clipboard-input", "662255"], "clipboard-input", control=True)

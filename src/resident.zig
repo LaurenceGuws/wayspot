@@ -2,6 +2,7 @@
 const std = @import("std");
 const posix = std.posix;
 const Control = @import("control.zig");
+const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
 const ShellSurfaces = @import("shell/surfaces.zig");
 const Picker = @import("picker/session.zig");
@@ -64,10 +65,48 @@ pub fn request(init: std.process.Init, command: Control.Command) !void {
     } else if (!std.mem.eql(u8, reply, "ok\n")) return error.ControlReceiptInvalid;
 }
 
+fn readConfig(init: std.process.Init, explicit: ?[]const u8, storage: []u8) ![]const u8 {
+    if (explicit) |path| return config_file.read(init.io, path, storage);
+
+    const xdg = init.environ_map.get("XDG_CONFIG_HOME") orelse "";
+    const root = if (std.fs.path.isAbsolute(xdg))
+        try std.fs.path.join(init.gpa, &.{ xdg, "wayspot" })
+    else blk: {
+        const home = init.environ_map.get("HOME") orelse "";
+        if (!std.fs.path.isAbsolute(home)) {
+            std.log.err("set an absolute XDG_CONFIG_HOME or HOME, or pass a resident config path", .{});
+            return error.ResidentConfigHomeMissing;
+        }
+        break :blk try std.fs.path.join(init.gpa, &.{ home, ".config", "wayspot" });
+    };
+    defer init.gpa.free(root);
+
+    const desktop = init.environ_map.get("XDG_SESSION_DESKTOP") orelse
+        init.environ_map.get("XDG_CURRENT_DESKTOP") orelse "";
+    if (std.mem.eql(u8, desktop, "Snowman")) {
+        const profile = try std.fs.path.join(init.gpa, &.{ root, "snowman.json" });
+        defer init.gpa.free(profile);
+        // Missing is the only fallback. A broken profile must not silently
+        // switch clipboard, wallpaper, or other enabled capabilities.
+        if (config_file.read(init.io, profile, storage)) |bytes| return bytes else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+    }
+
+    const path = try std.fs.path.join(init.gpa, &.{ root, "resident.json" });
+    defer init.gpa.free(path);
+    return config_file.read(init.io, path, storage) catch |err| {
+        if (err == error.FileNotFound)
+            std.log.err("no resident config at {s}; pass a config with wayspot resident PATH", .{path});
+        return err;
+    };
+}
+
 /// Owns the configured capability lifetimes and their sequential readiness loop.
-pub fn run(init: std.process.Init, path: []const u8) !void {
+pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var storage: [config_capacity]u8 = undefined;
-    const bytes = try @import("config_file.zig").read(init.io, path, &storage);
+    const bytes = try readConfig(init, path, &storage);
     const parsed = try std.json.parseFromSlice(Config, init.gpa, bytes, .{});
     defer parsed.deinit();
     const config = parsed.value;
