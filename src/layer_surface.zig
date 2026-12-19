@@ -18,6 +18,7 @@ const posix = std.posix;
 const Self = @This();
 
 const Shell = @import("shell.zig");
+const SurfaceName = @import("surface_name.zig");
 
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -89,6 +90,8 @@ const Panel = struct {
         requested: bool = false,
     } = null,
     popup_visible: bool = false,
+    active_surface: ?SurfaceName = null,
+    standalone: bool = false,
     keyboard: enum { idle, requesting, focused, releasing } = .idle,
     keyboard_deadline: ?u64 = null,
     keyboard_mode: ?Shell.Capture = null,
@@ -107,6 +110,8 @@ const Panel = struct {
                 .desktop = snapshot,
                 .keyboard_focused = focused,
                 .popup_visible = panel.popup_visible,
+                .active_surface = panel.active_surface,
+                .transient = panel.standalone or panel.popup_visible and panel.clipboard != null,
                 .keyboard_mode = if (focused) if (panel.keyboard_mode) |*mode| mode.text() else null else null,
                 .notification_count = if (panel.notifications) |service| service.activeCount() else null,
                 .active_notification = if (panel.notifications) |service| service.active() else null,
@@ -171,9 +176,19 @@ const Popup = struct {
     panel: Panel,
 };
 
+const Overlay = struct {
+    name: SurfaceName,
+    panel: Panel,
+    ready_by: u64,
+    retire: bool = false,
+};
+
 allocator: std.mem.Allocator,
 arena: std.mem.Allocator,
-plan: Shell.Plan,
+plan: ?Shell.Plan,
+surfaces: []const Shell.NamedSurface,
+overlay: ?Overlay = null,
+next_surface: ?SurfaceName = null,
 vm: *Shell.Runtime,
 domain: wattle.Domain,
 display: *Window.Display = undefined,
@@ -205,7 +220,7 @@ deadline: ?u64 = null,
 startup_deadline: ?u64,
 
 /// Open one Wattle connection for all Lua layers.
-pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: Shell.Plan, now: u64) !*Self {
+pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, now: u64) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
@@ -214,7 +229,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
         .max_total_texture_bytes = 32 * 1024 * 1024,
     } });
     errdefer renderer.deinit();
-    self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
+    self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .surfaces = surfaces, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
         .surfaces = Shell.max_layers + 1,
         .buffers_per_surface = 3,
@@ -233,6 +248,7 @@ pub fn close(self: *Self) void {
     Snowman.close(self.receipt);
     self.closeClipboardRequest();
     if (self.popup) |*live| live.panel.close();
+    if (self.overlay) |*live| live.panel.close();
     for (&self.panels) |*slot| if (slot.*) |*panel| panel.close();
     self.display.destroy() catch |err| std.log.warn("layer display retirement: {t}", .{err});
     self.domain.deinit() catch |err| std.log.warn("layer domain retirement: {t}", .{err});
@@ -242,10 +258,123 @@ pub fn close(self: *Self) void {
 
 /// Whether any of the Lua layers has submitted a frame.
 pub fn hasPresented(self: *const Self) bool {
+    if (self.plan == null and self.mounted) return true;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.surface.presents != 0) return true;
     };
     return false;
+}
+
+/// The independently hosted surface whose first frame has been submitted.
+pub fn visibleSurface(self: *const Self) ?[]const u8 {
+    const live = if (self.overlay) |*value| value else return null;
+    return if (live.panel.surface.presents != 0) live.name.slice() else null;
+}
+
+fn selectOutput(self: *Self, spec: Shell.Layer) ?[]const u8 {
+    if (spec.output) |output| return output;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.snapshot) |*snap| if (snap.focused) |id| {
+            if (snap.contains(.{ .kind = .window, .id = id })) return panel.output[0..panel.output_len];
+        };
+    };
+    for (self.display.outputSnapshot()) |entry| if (entry) |output| {
+        if (output.name.len != 0 and output.name.len <= 96) return output.name;
+    };
+    return null;
+}
+
+fn namedLayer(self: *const Self, name: SurfaceName) ?Shell.Layer {
+    for (self.surfaces) |spec| if (std.meta.eql(spec.name, name)) return spec.layer;
+    return null;
+}
+
+/// Open or close one Lua-authored overlay using its own layer-shell role.
+pub fn toggleSurface(self: *Self, name: SurfaceName, now: u64) !void {
+    const spec = self.namedLayer(name) orelse return error.SurfaceUnavailable;
+    if (!self.mounted) return error.LayerNotReady;
+    if (self.popup != null or self.receipt >= 0) return error.SurfaceKeyboardBusy;
+    if (self.overlay) |*live| {
+        if (clipboardRestoring(&live.panel)) return error.ClipboardRestorePending;
+        try leaveKeyboard(&live.panel, null, now);
+        if (live.panel.keyboard == .idle) live.retire = true;
+        self.next_surface = if (std.meta.eql(live.name, name)) null else name;
+        return;
+    }
+    try self.openOverlay(name, spec, now);
+}
+
+fn openOverlay(self: *Self, name: SurfaceName, spec: Shell.Layer, now: u64) !void {
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.keyboard != .idle) return error.SurfaceKeyboardBusy;
+    };
+    const output_name = self.selectOutput(spec) orelse return error.LayerOutputMissing;
+    const output = self.display.outputNamed(output_name) orelse return error.LayerOutputMissing;
+    const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
+        .layer = .{
+            .output = output,
+            .namespace = "wayspot-surface",
+            .level = .overlay,
+            .anchor = .{},
+            .exclusive_zone = 0,
+            .margin = @splat(0),
+            .keyboard = .none,
+            .keyboard_mutable = true,
+        },
+    });
+    self.overlay = .{ .name = name, .ready_by = now + 3000, .panel = .{
+        .allocator = self.allocator,
+        .config = spec,
+        .surface = surface,
+        .renderer = self.renderer,
+        .output_len = output_name.len,
+        .standalone = true,
+        .active_surface = name,
+        .clipboard = .{ .base = self.clipboard_base },
+    } };
+    @memcpy(self.overlay.?.panel.output[0..output_name.len], output_name);
+    self.clipboard_base += ClipboardList.capacity;
+    self.updateOpenSurface(name);
+}
+
+fn updateOpenSurface(self: *Self, name: ?SurfaceName) void {
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.active_surface = name;
+        panel.refresh(self.vm);
+    };
+}
+
+fn turnOverlay(self: *Self, now: u64) !void {
+    if (self.overlay) |*live| {
+        const panel = &live.panel;
+        if (!live.retire and !panel.surface.closed) {
+            if (panel.surface.logical) |extent| {
+                if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
+                    panel.extent = extent;
+                    self.refreshTransient(panel);
+                }
+            }
+            self.requestClipboardList(panel, now);
+            self.turnPanel(panel, now) catch |err| switch (err) {
+                error.LayerClosed => live.retire = true,
+                else => return err,
+            };
+            if (!live.retire and panel.keyboard == .idle and panel.surface.presents != 0) {
+                try self.requestKeyboard(panel, null, now);
+            }
+        }
+        if (panel.surface.closed or live.retire or (panel.surface.presents == 0 and now >= live.ready_by)) {
+            self.closeClipboardRequest();
+            panel.close();
+            self.overlay = null;
+            self.updateOpenSurface(null);
+        }
+    }
+    if (self.overlay == null) if (self.next_surface) |name| {
+        self.next_surface = null;
+        if (self.namedLayer(name)) |spec| self.openOverlay(name, spec, now) catch |err|
+            std.log.warn("surface switch refused: {t}", .{err});
+    };
 }
 
 /// Borrow a poll descriptor without retaining a prepared read.
@@ -336,6 +465,7 @@ pub fn setNotifications(self: *Self, service: ?*const Notification) void {
 /// Whether a mounted view has asked for the catalogue.
 pub fn wantsApps(self: *const Self) bool {
     if (self.popup) |*live| if (live.panel.view.apps) return true;
+    if (self.overlay) |*live| if (live.panel.view.apps) return true;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.view.apps) return true;
     };
@@ -352,6 +482,7 @@ pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []co
         if (panel.view.apps) panel.refresh(self.vm);
     };
     if (self.popup) |*live| if (live.panel.view.apps) self.refreshPopup();
+    if (self.overlay) |*live| if (live.panel.view.apps) self.refreshTransient(&live.panel);
 }
 
 /// Republish only views that requested a catalogue icon after a worker result.
@@ -360,6 +491,7 @@ pub fn refreshAppIcons(self: *Self) void {
         if (panel.view.icon_count != 0) panel.refresh(self.vm);
     };
     if (self.popup) |*live| if (live.panel.view.icon_count != 0) self.refreshPopup();
+    if (self.overlay) |*live| if (live.panel.view.icon_count != 0) self.refreshTransient(&live.panel);
 }
 
 /// Whether any mounted Lua view asked to observe live tray items.
@@ -432,6 +564,25 @@ pub fn receiveFocus(self: *Self) !void {
         (!same(value.value.operation, "window_focus") and !same(value.value.operation, "workspace_focus"))) return error.PanelFocusRefused;
 }
 
+const Transient = struct { view: *Panel, keyboard: *Panel };
+
+fn activeTransient(self: *Self) ?Transient {
+    if (self.overlay) |*live| return .{ .view = &live.panel, .keyboard = &live.panel };
+    if (self.popup) |*live| return .{ .view = &live.panel, .keyboard = live.parent };
+    return null;
+}
+
+fn refreshTransient(self: *Self, panel: *Panel) void {
+    if (!panel.standalone) return self.refreshPopup();
+    panel.notifications = self.notifications;
+    panel.apps = self.apps;
+    panel.catalogue = self.catalogue;
+    panel.app_icons = self.app_icons;
+    panel.tray_snapshot = self.tray_snapshot;
+    panel.tray_feed = if (self.tray_snapshot != null) self.tray_feed else null;
+    panel.refresh(self.vm);
+}
+
 fn closeClipboardRequest(self: *Self) void {
     if (self.clipboard_fd >= 0) Restore.closeFd(self.clipboard_fd);
     self.clipboard_fd = -1;
@@ -448,7 +599,7 @@ fn requestClipboardList(self: *Self, panel: *Panel, now: u64) void {
         -1;
     if (self.clipboard_fd < 0) {
         clip.status = .unavailable;
-        self.refreshPopup();
+        self.refreshTransient(panel);
         return;
     }
     self.clipboard_deadline = now + 2000;
@@ -468,7 +619,7 @@ fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, now
         self.clipboard_deadline = now + 30_000;
         parent.keyboard_deadline = now + 31_000;
     }
-    self.refreshPopup();
+    self.refreshTransient(panel);
 }
 
 fn clipboardRestoring(panel: *const Panel) bool {
@@ -477,19 +628,19 @@ fn clipboardRestoring(panel: *const Panel) bool {
 
 /// Read completion before relinquishing the popup's authenticated restore request.
 pub fn receiveClipboard(self: *Self, io: std.Io, now: u64) !void {
-    const live = if (self.popup) |*value| value else return;
-    const clip = if (live.panel.clipboard) |*value| value else return;
+    const live = self.activeTransient() orelse return;
+    const clip = if (live.view.clipboard) |*value| value else return;
     var buffer: [ClipBufferSize]u8 = undefined;
     const bytes = Control.receive(self.clipboard_fd, &buffer) catch &.{};
     const packet = bytes orelse return;
     self.closeClipboardRequest();
     if (clip.status == .restoring) {
         if (same(packet, "ok\n")) {
-            try leaveKeyboard(live.parent, null, now);
+            try leaveKeyboard(live.keyboard, null, now);
             return;
         }
         clip.status = .refused;
-        live.parent.keyboard_deadline = now + 15_000;
+        live.keyboard.keyboard_deadline = now + 15_000;
     } else if (ClipboardList.decode(packet)) |page| {
         clip.page = page;
         clip.time_seconds = std.Io.Clock.real.now(io).toSeconds();
@@ -497,7 +648,7 @@ pub fn receiveClipboard(self: *Self, io: std.Io, now: u64) !void {
     } else |_| {
         clip.status = .unavailable;
     }
-    self.refreshPopup();
+    self.refreshTransient(live.view);
 }
 
 const ClipBufferSize = @max(128, ClipboardList.receipt_capacity);
@@ -506,6 +657,11 @@ const ClipBufferSize = @max(128, ClipboardList.receipt_capacity);
 pub fn wait(self: *const Self, now: u64) ?u64 {
     var timeout: ?u64 = self.startup_deadline orelse self.deadline;
     if (self.clipboard_deadline) |end| timeout = @min(timeout orelse end, end);
+    if (self.overlay) |*live| {
+        if (live.retire or self.display.input.hasFor(live.panel.surface.surface)) return 0;
+        if (live.panel.surface.presents == 0) timeout = @min(timeout orelse live.ready_by, live.ready_by);
+        if (live.panel.keyboard_deadline) |end| timeout = @min(timeout orelse end, end);
+    }
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (self.display.input.hasFor(panel.surface.surface)) return 0;
         if (panel.keyboard_deadline) |end| timeout = @min(timeout orelse end, end);
@@ -532,7 +688,7 @@ fn mount(self: *Self) !bool {
         count += 1;
     }
     if (count == 0) return false;
-    const layers: Shell.Layers = switch (self.plan) {
+    const layers: Shell.Layers = switch (self.plan orelse return true) {
         .one => |spec| blk: {
             if (spec.output) |name| if (self.display.outputNamed(name) == null) return false;
             var layers: Shell.Layers = .{ .count = 1 };
@@ -599,10 +755,10 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     };
     if (self.clipboard_deadline) |end| if (now >= end) {
         self.closeClipboardRequest();
-        if (self.popup) |*live| if (live.panel.clipboard) |*clip| {
+        if (self.activeTransient()) |live| if (live.view.clipboard) |*clip| {
             clip.status = if (clip.status == .restoring) .refused else .unavailable;
-            live.parent.keyboard_deadline = now + 15_000;
-            self.refreshPopup();
+            live.keyboard.keyboard_deadline = now + 15_000;
+            self.refreshTransient(live.view);
         };
     };
     if (!self.mounted and self.display.ready()) self.mounted = try self.mount();
@@ -635,6 +791,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         };
     };
     try self.turnPopup(now);
+    try self.turnOverlay(now);
     for (0..16) |_| switch (try self.display.flushSome()) {
         .transferred => continue,
         .idle, .blocked, .interrupted => break,
@@ -682,7 +839,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
         },
-        .keyboard_capture, .popup_toggle, .clipboard_restore => {}, // Surface actions are handled by their parent.
+        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -695,6 +852,7 @@ fn currentAction(frame: *const Shell.Frame, action: Shell.Action) bool {
 }
 
 fn requestKeyboard(self: *Self, panel: *Panel, mode: ?Shell.Capture, now: u64) !void {
+    if (self.overlay != null and !panel.standalone) return;
     for (&self.panels) |*slot| if (slot.*) |*other| {
         if (other.keyboard != .idle) return;
     };
@@ -717,6 +875,7 @@ fn leaveKeyboard(panel: *Panel, target: ?Shell.Action, now: u64) !void {
 /// Toggle the popup from the same-user session command, using the same
 /// painted anchor as a click. Prefer the bar showing the focused window.
 pub fn togglePopup(self: *Self, now: u64) !void {
+    if (self.overlay != null) return error.SurfaceKeyboardBusy;
     if (self.popup) |*live| {
         if (clipboardRestoring(&live.panel)) return error.ClipboardRestorePending;
         return leaveKeyboard(live.parent, null, now);
@@ -745,7 +904,7 @@ pub fn togglePopup(self: *Self, now: u64) !void {
 }
 
 fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
-    if (self.popup != null or parent.keyboard != .idle) return;
+    if (self.popup != null or self.overlay != null or parent.keyboard != .idle) return;
     const spec = parent.config.popup orelse return;
     var placement: Window.PopupPlacement = .{ .x = anchor.x, .y = anchor.y, .width = anchor.width, .height = anchor.height };
     switch (parent.config.edge) {
@@ -873,6 +1032,11 @@ fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
         self.closePopup();
         return;
     }
+    if (panel.standalone) {
+        if (target) |action| self.sendAction(panel, action, now);
+        self.overlay.?.retire = true;
+        return;
+    }
     panel.refresh(self.vm);
     // Delivery after the compositor's actual leave keeps focus IPC out of
     // the exclusive-layer interval, and checks the latest desktop snapshot.
@@ -895,6 +1059,10 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             panel.after_leave = null;
             panel.after_paint = null;
             panel.keyboard_deadline = null;
+            if (panel.standalone) {
+                self.overlay.?.retire = true;
+                return;
+            }
             if (self.popupPanel(panel) != null) self.closePopup() else panel.refresh(self.vm);
         } else try leaveKeyboard(panel, null, now);
     };
@@ -907,15 +1075,18 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 panel.keyboard_deadline = now + 15000;
                 if (self.popupPanel(panel) != null) self.refreshPopup() else panel.refresh(self.vm);
             },
-            .keyboard_leave => if (panel.keyboard != .idle) try self.keyboardLeft(panel, now),
+            .keyboard_leave => if (panel.keyboard != .idle) {
+                try self.keyboardLeft(panel, now);
+                if (panel.standalone) return;
+            },
             .key => |key| {
                 if (panel.keyboard != .focused or key.repeated) continue;
                 const view = self.popupPanel(panel) orelse panel;
                 if (clipboardRestoring(view)) continue;
-                const input = if (key.pressed and (panel.keyboard_mode != null or view != panel)) key.utf8() else "";
+                const input = if (key.pressed and (panel.keyboard_mode != null or view != panel or panel.standalone)) key.utf8() else "";
                 // A popup may recognize a modifier chord on press, but decide
                 // to release its lease only after the chord's key has gone up.
-                const shortcut_press = key.pressed and view != panel and key.modifiers.logo;
+                const shortcut_press = key.pressed and (view != panel or panel.standalone) and key.modifiers.logo;
                 if ((key.pressed or key.compose_consumed) and input.len == 0 and !shortcut_press) continue;
                 const handler = view.config.on_key orelse continue;
                 var storage: [64]u8 = undefined;
@@ -939,7 +1110,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     .redraw => view.refresh(self.vm),
                     .leave => try leaveKeyboard(panel, null, now),
                     .activate => |target| {
-                        if (target == .keyboard_capture or target == .popup_toggle or !currentAction(&view.view, target)) continue;
+                        if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
                         if (view.painted.contains(target)) {
                             if (target == .clipboard_restore) {
                                 self.restoreClipboard(view, panel, target.clipboard_restore, now);
@@ -987,8 +1158,13 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target)) continue;
+                if (clipboardRestoring(panel)) continue;
                 if (self.popupPanel(panel)) |child| if (clipboardRestoring(child)) continue;
-                if (target == .popup_toggle) {
+                if (target == .surface_toggle) {
+                    self.toggleSurface(target.surface_toggle, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
+                } else if (target == .clipboard_restore and panel.standalone and panel.keyboard == .focused) {
+                    self.restoreClipboard(panel, panel, target.clipboard_restore, now);
+                } else if (target == .popup_toggle) {
                     if (self.popupPanel(panel) != null) {
                         try leaveKeyboard(panel, null, now);
                     } else self.openPopup(panel, hit.?.bounds, now) catch |err| {
@@ -1013,8 +1189,11 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             panel.painted = panel.staged;
             if (self.popupPanel(panel) == null) if (panel.after_paint) |target| {
                 panel.after_paint = null;
-                if (panel.keyboard == .focused and panel.painted.contains(target) and currentAction(&panel.view, target))
-                    try leaveKeyboard(panel, target, now);
+                if (panel.keyboard == .focused and panel.painted.contains(target) and currentAction(&panel.view, target)) {
+                    if (target == .clipboard_restore and panel.standalone) {
+                        self.restoreClipboard(panel, panel, target.clipboard_restore, now);
+                    } else try leaveKeyboard(panel, target, now);
+                }
             };
         },
         else => {},

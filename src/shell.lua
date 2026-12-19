@@ -29,11 +29,11 @@ end
 
 local leave_keyboard = {}
 local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed, popup_allowed
-local clipboard_allowed
+local clipboard_allowed, surface_allowed
 local modules = {
     ["wayspot.clipboard"] = {
         list = function()
-            assert(extent and extent.popup_visible, "clipboard.list() requires an open popup")
+            assert(extent and extent.transient, "clipboard.list() requires an open transient surface")
             extent.needs_clipboard = true
             return extent.clipboard_entries, extent.clipboard_status
         end,
@@ -134,6 +134,13 @@ local modules = {
             return extent.notification_count
         end,
     },
+    ["wattle.surface"] = {
+        visible = function(name) return extent ~= nil and extent.active_surface == name end,
+        toggle = function(name)
+            surface_allowed = true
+            return { kind = "surface_toggle", surface_name = assert(name, "expected surface name") }
+        end,
+    },
     ["wattle.popup"] = {
         new = function(spec) return spec end,
         visible = function() return extent ~= nil and extent.popup_visible end,
@@ -222,6 +229,7 @@ local function action_available(action)
     if action.kind == "clipboard_restore" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
+    if action.kind == "surface_toggle" then return surface_allowed end
     return focus_allowed
 end
 
@@ -327,6 +335,13 @@ return function(config)
         end
     end
     if type(config.layer) == "table" then wrap(config.layer) end
+    if config.surfaces ~= nil then
+        assert(type(config.surfaces) == "table", "surfaces must be a table")
+        for _, spec in pairs(config.surfaces) do
+            assert(type(spec) == "table" and spec.popup == nil, "standalone surfaces cannot host a popup")
+            wrap(spec)
+        end
+    end
     if type(config.layers) == "function" then
         local factory = config.layers
         config.layers = function(outputs)

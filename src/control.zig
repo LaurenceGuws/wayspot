@@ -5,7 +5,9 @@ const posix = std.posix;
 const Self = @This();
 
 /// Exact command packet names admitted on the same-UID session socket.
-pub const Command = enum { rotate, status, popup_toggle };
+pub const Command = union(enum) { rotate, status, popup_toggle, surface_toggle: SurfaceName };
+const SurfaceName = @import("surface_name.zig");
+const surface_prefix = "surface_toggle:";
 const capacity = 1024;
 const request_timeout_ms = 2000;
 const receipt_timeout_ms = 30_000;
@@ -163,10 +165,16 @@ fn respondError(self: *Self, name: []const u8) void {
 pub fn advance(self: *Self, now: u64) !?Command {
     var bytes: [32]u8 = undefined;
     const packet = try self.advancePacket(now, &bytes) orelse return null;
-    return std.meta.stringToEnum(Command, packet) orelse {
-        self.respondError("ControlRequestInvalid");
-        return null;
-    };
+    if (std.mem.eql(u8, packet, "rotate")) return .rotate;
+    if (std.mem.eql(u8, packet, "status")) return .status;
+    if (std.mem.eql(u8, packet, "popup_toggle")) return .popup_toggle;
+    if (std.mem.startsWith(u8, packet, surface_prefix)) {
+        if (SurfaceName.parse(packet[surface_prefix.len..])) |name| {
+            return .{ .surface_toggle = name };
+        } else |_| {}
+    }
+    self.respondError("ControlRequestInvalid");
+    return null;
 }
 
 /// Share peer authentication and deadlines with the separate watcher endpoint.
@@ -268,7 +276,12 @@ pub fn call(
     command: Command,
     buffer: *[capacity]u8,
 ) ![]const u8 {
-    const fd = try beginCall(signature, @tagName(command));
+    var request: [32]u8 = undefined;
+    const packet = if (command == .surface_toggle)
+        try std.fmt.bufPrint(&request, "{s}{s}", .{ surface_prefix, command.surface_toggle.slice() })
+    else
+        @tagName(command);
+    const fd = try beginCall(signature, packet);
     defer closeFd(fd);
     const started = std.Io.Clock.awake.now(io);
     while (true) {
@@ -281,7 +294,7 @@ pub fn call(
         if (fds[0].revents & posix.POLL.IN == 0 and fds[0].revents & failure_events != 0) {
             return error.ControlDisconnected;
         }
-        if (try receive(fd, buffer)) |packet| return packet;
+        if (try receive(fd, buffer)) |response| return response;
     }
 }
 

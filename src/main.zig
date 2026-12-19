@@ -40,6 +40,7 @@ const Action = enum {
     resident,
     status,
     popup_toggle,
+    surface_toggle,
     clipboard_watch,
     completion,
 };
@@ -74,6 +75,11 @@ const command_tree: G.Command = .{
         }, .children = &.{.{ .name = "status", .description = "Query the resident status", .action = .status, .delimiter = .forbidden }} },
         .{ .name = "popup", .description = "Control the authored resident popup", .require_child = true, .children = &.{
             .{ .name = "toggle", .description = "Toggle the popup at its painted button", .action = .popup_toggle, .delimiter = .forbidden },
+        } },
+        .{ .name = "surface", .description = "Control independent surfaces in the resident", .require_child = true, .children = &.{
+            .{ .name = "toggle", .description = "Toggle an authored surface by name", .action = .surface_toggle, .arguments = &.{
+                .{ .name = "NAME", .description = "A name from the profile's surfaces table" },
+            } },
         } },
         .{ .name = "clipboard", .description = "Capture private clipboard history", .require_child = true, .children = &.{
             .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
@@ -243,6 +249,7 @@ noinline fn perform(init: std.process.Init, call: G.Invocation, argv: []const []
         .resident => try resident.run(init, if (call.argument(0)) |arg| arg.text else null),
         .status => try resident.request(init, .status),
         .popup_toggle => try resident.request(init, .popup_toggle),
+        .surface_toggle => try resident.request(init, .{ .surface_toggle = try @import("surface_name.zig").parse(call.argument(0).?.text) }),
         .tray => try runTray(init),
         .wallpaper => try runWallpaper(init, call.argument(0).?.text),
         .rotate => {
@@ -561,6 +568,7 @@ test "grammar preserves capability routing and literal argument boundaries" {
         .{ .argv = &.{"resident"}, .action = .resident },
         .{ .argv = &.{ "resident", "status" }, .action = .status },
         .{ .argv = &.{ "popup", "toggle" }, .action = .popup_toggle },
+        .{ .argv = &.{ "surface", "toggle", "apps" }, .action = .surface_toggle },
         .{ .argv = &.{ "resident", "-config" }, .action = .resident },
         .{ .argv = &.{ "clipboard", "watch", "/private", "{}" }, .action = .clipboard_watch },
         .{ .argv = &.{ "completion", "bash" }, .action = .completion },

@@ -49,6 +49,7 @@ pub const Config = struct {
     clipboard: ?Clipboard.Config = null,
     layer: ?Shell.Layer = null,
     layers: ?Lua.Callback = null,
+    surfaces: []const Shell.NamedSurface = &.{},
 };
 
 const LegacyConfig = struct {
@@ -154,6 +155,17 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.layer = try Shell.Layer.parse(allocator, &vm.vm, entry.value);
         } else if (std.mem.eql(u8, key, "layers")) {
             config.layers = try vm.vm.retain(entry.value);
+        } else if (std.mem.eql(u8, key, "surfaces")) {
+            var surface_fields = try entry.value.table();
+            defer surface_fields.deinit();
+            var surfaces: std.ArrayList(Shell.NamedSurface) = .empty;
+            while (surface_fields.next()) |item| {
+                if (surfaces.items.len == Shell.max_surfaces) return error.LayerLimit;
+                const name = try @import("surface_name.zig").parse(item.key.string() orelse return error.ExpectedString);
+                const spec = try Shell.Layer.parseSurface(allocator, &vm.vm, item.value);
+                try surfaces.append(allocator, .{ .name = name, .layer = spec });
+            }
+            config.surfaces = try surfaces.toOwnedSlice(allocator);
         } else return error.UnknownField;
     }
     if (config.layer != null and config.layers != null) return error.ConflictingLayerConfig;
@@ -280,12 +292,13 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var app_rows: Applications.SearchResults = .{};
     var apps_attempted = false;
     const icon_source: IconSource.Source = .{ .io = init.io, .env = init.environ_map, .theme = config.icon_theme };
-    var app_icons: ?AppIcons = if (layer_plan != null) AppIcons.init(icon_source) catch |err| blk: {
+    const needs_display = layer_plan != null or config.surfaces.len != 0;
+    var app_icons: ?AppIcons = if (needs_display) AppIcons.init(icon_source) catch |err| blk: {
         std.log.warn("application icon cache unavailable: {t}", .{err});
         break :blk null;
     } else null;
     defer if (app_icons) |*cache| cache.deinit();
-    var layer: ?*LayerSurface = if (layer_plan) |panel| LayerSurface.open(init, arena.allocator(), &vm, panel, now(init.io)) catch |err| blk: {
+    var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, arena.allocator(), &vm, layer_plan, config.surfaces, now(init.io)) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
@@ -360,6 +373,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         if (panel.togglePopup(tick)) |_| control.reply("ok\n") else |err| control.reject(err);
                     } else control.reject(error.PopupUnavailable);
                 },
+                .surface_toggle => |name| {
+                    if (layer) |panel| {
+                        if (panel.toggleSurface(name, tick)) |_| control.reply("ok\n") else |err| control.reject(err);
+                    } else control.reject(error.SurfaceUnavailable);
+                },
                 .status => {
                     var buffer: [1024]u8 = undefined;
                     var writer: std.Io.Writer = .fixed(&buffer);
@@ -374,7 +392,8 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         .wallpaper_outputs = if (wallpaper) |*service| service.count() else 0,
                         .tray = config.tray,
                         .tray_items = if (tray) |*service| service.count() else 0,
-                        .layer = if (layer) |panel| if (panel.hasPresented()) @as([]const u8, "visible") else "starting" else if (layer_plan != null) "failed" else "disabled",
+                        .layer = if (layer) |panel| if (panel.hasPresented()) @as([]const u8, "visible") else "starting" else if (needs_display) "failed" else "disabled",
+                        .surface = if (layer) |panel| panel.visibleSurface() else null,
                     }, .{}, &writer);
                     try writer.writeByte('\n');
                     control.reply(writer.buffered());
@@ -1113,4 +1132,33 @@ test "example recipes are not admitted as runtime modules" {
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.taskbar')"));
     const config = try parseLuaConfig(t.allocator, &vm, "assert(require('wayspot').taskbar == nil); return {}");
     try t.expect(config.layer == null and config.layers == null);
+}
+
+test "a profile can define independent surfaces without a bar" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(arena.allocator(), &vm,
+        \\local text = require("wattle.text")
+        \\local surface = require("wattle.surface")
+        \\return { surfaces = {
+        \\    apps = {
+        \\        width = 320, height = 200,
+        \\        view = function() return text.new { text = surface.visible("apps") and "Open" or "Closed" } end,
+        \\        on_key = function() end,
+        \\    },
+        \\    clipboard = { width = 350, height = 300, view = function() return text.new { text = "Clipboard" } end, on_key = function() end },
+        \\} }
+    );
+    try t.expect(config.layer == null and config.layers == null);
+    try t.expectEqual(2, config.surfaces.len);
+    const apps = for (config.surfaces) |entry| {
+        if (std.mem.eql(u8, entry.name.slice(), "apps")) break entry;
+    } else return error.MissingSurface;
+    const frame = try Shell.render(&vm, apps.layer, .{ .width = 320, .height = 200, .active_surface = apps.name });
+    try t.expectEqualStrings("Open", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectError(error.SurfaceNameInvalid, parseLuaConfig(arena.allocator(), &vm, "return {surfaces={['../apps']={view=function() end,on_key=function() end}}}"));
 }

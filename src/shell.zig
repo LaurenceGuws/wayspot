@@ -49,6 +49,7 @@ pub const AppQuery = struct {
     }
 };
 
+const SurfaceName = @import("surface_name.zig");
 const MenuTarget = struct { item: u32, generation: u64, row: i32 };
 
 /// One anchored view hosted by its parent layer; geometry is in logical units.
@@ -84,6 +85,15 @@ pub const Popup = struct {
     }
 };
 
+/// A profile-owned surface that may be opened without a parent window.
+pub const NamedSurface = struct {
+    name: SurfaceName,
+    layer: Layer,
+};
+
+/// Maximum authored standalone surfaces per resident.
+pub const max_surfaces = 8;
+
 /// Placement and reservation policy for one authored surface.
 pub const Layer = struct {
     output: ?[]const u8 = null,
@@ -100,12 +110,26 @@ pub const Layer = struct {
 
     /// Copy the layer options while the startup result is borrowed.
     pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
+        return parseRole(allocator, vm, value, .bar);
+    }
+
+    /// Read a fixed-size, independently opened overlay. Bar placement and
+    /// reservation fields are not part of a centered overlay definition.
+    pub fn parseSurface(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
+        const spec = try parseRole(allocator, vm, value, .overlay);
+        if (spec.on_key == null or spec.fill_width or spec.fill_height) return error.SurfaceConfig;
+        return spec;
+    }
+
+    fn parseRole(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value, role: enum { bar, overlay }) !Layer {
         var config: Layer = .{ .view = undefined };
         var has_render = false;
         var fields = try value.table();
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
+            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "width") or eq(key, "height") or eq(key, "output")))
+                return error.SurfaceConfig;
             if (eq(key, "view")) {
                 config.view = try vm.retain(entry.value);
                 has_render = true;
@@ -151,6 +175,7 @@ pub const Action = union(enum) {
     app_launch: AppId,
     keyboard_capture: Capture,
     popup_toggle,
+    surface_toggle: SurfaceName,
     clipboard_restore: u64,
 };
 
@@ -290,7 +315,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + 3 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + max_surfaces * 2 + 3 }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -418,6 +443,8 @@ pub const ViewState = struct {
     keyboard_focused: bool = false,
     keyboard_mode: ?[]const u8 = null,
     popup_visible: bool = false,
+    active_surface: ?SurfaceName = null,
+    transient: bool = false,
     notification_count: ?u8 = null,
     active_notification: ?*const Notice = null,
     tray: ?*const Tray.Snapshot = null,
@@ -445,7 +472,11 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     const vm = &runtime.vm;
     var storage: [snapshot_bytes]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try out.print("return {{width={d},height={d},keyboard_focused={},popup_visible={}", .{ state.width, state.height, state.keyboard_focused, state.popup_visible });
+    try out.print("return {{width={d},height={d},keyboard_focused={},popup_visible={},transient={}", .{ state.width, state.height, state.keyboard_focused, state.popup_visible, state.transient });
+    if (state.active_surface) |*name| {
+        try out.writeAll(",active_surface=");
+        try literal(&out, name.slice());
+    }
     if (state.keyboard_mode) |mode| {
         try out.writeAll(",keyboard_mode=");
         try literal(&out, mode);
@@ -625,13 +656,14 @@ fn appId(value: Lua.Value) !AppId {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, clipboard_restore };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
     var row: ?i32 = null;
     var desktop_id: ?AppId = null;
     var mode: ?Capture = null;
+    var surface_name: ?SurfaceName = null;
     while (fields.next()) |entry| {
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
         if (eq(key, "kind")) {
@@ -648,6 +680,8 @@ fn action(value: Lua.Value) !Action {
             row = std.math.cast(i32, entry.value.integer() orelse return error.ExpectedInteger) orelse return error.ViewAction;
         } else if (eq(key, "desktop_id")) {
             desktop_id = try appId(entry.value);
+        } else if (eq(key, "surface_name")) {
+            surface_name = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (eq(key, "mode")) {
             var capture: Capture = .{};
             const bytes = try checkedText(entry.value, capture.bytes.len);
@@ -657,7 +691,7 @@ fn action(value: Lua.Value) !Action {
         } else return error.UnknownField;
     }
     const tag = kind orelse return error.ViewAction;
-    if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and id == null) return error.ViewAction;
+    if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and tag != .surface_toggle and id == null) return error.ViewAction;
     const target = id orelse 0;
     return switch (tag) {
         .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
@@ -673,6 +707,7 @@ fn action(value: Lua.Value) !Action {
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
         .popup_toggle => .popup_toggle,
+        .surface_toggle => .{ .surface_toggle = surface_name orelse return error.ViewAction },
         .clipboard_restore => .{ .clipboard_restore = target },
     };
 }
