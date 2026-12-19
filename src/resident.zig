@@ -525,24 +525,26 @@ test "Lua modules author geometry and focus intent from the active desktop" {
     try Shell.init(&vm);
     defer vm.deinit();
     const config = try parseLuaConfig(t.allocator, &vm,
-        \\local ui = require("wayspot.ui")
-        \\local desktop = require("wayspot.desktop")
-        \\return { layer = ui.layer {
+        \\local layer = require("wattle.layer")
+        \\local layout = require("wattle.layout")
+        \\local button = require("wattle.button")
+        \\local focus = require("snowman.focus")
+        \\return { layer = layer.new {
         \\    width = 90, height = 80, edge = "left",
         \\    view = function(state)
         \\        local children = {}
         \\        for _, window in ipairs(state.windows) do
-        \\            children[#children + 1] = ui.button {
+        \\            children[#children + 1] = button.new {
         \\                height = 20, text = window.title, fill = window.active and 0x123456 or 0x444444,
-        \\                action = desktop.focusWindow(window.id),
+        \\                action = focus.window(window.id),
         \\            }
         \\        end
-        \\        return ui.column { children = children }
+        \\        return layout.column { children = children }
         \\    end,
         \\} }
     );
-    const Desktop = @import("shell_desktop.zig");
-    var snapshot: Desktop.Snapshot = .{ .focused = 3, .window_count = 2 };
+    const Snowman = @import("snowman.zig");
+    var snapshot: Snowman.Snapshot = .{ .focused = 3, .window_count = 2 };
     const title = "quote \" slash \\ braces {}";
     snapshot.windows[0] = .{ .id = 2, .len = title.len };
     @memcpy(snapshot.windows[0].bytes[0..title.len], title);
@@ -566,11 +568,13 @@ test "Lua shell rejects a filesystem import, old taskbar schema and invalid view
     try Shell.init(&vm);
     defer vm.deinit();
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('os')"));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.ui')"));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.desktop')"));
     try t.expectError(error.UnknownField, parseLuaConfig(t.allocator, &vm, "return { panel = {} }"));
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return { layer = { view = true } }"));
     const bad = try parseLuaConfig(t.allocator, &vm,
         \\return { layer = { view = function(_) while true do end end } }
     );
-    const Desktop = @import("shell_desktop.zig");
-    try t.expectError(error.InstructionLimit, Shell.renderFrame(&vm, bad.layer.?, &@as(Desktop.Snapshot, .{})));
+    const Snowman = @import("snowman.zig");
+    try t.expectError(error.InstructionLimit, Shell.renderFrame(&vm, bad.layer.?, &@as(Snowman.Snapshot, .{})));
 }

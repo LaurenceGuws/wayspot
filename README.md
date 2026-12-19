@@ -64,12 +64,15 @@ to enable it; omit it or use `nil` to leave it off. The old JSON-only
 ## Lua shell canary
 
 The [taskbar](assets/examples/taskbar.lua) is an ordinary resident config.
-It imports two built-in modules. They do not search the filesystem:
+It imports built-in modules by the capability they expose:
 
-- **`wayspot.ui`**: `layer` declares the surface; `row`, `column`,
-  `text`, and `button` compose its contents.
-- **`wayspot.desktop`**: `focusWorkspace(id)` and `focusWindow(id)`
-  make action values. The host sends them only on a matching click.
+- `wattle.layer` declares the surface.
+- `wattle.layout` supplies rows and columns.
+- `wattle.text` and `wattle.button` construct the visible content.
+- `snowman.focus` makes workspace and window focus actions. Wayspot only
+  sends the action after a matching click.
+
+The resident supplies these Lua modules; none are loaded from disk.
 
 The layer's `view(state)` gets the current output's `workspaces` and
 `windows` arrays. The example uses ordinary Lua loops to choose which

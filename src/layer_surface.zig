@@ -5,7 +5,7 @@ const wattle = @import("wattle_panel_window");
 const Window = wattle.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
-const Desktop = @import("shell_desktop.zig");
+const Snowman = @import("snowman.zig");
 const posix = std.posix;
 const Self = @This();
 
@@ -15,7 +15,7 @@ fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Hit = struct { bounds: render.Rect, target: Desktop.Target };
+const Hit = struct { bounds: render.Rect, target: Snowman.Target };
 fn hitContains(b: render.Rect, x: f64, y: f64) bool {
     return x >= @as(f64, @floatFromInt(b.x)) and x < @as(f64, @floatFromInt(@as(i64, b.x) + b.width)) and
         y >= @as(f64, @floatFromInt(b.y)) and y < @as(f64, @floatFromInt(@as(i64, b.y) + b.height));
@@ -25,7 +25,7 @@ const Hits = struct {
     items: [64]Hit = undefined,
     count: usize = 0,
 
-    fn at(self: *const Hits, x: f64, y: f64) ?Desktop.Target {
+    fn at(self: *const Hits, x: f64, y: f64) ?Snowman.Target {
         for (self.items[0..self.count]) |hit| {
             const b = hit.bounds;
             if (hitContains(b, x, y)) return hit.target;
@@ -33,7 +33,7 @@ const Hits = struct {
         return null;
     }
 
-    fn add(self: *Hits, bounds: render.Rect, target: ?Desktop.Target) void {
+    fn add(self: *Hits, bounds: render.Rect, target: ?Snowman.Target) void {
         const id = target orelse return;
         if (self.count == self.items.len) return;
         self.items[self.count] = .{ .bounds = bounds, .target = id };
@@ -53,15 +53,15 @@ painter: ?*ui.Painter = null,
 scale: u32 = 0,
 output: [96]u8 = undefined,
 output_len: usize = 0,
-endpoint: ?Desktop.Endpoint = null,
+endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 receipt: i32 = -1,
 deadline: ?u64 = null,
 startup_deadline: ?u64,
-snapshot: ?Desktop.Snapshot = null,
+snapshot: ?Snowman.Snapshot = null,
 staged: Hits = .{},
 painted: Hits = .{},
-pressed: ?Desktop.Target = null,
+pressed: ?Snowman.Target = null,
 pointer: ?[2]f64 = null,
 
 /// Start private panel discovery without claiming any desktop services.
@@ -89,8 +89,8 @@ pub fn open(init: std.process.Init, vm: *Lua, config: Shell.Layer, now: u64) !*S
 
 /// Retire the panel, its watch, and local graphics resources.
 pub fn close(self: *Self) void {
-    Desktop.close(self.watch);
-    Desktop.close(self.receipt);
+    Snowman.close(self.watch);
+    Snowman.close(self.receipt);
     if (self.surface) |surface| surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
     self.display.destroy() catch |err| std.log.warn("layer display retirement: {t}", .{err});
     self.domain.deinit() catch |err| std.log.warn("layer domain retirement: {t}", .{err});
@@ -121,9 +121,9 @@ pub fn advanceDisplay(self: *Self, revents: i16) !void {
 
 /// Adopt a changed desktop snapshot and request a repaint.
 pub fn observe(self: *Self) !void {
-    const current = (try Desktop.read(self.watch, self.allocator, self.output[0..self.output_len])) orelse return;
+    const current = (try Snowman.read(self.watch, self.allocator, self.output[0..self.output_len])) orelse return;
     if (self.snapshot) |*previous| {
-        const prior: *const Desktop.Snapshot = previous;
+        const prior: *const Snowman.Snapshot = previous;
         if (!std.mem.eql(u8, &prior.incarnation, &current.incarnation)) return error.DesktopIncarnationChanged;
         if (prior.workspace == current.workspace and prior.focused == current.focused and
             std.meta.eql(prior.workspaces[0..prior.workspace_count], current.workspaces[0..current.workspace_count]) and
@@ -144,13 +144,13 @@ pub fn observe(self: *Self) !void {
 /// Retire one focus receipt; only the watch changes highlights.
 pub fn receiveFocus(self: *Self) !void {
     var bytes: [2048]u8 = undefined;
-    const receipt = (Desktop.receive(self.receipt, &bytes) catch |err| {
-        Desktop.close(self.receipt);
+    const receipt = (Snowman.receive(self.receipt, &bytes) catch |err| {
+        Snowman.close(self.receipt);
         self.receipt = -1;
         self.deadline = null;
         return err;
     }) orelse return;
-    Desktop.close(self.receipt);
+    Snowman.close(self.receipt);
     self.receipt = -1;
     self.deadline = null;
     const Reply = struct { schema: []const u8, ok: bool, operation: []const u8 };
@@ -177,7 +177,7 @@ fn movePointer(self: *Self, surface: *Window.Surface, point: ?[2]f64) void {
 /// Reconcile output discovery, pointer input, and frame publication.
 pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     if (self.deadline) |end| if (now >= end) {
-        Desktop.close(self.receipt);
+        Snowman.close(self.receipt);
         self.receipt = -1;
         self.deadline = null;
         std.log.warn("layer focus receipt timed out", .{});
@@ -192,7 +192,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         if (name) |output| {
             self.output_len = output.len;
             @memcpy(self.output[0..output.len], output);
-            self.endpoint = try Desktop.Endpoint.init(env, (try self.displayPoll()).fd);
+            self.endpoint = try Snowman.Endpoint.init(env, (try self.displayPoll()).fd);
             self.watch = try self.endpoint.?.subscribe();
             const margin: i32 = @intCast(self.config.margin);
             self.surface = try Window.Surface.create(self.display, .{ .width = self.config.width, .height = self.config.height }, .{ .layer = .{
@@ -310,6 +310,6 @@ fn paint(self: *Self, frame: Window.Frame) !void {
 test "painted task targets include only their actual logical geometry" {
     var hits: Hits = .{};
     hits.add(.{ .x = 10, .y = 4, .width = 16, .height = 10 }, .{ .kind = .workspace, .id = 4 });
-    try std.testing.expectEqual(@as(?Desktop.Target, .{ .kind = .workspace, .id = 4 }), hits.at(10, 4));
+    try std.testing.expectEqual(@as(?Snowman.Target, .{ .kind = .workspace, .id = 4 }), hits.at(10, 4));
     try std.testing.expect(hits.at(26, 4) == null and hits.at(12, 14) == null);
 }

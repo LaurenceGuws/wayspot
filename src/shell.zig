@@ -1,7 +1,7 @@
 //! Loads the Wayspot Lua modules and copies a validated frame across the VM boundary.
 const std = @import("std");
 const Lua = @import("lua_mod");
-const Desktop = @import("shell_desktop.zig");
+const Snowman = @import("snowman.zig");
 
 /// Placement and reservation policy for one authored surface.
 pub const Layer = struct {
@@ -58,7 +58,7 @@ pub const Node = struct {
     color: u32 = 0xffffff,
     bytes: [128]u8 = undefined,
     len: usize = 0,
-    action: ?Desktop.Target = null,
+    action: ?Snowman.Target = null,
 };
 
 /// Bounded, validated geometry shared by painting and hit testing.
@@ -149,7 +149,7 @@ fn literal(out: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 /// Rebuild the view from the latest desktop state, not from a paint callback.
-pub fn renderFrame(vm: *Lua, layer: Layer, snapshot: *const Desktop.Snapshot) !Frame {
+pub fn renderFrame(vm: *Lua, layer: Layer, snapshot: *const Snowman.Snapshot) !Frame {
     var storage: [24 * 1024]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
     try out.writeAll("return __wayspot_frame({ workspaces = {");
@@ -186,15 +186,15 @@ fn checkedText(value: Lua.Value, max: usize) ![]const u8 {
     return bytes;
 }
 
-fn action(value: Lua.Value) !Desktop.Target {
+fn action(value: Lua.Value) !Snowman.Target {
     var fields = try value.table();
     defer fields.deinit();
-    var kind: ?@FieldType(Desktop.Target, "kind") = null;
+    var kind: ?@FieldType(Snowman.Target, "kind") = null;
     var id: ?u64 = null;
     while (fields.next()) |entry| {
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
         if (eq(key, "kind")) {
-            kind = std.meta.stringToEnum(@FieldType(Desktop.Target, "kind"), entry.value.string() orelse return error.ExpectedString);
+            kind = std.meta.stringToEnum(@FieldType(Snowman.Target, "kind"), entry.value.string() orelse return error.ExpectedString);
         } else if (eq(key, "id")) {
             const n = entry.value.integer() orelse return error.ExpectedInteger;
             if (n < 0) return error.ViewAction;

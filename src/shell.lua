@@ -13,36 +13,38 @@ local function box(spec)
     }
 end
 
-local ui = {}
-function ui.layer(spec)
-    return spec
-end
-
-function ui.text(spec)
-    local node = box(spec)
-    node.action = nil
-    return node
-end
-
-function ui.button(spec)
-    assert(spec.action, "button requires an action")
-    return box(spec)
-end
-
 local function stack(spec, vertical)
     local node = box(spec)
     node.children, node.vertical, node.gap = spec.children, vertical, spec.gap or 0
     return node
 end
 
-function ui.row(spec) return stack(spec, false) end
-function ui.column(spec) return stack(spec, true) end
-
-local desktop = {}
-function desktop.focusWorkspace(id) return { kind = "workspace", id = id } end
-function desktop.focusWindow(id) return { kind = "window", id = id } end
-
-local modules = { ["wayspot.ui"] = ui, ["wayspot.desktop"] = desktop }
+local modules = {
+    ["wattle.layer"] = {
+        new = function(spec) return spec end,
+    },
+    ["wattle.layout"] = {
+        row = function(spec) return stack(spec, false) end,
+        column = function(spec) return stack(spec, true) end,
+    },
+    ["wattle.text"] = {
+        new = function(spec)
+            local node = box(spec)
+            node.action = nil
+            return node
+        end,
+    },
+    ["wattle.button"] = {
+        new = function(spec)
+            assert(spec.action, "button requires an action")
+            return box(spec)
+        end,
+    },
+    ["snowman.focus"] = {
+        workspace = function(id) return { kind = "workspace", id = id } end,
+        window = function(id) return { kind = "window", id = id } end,
+    },
+}
 function require(name)
     return copy(assert(modules[name], "unknown Wayspot module"))
 end

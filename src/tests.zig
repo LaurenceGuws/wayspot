@@ -18,7 +18,7 @@ test {
         @import("notifications/sound.zig"),
         @import("resident.zig"),
         @import("layer_surface.zig"),
-        @import("shell_desktop.zig"),
+        @import("snowman.zig"),
         @import("config_file.zig"),
         @import("stop.zig"),
         @import("tray/host.zig"),
