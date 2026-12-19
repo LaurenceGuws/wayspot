@@ -253,7 +253,8 @@ The bar uses three resident modules:
   its app, or right-click for its menu. A menu-only icon opens its menu on
   either click. The canary uses a neutral heading when the app has no title.
   Menus grow to 12 visible rows where they fit; the scrollbar shows overflow
-  and the wheel or arrow keys move the selection. Submenus open beside their
+  and the wheel scrolls the list beneath a fixed highlight slot. Arrow keys
+  move the highlight instead. Submenus open beside their
   painted row, flipping inward at the display edge. Left or Escape closes
   one submenu, while selecting a leaf closes the whole tray menu.
   Lua supplies the menu view and optional `height_for_rows(count)`, bounded by

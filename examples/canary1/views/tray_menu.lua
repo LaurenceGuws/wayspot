@@ -15,6 +15,18 @@ end
 
 return function()
     local menu, generation, selected
+    local first, slots, wheel_remainder = 1, 0, 0
+
+    local function last_start()
+        return math.max(1, #menu.rows - slots + 1)
+    end
+
+    local function reveal_selected()
+        if selected and slots > 0 then
+            first = math.max(selected - slots + 1, math.min(first, selected))
+        end
+        first = math.min(first, last_start())
+    end
     local function action(row)
         if not row or row.separator or not row.enabled then return end
         local activate = row.submenu and tray.navigate_menu or tray.invoke_menu
@@ -29,6 +41,7 @@ return function()
         while rows[index] do
             if rows[index].enabled and not rows[index].separator then
                 selected = index
+                reveal_selected()
                 return true
             end
             index = index + delta
@@ -51,6 +64,7 @@ return function()
                     end
                 end
                 generation, selected = menu.generation, nil
+                first, wheel_remainder = 1, 0
                 for i, row in ipairs(menu.rows) do
                     if row.id == wanted and row.enabled and not row.separator then selected = i; break end
                 end
@@ -58,6 +72,7 @@ return function()
             end
             local width, height = layer.size()
             local side = { left = 8, right = 8 }
+            slots = 0
             if width <= 2 * inset + 24 or height <= 2 * inset + header + gap then
                 return text.new { fill = 0x121a29, text = "Menu needs more room" }
             end
@@ -83,9 +98,9 @@ return function()
             local body_height = height - 2 * inset - header - gap
             local rows, track
             if menu then
-                local slots = math.min(max_rows, (body_height + gap) // (row_height + gap))
+                slots = math.min(max_rows, (body_height + gap) // (row_height + gap))
+                reveal_selected()
                 local clipped = slots > 0 and #menu.rows > slots
-                local first = math.max(1, (selected or 1) - slots + 1)
                 local rail, rail_gap = 4, 5
                 local list_width = width - 2 * inset - (clipped and rail + rail_gap or 0)
                 rows = layout.rows {
@@ -96,7 +111,7 @@ return function()
                         for i = first, math.min(#menu.rows, first + slots - 1) do
                             local row = menu.rows[i]
                             if row.separator then
-                                visible[#visible + 1] = layout.column { height = row_height, children = {
+                                visible[#visible + 1] = layout.column { height = row_height, fill = i == selected and 0x344d72 or nil, children = {
                                     layout.row { height = (row_height - 1) // 2, children = {} },
                                     text.new { height = 1, fill = 0x364359 },
                                 } }
@@ -129,6 +144,21 @@ return function()
             return layout.column { width = width, height = height, padding = inset, gap = gap,
                 fill = 0x121a29, children = { heading, rows },
             }
+        end,
+        on_scroll = function(delta)
+            if not menu or slots < 1 or last_start() == 1 then return false end
+            -- Accumulate small trackpad deltas; one ordinary wheel detent is 15 units.
+            local units_per_row = 15
+            if wheel_remainder * delta < 0 then wheel_remainder = 0 end
+            local total = wheel_remainder + delta
+            local steps = (total < 0 and -1 or 1) * math.floor(math.abs(total) / units_per_row)
+            local next_first = math.max(1, math.min(last_start(), first + steps))
+            wheel_remainder = next_first == first + steps and total - steps * units_per_row or 0
+            if next_first == first then return false end
+            -- Anchor the highlight to its slot, not to the item passing beneath it.
+            if selected then selected = selected + next_first - first end
+            first = next_first
+            return true
         end,
         on_key = function(key)
             if key.control or key.alt or key.logo then return end

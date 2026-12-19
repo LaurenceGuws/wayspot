@@ -74,6 +74,7 @@ pub const Popup = struct {
     height_for_rows: ?Lua.Callback,
     view: Lua.Callback,
     on_key: Lua.Callback,
+    on_scroll: ?Lua.Callback,
     key_repeat: Repeat = .off,
 
     fn parse(vm: *Lua, value: Lua.Value) !Popup {
@@ -82,6 +83,7 @@ pub const Popup = struct {
         var height_for_rows: ?Lua.Callback = null;
         var view: ?Lua.Callback = null;
         var on_key: ?Lua.Callback = null;
+        var on_scroll: ?Lua.Callback = null;
         var key_repeat: Repeat = .off;
         var fields = try value.table();
         defer fields.deinit();
@@ -97,6 +99,8 @@ pub const Popup = struct {
                 view = try vm.retain(entry.value);
             } else if (eq(key, "on_key")) {
                 on_key = try vm.retain(entry.value);
+            } else if (eq(key, "on_scroll")) {
+                on_scroll = try vm.retain(entry.value);
             } else if (eq(key, "key_repeat")) {
                 key_repeat = try Repeat.parse(entry.value);
             } else return error.UnknownField;
@@ -104,7 +108,19 @@ pub const Popup = struct {
         const w = width orelse return error.PopupConfig;
         const h = height orelse return error.PopupConfig;
         if (w == 0 or h == 0 or @as(u64, w) * h > 512 * 1024) return error.PopupConfig;
-        return .{ .width = w, .height = h, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .key_repeat = key_repeat };
+        return .{ .width = w, .height = h, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .on_scroll = on_scroll, .key_repeat = key_repeat };
+    }
+
+    /// Deliver a vertical pointer delta in logical units. Only true requests redraw.
+    pub fn scroll(spec: Popup, runtime: *Runtime, delta: f64) !bool {
+        const callback = spec.on_scroll orelse return false;
+        const vm = &runtime.vm;
+        var source: [80]u8 = undefined;
+        // zig-audit: acknowledge discard
+        // reason: The protected callback consumes the finite Wayland fixed-point delta.
+        _ = try vm.run(try std.fmt.bufPrint(&source, "return {d}", .{delta}));
+        defer vm.discardResult();
+        return (try vm.callWithResult(callback, 10_000)).boolean() orelse error.PopupScrollResult;
     }
 
     /// Measure a ready menu from its visible row count; the authored height is the maximum.
@@ -456,7 +472,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 5 + max_surfaces * 2 + 3 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 6 + max_surfaces * 2 + 3 }, .{
             .base = true,
             .string = true,
             .table = true,

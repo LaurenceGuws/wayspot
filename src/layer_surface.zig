@@ -122,6 +122,7 @@ const Panel = struct {
     staged: Hits = .{},
     painted: Hits = .{},
     pressed: ?Hit = null,
+    viewport_unpainted: bool = false,
     right_pressed: bool = false,
     secondary_pressed: ?Hit = null,
     clipboard: ?struct {
@@ -1838,18 +1839,22 @@ fn turnPopup(self: *Self, now: u64) !void {
                 if (live.tray_item == null or parent.keyboard != .focused or axis.axis != .vertical_scroll) continue;
                 const delta = axis.value.toDouble();
                 if (delta == 0) continue;
-                const handler = panel.config.on_key orelse continue;
-                const effect = Shell.onKey(self.vm, handler, .{ .name = if (delta < 0) "Up" else "Down", .pressed = true }) catch |err| {
-                    std.log.info("tray menu wheel ignored: {t}", .{err});
+                const spec = parent.config.popup orelse continue;
+                const moved = spec.scroll(self.vm, delta) catch |err| {
+                    std.log.info("popup wheel ignored: {t}", .{err});
                     continue;
                 };
-                if (effect == .redraw) {
+                if (moved) {
+                    panel.pressed = null;
+                    // A stationary pointer must not add a second moving highlight.
+                    panel.movePointer(null);
+                    panel.viewport_unpainted = true;
                     parent.keyboard_deadline = now + 15_000;
                     self.refreshPopup();
                 }
             },
             .button => |button| {
-                if (button.code != 272 or parent.keyboard != .focused or clipboardBusy(panel)) continue;
+                if (button.code != 272 or parent.keyboard != .focused or panel.viewport_unpainted or clipboardBusy(panel)) continue;
                 const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     panel.pressed = hit;
@@ -1963,6 +1968,7 @@ fn placeSearchCaret(self: *Self, view: *Panel, owner: *Panel, hit: Hit, x: f64, 
 
 fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
     view.painted = view.staged;
+    view.viewport_unpainted = false;
     view.painted_preview = view.view.clipboard_preview;
     const pending = keyboard.after_paint orelse return;
     if (view.awaitsPaintedPreview(pending.action)) return;
@@ -2125,6 +2131,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     },
                     .leave => try self.leaveKeyboard(panel, null, now),
                     .activate => |target| {
+                        if (view.viewport_unpainted) continue;
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
                         if (view.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
                             if (target == .tray_navigate) {
