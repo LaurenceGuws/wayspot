@@ -59,12 +59,12 @@ local function taskbar(output)
                 add(button.new {
                     width = 104, radius = 14, corner_style = "continuous",
                     fill = surface.visible("apps") and 0x31537a or 0x273151, color = 0xd3deff, text = "Apps",
-                    action = surface.toggle("apps"),
+                    action = surface.toggle("apps", { gap = 8 }),
                 })
                 add(button.new {
                     width = 104, radius = 14, corner_style = "continuous",
                     fill = surface.visible("clipboard") and 0x31537a or 0x273151,
-                    color = 0xd3deff, text = "Clipboard", action = surface.toggle("clipboard"),
+                    color = 0xd3deff, text = "Clipboard", action = surface.toggle("clipboard", { gap = 8 }),
                 })
             end
 

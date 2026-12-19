@@ -176,6 +176,17 @@ const Popup = struct {
     panel: Panel,
 };
 
+const Launcher = struct {
+    output: Window.OutputId,
+    expected_extent: ?Window.Extent = null,
+    offset: ?struct { x: i32, y: i32 } = null,
+};
+
+const Invocation = struct {
+    name: SurfaceName,
+    launcher: ?Launcher = null,
+};
+
 const Overlay = struct {
     name: SurfaceName,
     panel: Panel,
@@ -188,7 +199,7 @@ arena: std.mem.Allocator,
 plan: ?Shell.Plan,
 surfaces: []const Shell.NamedSurface,
 overlay: ?Overlay = null,
-next_surface: ?SurfaceName = null,
+next_surface: ?Invocation = null,
 vm: *Shell.Runtime,
 domain: wattle.Domain,
 display: *Window.Display = undefined,
@@ -289,35 +300,114 @@ fn namedLayer(self: *const Self, name: SurfaceName) ?Shell.Layer {
     return null;
 }
 
-/// Open or close one Lua-authored overlay using its own layer-shell role.
+// One launch snapshots the painted geometry, not a pointer to a parent.
+fn fromLauncher(self: *Self, panel: *const Panel, hit: Hit) ?Launcher {
+    const action = hit.target.surface_toggle;
+    const gap = action.launcher_gap orelse return null;
+    const spec = self.namedLayer(action.name) orelse return null;
+    const output_name = panel.output[0..panel.output_len];
+    if (spec.output) |requested| if (!same(requested, output_name)) return null;
+    for (self.display.outputSnapshot()) |entry| {
+        const output = entry orelse continue;
+        if (!same(output.name, output_name)) continue;
+        var launcher: Launcher = .{ .output = output.id };
+        const logical = output.logical orelse return launcher;
+        const extent: Window.Extent = .{ .width = logical.width, .height = logical.height };
+        launcher.expected_extent = extent;
+        launcher.offset = launcherOffset(panel.config, panel.extent orelse return launcher, hit.bounds, spec, extent, gap);
+        return launcher;
+    }
+    return null;
+}
+
+fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, spec: Shell.Layer, extent: Window.Extent, gap: u8) @FieldType(Launcher, "offset") {
+    const w: i64 = extent.width;
+    const h: i64 = extent.height;
+    const bw: i64 = panel.width;
+    const bh: i64 = panel.height;
+    const m: i64 = bar.margin;
+    if (bw > w or bh > h or spec.width > w or spec.height > h) return null;
+    // A filled bar configured smaller than its output indicates an inset we
+    // cannot invert from layer-shell's width/height-only configure event.
+    if (bar.fill_width and bw + 2 * m != w or bar.fill_height and bh + 2 * m != h) return null;
+    const x0: i64 = switch (bar.edge) {
+        .left => m,
+        .right => w - bw - m,
+        .top, .bottom => if (bar.fill_width) m else @divTrunc(w, 2) - @divTrunc(bw, 2),
+    };
+    const y0: i64 = switch (bar.edge) {
+        .top => m,
+        .bottom => h - bh - m,
+        .left, .right => if (bar.fill_height) m else @divTrunc(h, 2) - @divTrunc(bh, 2),
+    };
+    if (x0 < 0 or y0 < 0 or x0 + bw > w or y0 + bh > h) return null;
+    const x = x0 + button.x;
+    const y = y0 + button.y;
+    const along_x = switch (bar.edge) {
+        .left => x + button.width + gap,
+        .right => x - spec.width - gap,
+        .top, .bottom => x,
+    };
+    const along_y = switch (bar.edge) {
+        .top => y + button.height + gap,
+        .bottom => y - spec.height - gap,
+        .left, .right => y,
+    };
+    return .{
+        .x = std.math.cast(i32, std.math.clamp(along_x, 0, w - spec.width)) orelse return null,
+        .y = std.math.cast(i32, std.math.clamp(along_y, 0, h - spec.height)) orelse return null,
+    };
+}
+
+/// Open or close one Lua-authored overlay without a launcher reference.
 pub fn toggleSurface(self: *Self, name: SurfaceName, now: u64) !void {
-    const spec = self.namedLayer(name) orelse return error.SurfaceUnavailable;
+    try self.toggleInvocation(.{ .name = name }, now);
+}
+
+fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
+    const spec = self.namedLayer(invocation.name) orelse return error.SurfaceUnavailable;
     if (!self.mounted) return error.LayerNotReady;
     if (self.popup != null or self.receipt >= 0) return error.SurfaceKeyboardBusy;
     if (self.overlay) |*live| {
         if (clipboardRestoring(&live.panel)) return error.ClipboardRestorePending;
         try leaveKeyboard(&live.panel, null, now);
         if (live.panel.keyboard == .idle) live.retire = true;
-        self.next_surface = if (std.meta.eql(live.name, name)) null else name;
+        self.next_surface = if (std.meta.eql(live.name, invocation.name)) null else invocation;
         return;
     }
-    try self.openOverlay(name, spec, now);
+    try self.openOverlay(invocation, spec, now);
 }
 
-fn openOverlay(self: *Self, name: SurfaceName, spec: Shell.Layer, now: u64) !void {
+fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64) !void {
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.keyboard != .idle) return error.SurfaceKeyboardBusy;
     };
-    const output_name = self.selectOutput(spec) orelse return error.LayerOutputMissing;
-    const output = self.display.outputNamed(output_name) orelse return error.LayerOutputMissing;
+    var output_name: ?[]const u8 = null;
+    var placed: @FieldType(Launcher, "offset") = null;
+    if (invocation.launcher) |launcher| {
+        for (self.display.outputSnapshot()) |entry| {
+            const output = entry orelse continue;
+            if (output.id != launcher.output) continue;
+            output_name = output.name;
+            if (output.logical) |logical| {
+                const extent: Window.Extent = .{ .width = logical.width, .height = logical.height };
+                if (std.meta.eql(@as(?Window.Extent, extent), launcher.expected_extent)) placed = launcher.offset;
+            }
+            break;
+        }
+    }
+    const target = output_name orelse self.selectOutput(spec) orelse return error.LayerOutputMissing;
+    const output = self.display.outputNamed(target) orelse return error.LayerOutputMissing;
+    const name = invocation.name;
     const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
         .layer = .{
             .output = output,
             .namespace = "wayspot-surface",
             .level = .overlay,
-            .anchor = .{},
-            .exclusive_zone = 0,
-            .margin = @splat(0),
+            .anchor = if (placed != null) .{ .top = true, .left = true } else .{},
+            // A positioned overlay uses full-output coordinates and does not reserve any space.
+            .exclusive_zone = if (placed != null) -1 else 0,
+            .margin = if (placed) |at| .{ at.y, 0, 0, at.x } else @splat(0),
             .keyboard = .none,
             .keyboard_mutable = true,
         },
@@ -327,12 +417,12 @@ fn openOverlay(self: *Self, name: SurfaceName, spec: Shell.Layer, now: u64) !voi
         .config = spec,
         .surface = surface,
         .renderer = self.renderer,
-        .output_len = output_name.len,
+        .output_len = target.len,
         .standalone = true,
         .active_surface = name,
         .clipboard = .{ .base = self.clipboard_base },
     } };
-    @memcpy(self.overlay.?.panel.output[0..output_name.len], output_name);
+    @memcpy(self.overlay.?.panel.output[0..target.len], target);
     self.clipboard_base += ClipboardList.capacity;
     self.updateOpenSurface(name);
 }
@@ -370,9 +460,9 @@ fn turnOverlay(self: *Self, now: u64) !void {
             self.updateOpenSurface(null);
         }
     }
-    if (self.overlay == null) if (self.next_surface) |name| {
+    if (self.overlay == null) if (self.next_surface) |pending| {
         self.next_surface = null;
-        if (self.namedLayer(name)) |spec| self.openOverlay(name, spec, now) catch |err|
+        if (self.namedLayer(pending.name)) |spec| self.openOverlay(pending, spec, now) catch |err|
             std.log.warn("surface switch refused: {t}", .{err});
     };
 }
@@ -1161,7 +1251,10 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 if (clipboardRestoring(panel)) continue;
                 if (self.popupPanel(panel)) |child| if (clipboardRestoring(child)) continue;
                 if (target == .surface_toggle) {
-                    self.toggleSurface(target.surface_toggle, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
+                    self.toggleInvocation(.{
+                        .name = target.surface_toggle.name,
+                        .launcher = self.fromLauncher(panel, hit.?),
+                    }, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
                 } else if (target == .clipboard_restore and panel.standalone and panel.keyboard == .focused) {
                     self.restoreClipboard(panel, panel, target.clipboard_restore, now);
                 } else if (target == .popup_toggle) {
@@ -1297,4 +1390,20 @@ test "a target removed before keyboard leave acknowledgement cannot be dispatche
     desktop.workspaces[0] = .{ .id = 5, .occupied = false };
     try t.expect(!eligibleFocus(&painted, &desktop, selected));
     try t.expect(!eligibleFocus(&painted, &desktop, .{ .kind = .workspace, .id = 5 }));
+}
+
+test "launcher placement uses logical geometry and clamps at the output edges" {
+    const t = std.testing;
+    const bar: Shell.Layer = .{ .edge = .bottom, .fill_width = true, .margin = 8, .view = undefined };
+    const overlay: Shell.Layer = .{ .width = 360, .height = 302, .view = undefined };
+    const panel: Window.Extent = .{ .width = 1264, .height = 45 };
+    const output: Window.Extent = .{ .width = 1280, .height = 720 };
+    const button: render.Rect = .{ .x = 8, .y = 8, .width = 104, .height = 28 };
+    const left = launcherOffset(bar, panel, button, overlay, output, 8).?;
+    try t.expectEqual(16, left.x);
+    try t.expectEqual(365, left.y);
+    var right_button = button;
+    right_button.x = 1150;
+    try t.expectEqual(920, launcherOffset(bar, panel, right_button, overlay, output, 8).?.x);
+    try t.expect(launcherOffset(bar, .{ .width = 1000, .height = 45 }, button, overlay, output, 8) == null);
 }

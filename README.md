@@ -119,9 +119,15 @@ bar's buttons do not own either overlay. Toggle them without clicking a bar:
 ```
 
 To run without a bar, remove `layers = taskbar.layers` from that profile.
-Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action
-and the command target the same authored name. Only one overlay takes
-keyboard focus at a time. Escape closes it and returns focus.
+Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action and the command target the
+same authored name. `surface.toggle("apps", { gap = 8 })` uses the painted
+button as a launch hint: inward from the bar edge, aligned to the button's
+start, with a logical-pixel gap. It does not give the surface a parent.
+Shortcuts and the CLI keep normal centered placement. The canary assumes
+its bar is the only panel on that output edge; where logical output geometry
+is missing or the bar is inset, placement falls back to centering.
+Only one overlay takes keyboard focus at a time. Escape closes it and
+returns focus.
 
 Set `history_directory` in the profile to an existing owner-only directory
 to opt in to clipboard capture. Open Clipboard, choose a copy, then paste
