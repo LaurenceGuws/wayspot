@@ -24,16 +24,16 @@ local function bar(output)
                 },
             }
             local room = width - label_width
-            local spaces = workspaces.list()
-            local tasks = windows.list()
-            if spaces then
-                for i = 1, math.min(6, #spaces, math.floor(room / 42)) do
-                    local space = spaces[i]
+            local workspace_list = workspaces.list()
+            local window_list = windows.list()
+            if workspace_list then
+                for i = 1, math.min(6, #workspace_list, math.floor(room / 42)) do
+                    local workspace = workspace_list[i]
                     row[#row + 1] = button.new {
-                        width = 36, radius = 8, text = tostring(space.id),
-                        fill = space.active and 0xf0bd8b or 0x252d40,
-                        color = space.active and 0x251a16 or 0xe8edff,
-                        action = focus.workspace(space.id),
+                        width = 36, radius = 8, text = tostring(workspace.id),
+                        fill = workspace.active and 0xf0bd8b or 0x252d40,
+                        color = workspace.active and 0x251a16 or 0xe8edff,
+                        action = focus.workspace(workspace.id),
                     }
                     room = room - 42
                 end
@@ -43,14 +43,14 @@ local function bar(output)
                 }
                 room = room - 170
             end
-            if tasks then
-                for i = 1, math.min(3, #tasks, math.floor(room / 136)) do
-                    local task = tasks[i]
+            if window_list then
+                for i = 1, math.min(3, #window_list, math.floor(room / 136)) do
+                    local window = window_list[i]
                     row[#row + 1] = button.new {
-                        width = 130, radius = 8, text = task.title,
-                        fill = task.active and 0xadc7fa or 0x252d40,
-                        color = task.active and 0x18233b or 0xe8edff,
-                        action = focus.window(task.id),
+                        width = 130, radius = 8, text = window.title,
+                        fill = window.active and 0xadc7fa or 0x252d40,
+                        color = window.active and 0x18233b or 0xe8edff,
+                        action = focus.window(window.id),
                     }
                 end
             end
