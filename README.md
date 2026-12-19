@@ -143,6 +143,10 @@ limits; it does not bypass the age limit.
 shortened preview. **Save as new** (Ctrl+S) adds a separate history entry;
 it never replaces the original or copies the draft to the live clipboard.
 
+Arrow keys or the wheel can browse the retained history beyond the first screen.
+The browser keeps one bounded window of up to 16 labels and fetches another as
+needed. Scrolling forgets offscreen display rows, not stored clipboard entries.
+
 Press `/` or Ctrl+F to search retained text, including copies outside the
 recent list. Search matches literal substrings in the first 4 KiB of each
 text copy (ASCII letters ignore case); images are not searched. Arrow keys
@@ -264,7 +268,8 @@ The bar uses three resident modules:
   Lua supplies the menu view and optional `height_for_rows(count)`, bounded by
   the popup's configured height.
 - Click **Apps** to open the keyboard-first picker above its button. Type to
-  rank installed applications using the same catalogue as the CLI. Arrows or
+  rank installed applications using the same catalogue as the CLI. The
+  launcher projects at most 16 labels at a time, not just the first 16 apps. Arrows or
   Tab select and reveal one row at a time. The wheel scrolls the viewport,
   keeping the selected app until it leaves view. Enter or a click launches,
   and Escape or clicking Apps again
@@ -273,8 +278,8 @@ The bar uses three resident modules:
   returns `wattle.popup.toggle()` to anchor it at the painted button.
   The bar owns keyboard focus until dismissal; pointer clicks target the
   popup itself. There is no compositor grab or automatic outside-click close.
-  `wayspot.apps.search(query)` returns up to 16 matches from the in-memory
-  catalogue; `apps.list()` is the unfiltered preview. The launch action passes
+  `wayspot.apps.search(query, first, slots)` reads a bounded window of the full
+  ranked catalogue; `apps.list()` is the unfiltered preview. The launch action passes
   an exact desktop ID, never an executable or argv. Restart the resident to
   reread desktop entries.
 - Launcher results and window chips ask `wayspot.apps.icon(row)` for installed

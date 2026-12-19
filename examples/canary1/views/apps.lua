@@ -10,6 +10,7 @@ local application_label = require("views.app_label")
 return function()
     local previous_query, app_index, visible_apps = "", 1, {}
     local first, slots, wheel_remainder = 1, 0, 0
+    local total, window_first = 0, 1
     local shortcut_down = false
 
     local function launcher_key(key)
@@ -25,27 +26,29 @@ return function()
         if key.control or key.alt or key.logo then return end
         if key.name == "Escape" and not key.pressed then
             return keyboard.leave()
-        elseif key.name == "Return" and not key.pressed and visible_apps[app_index] then
-            return apps.launch(visible_apps[app_index].id)
+        elseif key.name == "Return" and not key.pressed then
+            local app = visible_apps[app_index - window_first + 1]
+            if app then return apps.launch(app.id) end
+            return
         end
-        if #visible_apps == 0 then return end
+        if total == 0 then return end
         local arrows_back = key.name == "Up"
         local arrows_forward = key.name == "Down"
         local tab = not key.pressed and (key.name == "Tab" or key.name == "ISO_Left_Tab")
         if not (key.pressed and (arrows_back or arrows_forward) or tab) then return end
         local backwards = arrows_back or tab and (key.shift or key.name == "ISO_Left_Tab")
-        app_index = (app_index - 1 + (backwards and -1 or 1)) % #visible_apps + 1
+        app_index = (app_index - 1 + (backwards and -1 or 1)) % total + 1
         return true
     end
 
     local function launcher_scroll(delta)
-        if slots == 0 or #visible_apps <= slots then return false end
+        if slots == 0 or total <= slots then return false end
         local units_per_row = 15
         if wheel_remainder * delta < 0 then wheel_remainder = 0 end
-        local total = wheel_remainder + delta
-        local steps = (total < 0 and -1 or 1) * math.floor(math.abs(total) / units_per_row)
-        local next_first, count = layout.row_range(#visible_apps, slots, first + steps)
-        wheel_remainder = next_first == first + steps and total - steps * units_per_row or 0
+        local distance = wheel_remainder + delta
+        local steps = (distance < 0 and -1 or 1) * math.floor(math.abs(distance) / units_per_row)
+        local next_first, count = layout.row_range(total, slots, first + steps)
+        wheel_remainder = next_first == first + steps and distance - steps * units_per_row or 0
         if next_first == first then return false end
         first = next_first
         -- Unlike the tray, keep the current app selected until it leaves the list.
@@ -59,7 +62,7 @@ return function()
         view = function()
             local width, height = layer.size()
             local inset, gap, row_height = 10, 5, 35
-            visible_apps, slots = {}, 0
+            visible_apps, slots, total = {}, 0, 0
             if width <= 2 * inset or height <= 2 * inset + 44 then return text.new { fill = 0x121623 } end
             local content_width = width - 2 * inset
             local rows = {
@@ -74,40 +77,37 @@ return function()
             if query ~= previous_query then
                 previous_query, app_index, first, wheel_remainder = query, 1, 1, 0
             end
-            local results, status = apps.search(query)
-            if results then
-                if app_index > #results then app_index = 1 end
-                local list_height = height - inset - 40 - 2 * gap
-                if #results ~= 0 and list_height > 0 then
-                    rows[#rows + 1] = layout.rows {
-                        height = list_height, row_height = row_height, gap = gap,
-                        children = function(capacity)
-                            if capacity == 0 then return {} end
-                            slots = capacity
-                            local requested = math.max(app_index - slots + 1, math.min(first, app_index))
-                            local start, count = layout.row_range(#results, slots, requested)
-                            first = start
-                            local children = {}
-                            for i = first, first + count - 1 do
-                                local app = results[i]
-                                children[#children + 1] = button.new {
-                                    width = content_width, height = row_height, radius = 8,
-                                    fill = i == app_index and 0x81e5c4 or 0x252d40,
-                                    child = application_label(app, string.gsub(app.name, "%c", " "), content_width,
-                                        row_height, i == app_index and 0x182b29 or 0xd3deff),
-                                    action = apps.launch(app.id),
-                                }
-                            end
-                            visible_apps = results
-                            return children
-                        end,
-                    }
-                end
-                if #results == 0 and height >= 85 then
-                    rows[#rows + 1] = text.new { height = 30, text = "No matching apps", color = 0xd3deff }
-                end
-            elseif status ~= "pending" and height >= 85 then
-                rows[#rows + 1] = text.new { height = 30, text = "Apps unavailable", color = 0xd3deff }
+            local list_height = height - inset - 40 - 2 * gap
+            if list_height > 0 then
+                rows[#rows + 1] = layout.rows {
+                    height = list_height, row_height = row_height, gap = gap,
+                    children = function(capacity)
+                        if capacity == 0 then return {} end
+                        slots = capacity
+                        local requested = math.max(app_index - slots + 1, math.min(first, app_index))
+                        local results, status, page = apps.search(query, requested, slots)
+                        if not results or page.total == 0 then
+                            if status == "pending" then return {} end
+                            return { text.new { height = row_height, text = results and "No matching apps" or "Apps unavailable", color = 0xd3deff } }
+                        end
+                        visible_apps, window_first, total = results, page.first, page.total
+                        local start, count = layout.row_range(total, slots, requested)
+                        first = start
+                        app_index = math.max(first, math.min(app_index, first + count - 1))
+                        local children = {}
+                        for i = first, first + count - 1 do
+                            local app = assert(results[i - window_first + 1], "app window does not cover visible rows")
+                            children[#children + 1] = button.new {
+                                width = content_width, height = row_height, radius = 8,
+                                fill = i == app_index and 0x81e5c4 or 0x252d40,
+                                child = application_label(app, string.gsub(app.name, "%c", " "), content_width,
+                                    row_height, i == app_index and 0x182b29 or 0xd3deff),
+                                action = apps.launch(app.id),
+                            }
+                        end
+                        return children
+                    end,
+                }
             end
             return layout.row {
                 fill = 0x121623,

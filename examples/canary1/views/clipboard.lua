@@ -194,25 +194,73 @@ local function preview_pane(entry, height)
 end
 
 return function()
-    local selected, entries, page_handle, capacity = 1, {}, nil, 0
-    local searching = false
+    local selected, first, slots, total = 1, 1, 0, 0
+    local entries, window_first, last_slots = {}, 1, 0
+    local session, generation, previous_query
+    local searching, wheel_remainder = false, 0
+
+    local function entry_at(index)
+        return entries[index - window_first + 1]
+    end
+
+    local function fit_view()
+        local requested = math.max(selected - slots + 1, math.min(first, selected))
+        local start, count = layout.row_range(total, slots, requested)
+        first = start
+        selected = math.max(first, math.min(selected, first + math.max(1, count) - 1))
+        return count
+    end
+
+    local function history_scroll(delta)
+        if slots == 0 or total <= slots then return false end
+        local units_per_row = 15
+        if wheel_remainder * delta < 0 then wheel_remainder = 0 end
+        local distance = wheel_remainder + delta
+        local steps = (distance < 0 and -1 or 1) * math.floor(math.abs(distance) / units_per_row)
+        local next_first, count = layout.row_range(total, slots, first + steps)
+        wheel_remainder = next_first == first + steps and distance - steps * units_per_row or 0
+        if next_first == first then return false end
+        first = next_first
+        selected = math.max(first, math.min(selected, first + count - 1))
+        return true
+    end
+
     return layer.new {
         width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "text",
+        on_scroll = history_scroll,
         view = function()
-            local query = searching and field.text() or ""
-            local page, status, preferred = clipboard.list(query)
-            entries = page or {}
-            local handle = entries[1] and entries[1].handle
-            if handle ~= page_handle then
-                page_handle, selected = handle, preferred or 1
-            end
             local width, height = layer.size()
             local inner_w, inner_h = width - 2 * space.inset, height - 2 * space.inset
             if inner_w < 180 or inner_h < 96 then
-                capacity = 0
+                slots = 0
                 return text.new { fill = palette.surface, text = "Clipboard needs more room" }
             end
+            local query = searching and field.text() or ""
+            if query ~= previous_query then
+                previous_query, selected, first, total, wheel_remainder = query, 1, 1, 0, 0
+            end
+            local list_height = inner_h - (title_height + space.rows) * (searching and 2 or 1)
+            slots = layout.row_capacity(list_height, row_height, space.rows)
+            if slots > 0 and last_slots > 0 and slots ~= last_slots then
+                first = math.max(1, selected - slots + 1)
+            end
+            last_slots = slots
+            local rows_in_window, status, preferred, window = clipboard.list(query, first, slots)
+            if window and (session ~= window.session or window.reset and generation ~= window.generation) then
+                session = window.session
+                selected = window.first + (preferred or 1) - 1
+                first, wheel_remainder = 1, 0
+                total = window.total
+                fit_view()
+                rows_in_window, status, preferred, window = clipboard.list(query, first, slots)
+            end
+            if window then
+                generation, window_first, total = window.generation, window.first, window.total
+                fit_view()
+            end
+            entries = rows_in_window or {}
             if status == "draft_loading" or status == "draft_ready" or status == "draft_saving" or status == "draft_unconfirmed" then
+                slots = 0
                 return draft_pane(width, height, status)
             end
             local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
@@ -228,7 +276,7 @@ return function()
                 draft_unavailable = "This copy cannot be edited",
 
             })[status]
-            if #entries == 0 and not header then
+            if total == 0 and not header then
                 header = query ~= "" and "No matching clips" or "Clipboard history is empty"
             end
             local refused = status == "edit_refused" or status == "refused"
@@ -243,24 +291,20 @@ return function()
             } or nil
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
                 or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"
-            local list_height = inner_h - (title_height + space.rows) * (search_field and 2 or 1)
-            capacity = 0
             local rows = list_height > 0 and layout.rows {
-                height = list_height,
-                row_height = row_height, gap = space.rows,
-                children = function(slots)
-                    capacity = math.min(#entries, slots)
-                    -- Fit the selected entry without letting geometry pick a new clip.
-                    local first = math.max(1, selected - capacity + 1)
+                height = list_height, row_height = row_height, gap = space.rows,
+                children = function(capacity)
+                    local start, count = layout.row_range(total, capacity, first)
                     local visible = {}
-                    for i = first, first + capacity - 1 do
-                        visible[#visible + 1] = history_row(entries[i], i == selected, interactive)
+                    for i = start, start + count - 1 do
+                        local entry = entry_at(i)
+                        if entry then visible[#visible + 1] = history_row(entry, i == selected, interactive) end
                     end
                     return visible
                 end,
             } or nil
             local right_width = inner_w - list_width - space.pane_gap
-            local entry = capacity > 0 and entries[selected] or nil
+            local entry = slots > 0 and entry_at(selected) or nil
             local actions = entry and interactive and inner_h >= 154 and right_width >= 150
             local right = { preview_pane(entry, actions and inner_h - 36 - space.gap or inner_h) }
             if actions then right[2] = history_actions(entry, right_width) end
@@ -285,29 +329,31 @@ return function()
                 return true
             end
             if searching and key.name == "Escape" and not key.pressed then
-                searching, selected = false, 1
+                searching, selected, first = false, 1, 1
                 return field.clear()
             end
             if key.name == "Up" or key.name == "Down" then
-                if not key.pressed or capacity == 0 then return end
+                if not key.pressed or slots == 0 then return end
                 local next_row = selected + (key.name == "Down" and 1 or -1)
-                if next_row < 1 or next_row > #entries then return end
+                if next_row < 1 or next_row > total then return end
                 selected = next_row
+                fit_view()
                 return true
             end
             if key.pressed then return end
             if key.name == "Escape" then return keyboard.leave() end
-            if capacity == 0 then return end
+            local entry = entry_at(selected)
+            if slots == 0 or not entry then return end
             if key.name == "Return" then
-                return clipboard.restore(entries[selected])
+                return clipboard.restore(entry)
             elseif searching then
                 return
             elseif key.name == "p" or key.name == "P" then
-                return pin_action(entries[selected])
+                return pin_action(entry)
             elseif key.name == "Delete" then
-                return clipboard.remove(entries[selected])
-            elseif (key.name == "e" or key.name == "E") and entries[selected].editable then
-                return clipboard.edit(entries[selected])
+                return clipboard.remove(entry)
+            elseif (key.name == "e" or key.name == "E") and entry.editable then
+                return clipboard.edit(entry)
             end
         end,
     }

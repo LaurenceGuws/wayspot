@@ -8,6 +8,10 @@ const Preview = @import("preview.zig");
 pub const request = "history-list-v2";
 /// Search extends the watcher protocol without changing the page receipt.
 pub const search_tag = "history-search-v1:";
+/// A bounded history window at a requested zero-based offset.
+pub const window_tag = "history-window-v1:";
+/// Offsets beyond the configured retention limit clamp to the last full window.
+pub const offset_bytes = 4;
 /// Bounded literal needle carried by the watcher and Lua view.
 pub const Query = struct {
     bytes: [128]u8 = @splat(0),
@@ -29,14 +33,16 @@ pub const Query = struct {
     }
 };
 
-/// The first browser asks for only one small page.
-pub const capacity = 8;
+/// Keep at most two viewports of display metadata, never full payloads.
+pub const capacity = 16;
+const first_page_capacity = 8;
+const window_header = 10;
 const excerpt_capacity = 96;
 const excerpt_offset = 42;
 const entry_bytes = excerpt_offset + excerpt_capacity;
 const version = 2;
 /// Maximum versioned page receipt.
-pub const receipt_capacity = 2 + capacity * entry_bytes;
+pub const receipt_capacity = window_header + capacity * entry_bytes;
 
 /// One retained copy's metadata and short display excerpt, with its exact native identity.
 pub const Entry = struct {
@@ -57,6 +63,8 @@ pub const Entry = struct {
 pub const Page = struct {
     items: [capacity]Entry = undefined,
     len: usize = 0,
+    offset: u32 = 0,
+    total: u32 = 0,
 
     /// Borrow just the admitted rows.
     pub fn slice(page: *const Page) []const Entry {
@@ -71,34 +79,55 @@ pub fn list(history: *const History, now: i64, buffer: *[receipt_capacity]u8) ![
 
 /// Return the newest matches within pinned and recent groups, not just the current page.
 pub fn search(history: *const History, now: i64, query: Query, buffer: *[receipt_capacity]u8) ![]const u8 {
+    return project(history, now, query, 0, first_page_capacity, false, buffer);
+}
+
+/// Return an exact bounded window and its total from one SQLite read snapshot.
+pub fn window(history: *const History, now: i64, query: Query, offset: u32, buffer: *[receipt_capacity]u8) ![]const u8 {
+    return project(history, now, query, offset, capacity, true, buffer);
+}
+
+fn project(history: *const History, now: i64, query: Query, offset: u32, limit: u8, extended: bool, buffer: *[receipt_capacity]u8) ![]const u8 {
     const stmt = try History.prepare(history.db,
-        \\WITH page AS MATERIALIZED (
+        \\WITH eligible AS MATERIALIZED (
         \\  SELECT id,token,pinned,created,bytes,mime,coalesce(recency,id) AS recent
         \\  FROM copies CROSS JOIN retention
         \\  WHERE singleton=1 AND created > ?1-seconds AND bytes > 0
         \\    AND (?4 IS NULL OR EXISTS (
         \\      SELECT 1 FROM search_prefix p WHERE p.copy=copies.id AND instr(p.data,lower(?4))>0
         \\    ))
-        \\  ORDER BY pinned DESC,recent DESC,id DESC LIMIT ?2
+        \\), bounds AS MATERIALIZED (
+        \\  SELECT count(*) AS total, min(?5,max(count(*)-?2,0)) AS first FROM eligible
+        \\), page AS MATERIALIZED (
+        \\  SELECT * FROM eligible ORDER BY pinned DESC,recent DESC,id DESC LIMIT ?2
+        \\  OFFSET (SELECT first FROM bounds)
         \\)
-        \\SELECT id,token,pinned,created,bytes,mime='image/png',substr(chunks.data,1,?3)
-        \\FROM page LEFT JOIN chunks ON chunks.copy=page.id AND chunks.part=0
+        \\SELECT page.id,token,pinned,created,bytes,mime='image/png',substr(chunks.data,1,?3),bounds.total,bounds.first
+        \\FROM bounds LEFT JOIN page ON 1
+        \\LEFT JOIN chunks ON chunks.copy=page.id AND chunks.part=0
         \\  AND page.mime IN ('text/plain','text/plain;charset=utf-8','text/plain;charset=UTF-8','UTF8_STRING')
-        \\ORDER BY pinned DESC,recent DESC,id DESC
+        \\ORDER BY pinned DESC,recent DESC,page.id DESC
     );
     defer History.finalize(stmt);
     try History.check(sql.sqlite3_bind_int64(stmt, 1, now));
-    try History.check(sql.sqlite3_bind_int(stmt, 2, capacity));
+    try History.check(sql.sqlite3_bind_int(stmt, 2, limit));
     try History.check(sql.sqlite3_bind_int(stmt, 3, excerpt_capacity - "…".len));
     if (query.len != 0) try History.check(sql.sqlite3_bind_text(stmt, 4, query.text().ptr, query.len, sql.SQLITE_TRANSIENT));
+    try History.check(sql.sqlite3_bind_int64(stmt, 5, offset));
+    const header: usize = if (extended) window_header else 2;
     var count: u8 = 0;
+    var total: u32 = 0;
+    var first: u32 = 0;
     while (true) switch (sql.sqlite3_step(stmt)) {
         sql.SQLITE_DONE => break,
         sql.SQLITE_ROW => {
+            total = std.math.cast(u32, sql.sqlite3_column_int64(stmt, 7)) orelse return error.ClipboardMetadataInvalid;
+            first = std.math.cast(u32, sql.sqlite3_column_int64(stmt, 8)) orelse return error.ClipboardMetadataInvalid;
+            if (sql.sqlite3_column_type(stmt, 0) == sql.SQLITE_NULL) break;
             const token = sql.sqlite3_column_blob(stmt, 1) orelse return error.ClipboardMetadataInvalid;
-            if (sql.sqlite3_column_bytes(stmt, 1) != 16 or count >= capacity) return error.ClipboardMetadataInvalid;
-            const offset = 2 + @as(usize, count) * entry_bytes;
-            const row = buffer[offset..][0..entry_bytes];
+            if (sql.sqlite3_column_bytes(stmt, 1) != 16 or count >= limit) return error.ClipboardMetadataInvalid;
+            const row_at = header + @as(usize, count) * entry_bytes;
+            const row = buffer[row_at..][0..entry_bytes];
             std.mem.writeInt(i64, row[0..8], sql.sqlite3_column_int64(stmt, 0), .little);
             // zig-audit: acknowledge ptr_cast
             // reason: SQLite supplies exactly the 16 token bytes checked above.
@@ -122,9 +151,14 @@ pub fn search(history: *const History, now: i64, query: Query, buffer: *[receipt
         },
         else => return error.ClipboardMetadataRead,
     };
-    buffer[0] = version;
+    if (first > total or count != @min(limit, total - first)) return error.ClipboardMetadataInvalid;
+    buffer[0] = if (extended) version + 1 else version;
     buffer[1] = count;
-    return buffer[0 .. 2 + @as(usize, count) * entry_bytes];
+    if (extended) {
+        std.mem.writeInt(u32, buffer[2..6], first, .little);
+        std.mem.writeInt(u32, buffer[6..10], total, .little);
+    }
+    return buffer[0 .. header + @as(usize, count) * entry_bytes];
 }
 
 // Collapse line breaks and repeated spacing for the list; the selected preview keeps them.
@@ -155,12 +189,19 @@ fn writeExcerpt(source: []const u8, output: []u8, clipped: bool) usize {
 
 /// Copy a complete validated page from a watcher receipt.
 pub fn decode(receipt: []const u8) !Page {
-    if (receipt.len < 2 or receipt[0] != version) return error.ClipboardMetadataInvalid;
+    if (receipt.len < 2) return error.ClipboardMetadataInvalid;
+    const extended = receipt[0] == version + 1;
+    if (!extended and receipt[0] != version) return error.ClipboardMetadataInvalid;
+    const header: usize = if (extended) window_header else 2;
     const count = receipt[1];
-    if (count > capacity or receipt.len != 2 + @as(usize, count) * entry_bytes) return error.ClipboardMetadataInvalid;
-    var page: Page = .{ .len = count };
+    const limit: u8 = if (extended) capacity else first_page_capacity;
+    if (count > limit or receipt.len != header + @as(usize, count) * entry_bytes) return error.ClipboardMetadataInvalid;
+    const offset = if (extended) std.mem.readInt(u32, receipt[2..6], .little) else 0;
+    const total = if (extended) std.mem.readInt(u32, receipt[6..10], .little) else count;
+    if (offset > total -| capacity or count != @min(limit, total - offset)) return error.ClipboardMetadataInvalid;
+    var page: Page = .{ .len = count, .offset = offset, .total = total };
     for (page.items[0..count], 0..) |*entry, i| {
-        const row = receipt[2 + i * entry_bytes ..][0..entry_bytes];
+        const row = receipt[header + i * entry_bytes ..][0..entry_bytes];
         const id = std.mem.readInt(i64, row[0..8], .little);
         const created = std.mem.readInt(i64, row[24..32], .little);
         const bytes = std.mem.readInt(i64, row[32..40], .little);
@@ -320,4 +361,28 @@ test "search crosses the recent page, matches literal text, and respects retenti
     try t.expectError(error.InvalidClipboardQuery, Query.parse("\xff"));
     const long: [129]u8 = @splat('a');
     try t.expectError(error.InvalidClipboardQuery, Query.parse(&long));
+}
+
+test "bounded clipboard windows reach old entries and clamp after retention or query changes" {
+    const t = std.testing;
+    var history = try History.open(":memory:", .{ .entries = 48 }, 100);
+    defer history.deinit();
+    for (100..140) |at| {
+        var label: [48]u8 = undefined;
+        try history.begin("text/plain", @intCast(at));
+        try t.expect(try history.append(try std.fmt.bufPrint(&label, "Clip {d}{s}", .{ at, if (at % 3 == 0) " needle" else "" })));
+        try history.finish(@intCast(at));
+    }
+    var buffer: [receipt_capacity]u8 = undefined;
+    const first = try decode(try window(&history, 140, .{}, 0, &buffer));
+    try t.expectEqual(40, first.total);
+    try t.expectEqual(capacity, first.len);
+    try t.expectEqual(40, first.items[0].key.id);
+    const tail = try decode(try window(&history, 140, .{}, 99, &buffer));
+    try t.expectEqual(24, tail.offset);
+    try t.expectEqual(1, tail.items[tail.len - 1].key.id);
+    const filtered = try decode(try window(&history, 140, try Query.parse("needle"), 24, &buffer));
+    try t.expectEqual(13, filtered.total);
+    try t.expectEqual(0, filtered.offset);
+    try t.expectEqual(13, filtered.len);
 }

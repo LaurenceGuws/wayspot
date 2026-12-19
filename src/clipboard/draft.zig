@@ -87,7 +87,7 @@ pub fn save(history: *const History, packet: []const u8, now: i64, buffer: *[rec
     else
         try insert(history, bytes, now);
     var page: [List.receipt_capacity]u8 = undefined;
-    const receipt = try List.list(history, now, &page);
+    const receipt = try List.window(history, now, .{}, 0, &page);
     buffer[0] = save_tag;
     std.mem.writeInt(i64, buffer[1..9], id, .little);
     @memcpy(buffer[9..][0..receipt.len], receipt);

@@ -297,12 +297,14 @@ pub const Frame = struct {
     active_notification: bool = false,
     apps: bool = false,
     apps_query: ?AppQuery = null,
+    apps_offset: ?usize = null,
     icon_requests: [24]AppId = undefined,
     icon_count: usize = 0,
     tray: bool = false,
     clipboard: bool = false,
     clipboard_preview: ?u64 = null,
     clipboard_query: ?ClipboardList.Query = null,
+    clipboard_offset: ?u32 = null,
     search_field: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
@@ -338,6 +340,11 @@ pub const Frame = struct {
             if (field.value) |raw| frame.clipboard_query = try ClipboardList.Query.parse(raw.string() orelse return error.ExpectedString);
         }
         {
+            var field = try value.field("clipboard_offset");
+            defer field.deinit();
+            if (field.value) |raw| frame.clipboard_offset = try number(raw, std.math.maxInt(u32));
+        }
+        {
             var field = try value.field("clipboard_preview");
             defer field.deinit();
             if (field.value) |n| frame.clipboard_preview = std.math.cast(u64, n.integer() orelse return error.ExpectedInteger) orelse return error.ViewValueBounds;
@@ -353,6 +360,11 @@ pub const Frame = struct {
                 query.len = @intCast(bytes.len);
                 frame.apps_query = query;
             }
+        }
+        {
+            var field = try value.field("apps_offset");
+            defer field.deinit();
+            if (field.value) |raw| frame.apps_offset = try number(raw, @import("apps/catalog.zig").app_capacity);
         }
         {
             var field = try value.field("icon_requests");
@@ -634,6 +646,7 @@ pub const ViewState = struct {
     field_text: []const u8 = "",
     apps_query: []const u8 = "",
     apps_matches: []const App = &.{},
+    apps_window: ?Applications.SearchResults = null,
     catalogue: ?*const Applications.Discovery = null,
     app_icons: ?*const AppIcons = null,
     clipboard: ?ClipboardView = null,
@@ -665,6 +678,11 @@ pub const ClipboardView = struct {
     time_seconds: i64,
     entries: []const ClipboardList.Entry,
     preferred: usize = 0,
+    session: u64 = 0,
+    first: u32 = 0,
+    total: ?u32 = null,
+    reset_selection: bool = false,
+    listed_offset: u32 = 0,
     listed_query: []const u8 = "",
     preview: ?*const Preview.Result = null,
     preview_image: ?@import("wattle_render").Extent = null,
@@ -714,6 +732,12 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
             try out.writeAll("},");
         }
         try out.writeByte('}');
+        try out.print(",clipboard_first={d},clipboard_total={d},clipboard_session={d},clipboard_page={d}" ++
+            ",clipboard_reset={},clipboard_listed_offset={d}", .{
+            @as(u64, clip.first) + 1, clip.total orelse @as(u32, @intCast(clip.entries.len)),
+            clip.session,             clip.base,
+            clip.reset_selection,     clip.listed_offset,
+        });
         if (clip.draft_notice) |notice| try out.print(",clipboard_draft_notice='{s}'", .{@tagName(notice)});
         if (clip.draft) |draft| {
             try out.print(",clipboard_draft={{empty={},lines={{", .{draft.empty});
@@ -738,9 +762,15 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try literal(&out, state.apps_query);
         try out.writeAll(",apps=");
         try writeApps(&out, apps, state.app_icons);
-        if (state.apps_query.len != 0) {
-            try out.writeAll(",apps_matches=");
-            try writeApps(&out, state.apps_matches, state.app_icons);
+        if (state.apps_window) |page| {
+            try out.print(",apps_first={d},apps_total={d},apps_matches=", .{ page.offset + 1, page.total });
+            try writeApps(&out, page.slice(), state.app_icons);
+        } else {
+            try out.print(",apps_first=1,apps_total={d}", .{if (state.catalogue) |owner| owner.list.count else apps.len});
+            if (state.apps_query.len != 0) {
+                try out.writeAll(",apps_matches=");
+                try writeApps(&out, state.apps_matches, state.app_icons);
+            }
         }
     }
     if (state.tray) |data| {
@@ -793,7 +823,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
 
 fn writeApps(out: *std.Io.Writer, apps: []const App, cache: ?*const AppIcons) !void {
     try out.writeByte('{');
-    for (apps[0..@min(apps.len, 16)]) |app| {
+    for (apps[0..@min(apps.len, Applications.SearchResults.capacity)]) |app| {
         if (app.id.len == 0 or app.id.len > Applications.id_capacity) continue;
         try out.writeAll("{id=");
         try literal(out, app.id);

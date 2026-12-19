@@ -51,7 +51,7 @@ pub fn apply(history: *const History, kind: Kind, request: []const u8, now: i64,
         if (sql.sqlite3_step(stmt) != sql.SQLITE_DONE) return error.ClipboardEditFailed;
         if (sql.sqlite3_changes(history.db) != 1) return error.ClipboardEntryChanged;
     }
-    const result = try List.list(history, now, buffer);
+    const result = try List.window(history, now, .{}, 0, buffer);
     try History.exec(history.db, "COMMIT");
     return result;
 }

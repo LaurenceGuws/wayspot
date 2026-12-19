@@ -18,14 +18,16 @@ const terminal_capacity = 256;
 
 /// Bounded resident view. Never gives presentation code an Exec line or path.
 pub const SearchResults = struct {
-    /// Largest preview handed to a resident view.
+    /// Largest window of labels copied into a resident view.
     pub const capacity = 16;
     /// A display name and exact ID borrowed from the catalogue.
     pub const Row = struct { id: []const u8, name: []const u8, icon: ?[]const u8 = null };
     rows: [capacity]Row = undefined,
     count: usize = 0,
+    offset: usize = 0,
+    total: usize = 0,
 
-    /// Borrows the ranked prefix and the catalogue's strings.
+    /// Borrows the ranked window and the catalogue's strings.
     pub fn slice(self: *const SearchResults) []const Row {
         return self.rows[0..self.count];
     }
@@ -39,21 +41,32 @@ pub const Discovery = struct {
     file_count: usize,
     report: Report,
 
-    /// Search the admitted resident catalogue without filesystem I/O or allocation.
-    pub fn search(self: *const Discovery, query: []const u8, limit: usize) !SearchResults {
+    /// Rank all admitted matches once per query, without filesystem I/O.
+    pub fn rank(self: *const Discovery, query: []const u8) !apps.Matches {
         if (query.len > apps.query_capacity) return error.QueryTooLong;
         if (!std.unicode.utf8ValidateSlice(query)) return error.QueryInvalid;
-        var result: SearchResults = .{};
-        const capacity = @min(limit, SearchResults.capacity);
-        if (capacity == 0) return result;
+        return apps.Matches.init(self.list.slice(), query);
+    }
+
+    /// Copy only the requested label window from this catalogue's ranking.
+    pub fn window(self: *const Discovery, ranking: *const apps.Matches, first: usize, limit: usize) SearchResults {
+        const total = ranking.count;
+        const count = @min(total, @min(limit, SearchResults.capacity));
+        const offset = @min(first, total - count);
+        var result: SearchResults = .{ .offset = offset, .total = total };
         const applications = self.list.slice();
-        const matches = apps.Matches.init(applications, query);
-        for (matches.slice()[0..@min(capacity, matches.count)]) |index| {
+        for (ranking.slice()[offset..][0..count]) |index| {
             const app = &applications[index];
             result.rows[result.count] = .{ .id = app.id, .name = app.name, .icon = app.icon };
             result.count += 1;
         }
         return result;
+    }
+
+    /// Borrow a bounded preview of the highest ranked matches.
+    pub fn search(self: *const Discovery, query: []const u8, limit: usize) !SearchResults {
+        const ranking = try self.rank(query);
+        return self.window(&ranking, 0, limit);
     }
 
     fn byId(self: *const Discovery, id: []const u8) !*const apps.App {
@@ -691,6 +704,11 @@ test "resident search is bounded and launch identity is exact, not a display nam
     try std.testing.expectEqualStrings("File Manager", manager.slice()[0].name);
     const capped = try found.search("", SearchResults.capacity + 10);
     try std.testing.expectEqual(SearchResults.capacity, capped.count);
+    try std.testing.expectEqual(SearchResults.capacity + 2, capped.total);
+    const ranked = try found.rank("");
+    const tail = found.window(&ranked, 99, SearchResults.capacity);
+    try std.testing.expectEqual(2, tail.offset);
+    try std.testing.expectEqualStrings("manager.desktop", tail.slice()[tail.count - 1].id);
     for (capped.slice()) |row| try std.testing.expectEqualStrings("Dummy", row.name);
     try std.testing.expectEqualStrings("File Manager", (try found.byId("manager.desktop")).name);
     const empty = try found.search("", 0);

@@ -113,7 +113,9 @@ const Panel = struct {
     catalogue: ?*const Applications.Discovery = null,
     app_icons: ?*AppIcons = null,
     apps_query: Shell.AppQuery = .{},
-    apps_matches: Applications.SearchResults = .{},
+    apps_ranking: ?@import("apps/catalog.zig").Matches = null,
+    apps_window: ?Applications.SearchResults = null,
+    apps_requested_offset: usize = 0,
     tray_feed: ?*const TrayFeed = null,
     tray_level: i32 = 0,
     tray_placement: ?Window.PopupPlacement = null,
@@ -129,10 +131,14 @@ const Panel = struct {
         page: ClipboardList.Page = .{},
         status: Shell.ClipboardView.Status = .loading,
         base: u64,
+        session: u64,
         time_seconds: i64 = 0,
         requested: bool = false,
         wanted_query: ClipboardList.Query = .{},
         listed_query: ClipboardList.Query = .{},
+        wanted_offset: u32 = 0,
+        listed_offset: u32 = 0,
+        reset_selection: bool = false,
         preview: ?Preview.Result = null,
         image: ?PreviewImage = null,
         preferred: usize = 0,
@@ -177,7 +183,7 @@ const Panel = struct {
                 .apps = panel.apps,
                 .field_text = panel.search.text(),
                 .apps_query = panel.apps_query.text(),
-                .apps_matches = panel.apps_matches.slice(),
+                .apps_window = panel.apps_window,
                 .catalogue = panel.catalogue,
                 .app_icons = panel.app_icons,
                 .tray = panel.tray_snapshot,
@@ -185,6 +191,11 @@ const Panel = struct {
                 .clipboard = if (panel.clipboard) |*clip| .{
                     .status = clip.status,
                     .base = clip.base,
+                    .session = clip.session,
+                    .first = clip.page.offset,
+                    .total = clip.page.total,
+                    .reset_selection = clip.reset_selection,
+                    .listed_offset = clip.listed_offset,
                     .time_seconds = clip.time_seconds,
                     .entries = clip.page.slice(),
                     .preferred = clip.preferred,
@@ -199,12 +210,17 @@ const Panel = struct {
                 return;
             };
             if (panel.catalogue) |catalogue| if (frame.apps_query) |query| {
-                if (!same(panel.apps_query.text(), query.text())) {
-                    panel.apps_matches = catalogue.search(query.text(), Applications.SearchResults.capacity) catch |err| {
-                        std.log.warn("application search rejected: {t}", .{err});
-                        return;
-                    };
+                const changed = !same(panel.apps_query.text(), query.text());
+                if (changed) panel.apps_ranking = catalogue.rank(query.text()) catch |err| {
+                    std.log.warn("application search rejected: {t}", .{err});
+                    return;
+                };
+                if (changed or (frame.apps_offset != null and panel.apps_requested_offset != frame.apps_offset.?)) {
+                    if (panel.apps_ranking == null) panel.apps_ranking = catalogue.rank(query.text()) catch return;
+                    const offset = frame.apps_offset orelse 0;
                     panel.apps_query = query;
+                    panel.apps_requested_offset = offset;
+                    panel.apps_window = catalogue.window(&panel.apps_ranking.?, offset, Applications.SearchResults.capacity);
                     continue;
                 }
             };
@@ -213,8 +229,10 @@ const Panel = struct {
             // must see the latest query even while the previous frame stays up.
             var page_pending = false;
             if (panel.clipboard) |*clip| if (frame.clipboard_query) |query| {
-                if (!same(query.text(), clip.wanted_query.text())) {
+                const offset = frame.clipboard_offset orelse 0;
+                if (!same(query.text(), clip.wanted_query.text()) or offset != clip.wanted_offset) {
                     clip.wanted_query = query;
+                    clip.wanted_offset = offset;
                     clip.requested = false;
                     if (clipboardReady(clip.status) or clip.status == .unavailable)
                         clip.status = .loading; // Old painted actions are now inert.
@@ -624,7 +642,7 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
         .output_len = target.len,
         .standalone = true,
         .active_surface = name,
-        .clipboard = .{ .base = self.clipboard_base },
+        .clipboard = .{ .base = self.clipboard_base, .session = self.clipboard_base },
     } };
     @memcpy(self.overlay.?.panel.output[0..target.len], target);
     self.clipboard_base += ClipboardList.capacity;
@@ -884,7 +902,7 @@ fn refreshTransient(self: *Self, panel: *Panel) void {
 }
 
 const ClipboardEdit = struct { kind: Edit.Kind, key: History.Key, index: usize };
-const ClipboardRequest = union(enum) { list: ClipboardList.Query, preview: u64, image_preview: u64, restore, edit: ClipboardEdit, draft_read: History.Key, draft_save: History.Key };
+const ClipboardRequest = union(enum) { list: struct { query: ClipboardList.Query, offset: u32 }, preview: u64, image_preview: u64, restore, edit: ClipboardEdit, draft_read: History.Key, draft_save: History.Key };
 const draft_idle_ms = 300_000;
 
 fn closeClipboardRequest(self: *Self) void {
@@ -910,21 +928,21 @@ fn requestClipboardList(self: *Self, panel: *Panel, now: u64) void {
     const clip = if (panel.clipboard) |*value| value else return;
     if (!panel.view.clipboard or self.clipboard_fd >= 0 or clipboardBusy(panel) or clip.draft != null) return;
     const query = clip.wanted_query;
-    if (clip.requested and same(query.text(), clip.listed_query.text())) return;
+    const offset = clip.wanted_offset;
+    if (clip.requested and same(query.text(), clip.listed_query.text()) and offset == clip.listed_offset) return;
     clip.requested = true;
-    clip.listed_query = query;
     clip.status = .loading;
-    clip.page = .{};
     panel.clearPendingPreview();
-    clip.preferred = 0;
-    var packet: [ClipboardList.search_tag.len + query.bytes.len]u8 = undefined;
+    const header = ClipboardList.window_tag.len + ClipboardList.offset_bytes;
+    var packet: [header + query.bytes.len]u8 = undefined;
     defer std.crypto.secureZero(u8, &packet);
-    const bytes = if (query.len == 0) ClipboardList.request else payload: {
-        @memcpy(packet[0..ClipboardList.search_tag.len], ClipboardList.search_tag);
-        @memcpy(packet[ClipboardList.search_tag.len..][0..query.len], query.text());
-        break :payload packet[0 .. ClipboardList.search_tag.len + query.len];
-    };
-    if (!self.beginClipboardRequest(.{ .list = query }, bytes, now + 2000)) {
+    @memcpy(packet[0..ClipboardList.window_tag.len], ClipboardList.window_tag);
+    std.mem.writeInt(u32, packet[ClipboardList.window_tag.len..header], offset, .little);
+    @memcpy(packet[header..][0..query.len], query.text());
+    if (!self.beginClipboardRequest(.{ .list = .{ .query = query, .offset = offset } }, packet[0 .. header + query.len], now + 2000)) {
+        clip.page = .{};
+        clip.listed_query = query;
+        clip.listed_offset = offset;
         clip.status = .unavailable;
         self.refreshTransient(panel);
     }
@@ -1117,7 +1135,7 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
     const key = clip.page.items[index].key;
     if ((kind == .pin and key.pinned) or (kind == .unpin and !key.pinned)) return true;
     self.display.input.cancelActiveRepeat();
-    const edit: ClipboardEdit = .{ .kind = kind, .key = key, .index = index };
+    const edit: ClipboardEdit = .{ .kind = kind, .key = key, .index = clip.page.offset + index };
     if (self.clipboard_request) |request| {
         if (request != .preview and request != .image_preview) return true;
         clip.after_preview = .{ .edit = edit };
@@ -1156,24 +1174,43 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
             clip.status = .refused;
             live.keyboard.keyboard_deadline = now + 15_000;
         },
-        .list => |query| {
-            if (!same(query.text(), clip.wanted_query.text())) {
+        .list => |wanted| {
+            if (!same(wanted.query.text(), clip.wanted_query.text()) or wanted.offset != clip.wanted_offset) {
                 clip.requested = false;
+                live.view.pressed = null;
                 return;
             }
+            clip.listed_query = wanted.query;
+            clip.listed_offset = wanted.offset;
             if (ClipboardList.decode(packet)) |page| {
                 clip.page = page;
                 clip.time_seconds = wall_time;
                 clip.status = .ready;
                 clip.requested = true;
-                // Requests can finish between two input events. A previous
-                // painted result must never alias a row in the new page.
+                clip.reset_selection = false;
+                clip.preferred = 0;
+                // Requests can finish between input events. Old handles must
+                // never alias entries in another window.
                 clip.base = self.clipboard_base;
                 self.clipboard_base += ClipboardList.capacity;
-            } else |_| clip.status = .unavailable;
+            } else |_| {
+                clip.page = .{};
+                clip.status = .unavailable;
+            }
         },
         .edit => |edit| if (ClipboardList.decode(packet)) |page| {
+            if (edit.kind == .remove and clip.page.offset != 0) {
+                // Refill the same neighborhood after a deep removal.
+                clip.requested = false;
+                clip.status = .loading;
+                live.view.clearPendingPreview();
+                self.refreshTransient(live.view);
+                return;
+            }
             clip.page = page;
+            clip.wanted_offset = 0;
+            clip.listed_offset = 0;
+            clip.reset_selection = true;
             clip.time_seconds = wall_time;
             clip.status = .ready;
             // Never reuse a painted handle for a different row after reordering.
@@ -1213,6 +1250,9 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
                 if (id <= 0) break :saved;
                 live.view.clearDraft();
                 clip.page = page;
+                clip.wanted_offset = 0;
+                clip.listed_offset = 0;
+                clip.reset_selection = true;
                 clip.time_seconds = wall_time;
                 clip.status = if (id == key.id) .draft_unchanged else .draft_saved;
                 clip.base = self.clipboard_base;
@@ -1645,7 +1685,7 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
         .surface = surface,
         .renderer = self.renderer,
         .popup_visible = true,
-        .clipboard = .{ .base = self.clipboard_base },
+        .clipboard = .{ .base = self.clipboard_base, .session = self.clipboard_base },
     } };
     self.clipboard_base += ClipboardList.capacity;
     parent.popup_visible = true;
@@ -1794,7 +1834,7 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
 
 // An authored scroll changes the viewport, not the authority of its previous hits.
 fn scrollViewport(self: *Self, panel: *Panel, keyboard: *Panel, delta: f64, now: u64) void {
-    if (keyboard.keyboard != .focused or delta == 0) return;
+    if (keyboard.keyboard != .focused or delta == 0 or clipboardBusy(panel)) return;
     const callback = panel.config.on_scroll orelse return;
     const moved = Shell.onScroll(self.vm, callback, delta) catch |err| {
         std.log.info("surface wheel ignored: {t}", .{err});

@@ -73,14 +73,27 @@ local modules = {
         clear = function() return clear_field end,
     },
     ["wayspot.clipboard"] = {
-        list = function(query)
+        list = function(query, first, slots)
             assert(extent and extent.transient, "clipboard.list() requires an open transient surface")
             if query == nil then query = "" end
             assert(type(query) == "string" and #query <= 128 and not string.find(query, "%c"), "invalid clipboard query")
             assert(extent.clipboard_query == nil or extent.clipboard_query == query, "one clipboard query per view")
             extent.needs_clipboard, extent.clipboard_query = true, query
-            if extent.clipboard_listed_query ~= query then return nil, "loading" end
-            return extent.clipboard_entries, extent.clipboard_status, extent.clipboard_preferred
+            if extent.clipboard_listed_query ~= query then
+                extent.clipboard_offset = 0
+                return nil, "loading"
+            end
+            if not extent.clipboard_entries then return nil, "loading" end
+            local start, count = row_range(extent.clipboard_total, slots or 8, first or 1)
+            local rows = extent.clipboard_entries
+            local page = { first = extent.clipboard_first, total = extent.clipboard_total,
+                session = extent.clipboard_session, generation = extent.clipboard_page, reset = extent.clipboard_reset }
+            if count ~= 0 and (start < page.first or start + count > page.first + #rows) then
+                extent.clipboard_offset = math.max(0, start - 5)
+                return nil, "loading", nil, page
+            end
+            extent.clipboard_offset = extent.clipboard_listed_offset
+            return rows, extent.clipboard_status, extent.clipboard_preferred, page
         end,
         preview = function(entry)
             assert(extent and extent.transient, "clipboard.preview() requires an open transient surface")
@@ -164,14 +177,23 @@ local modules = {
             if extent.apps == nil then return nil, "unavailable" end
             return extent.apps
         end,
-        search = function(query)
+        search = function(query, first, slots)
             assert(extent, "apps.search() is only available while rendering a layer")
             assert(type(query) == "string" and #query <= 256, "invalid application query")
             assert(extent.requested_query == nil or extent.requested_query == query, "one application query per view")
             extent.needs_apps, extent.requested_query = true, query
             if extent.apps == nil then return nil, "unavailable" end
-            if extent.apps_query ~= query then return nil, "pending" end
-            return query == "" and extent.apps or extent.apps_matches
+            if extent.apps_query ~= query then
+                extent.requested_app_offset = 0
+                return nil, "pending"
+            end
+            local rows = extent.apps_matches or extent.apps
+            local start, count = row_range(extent.apps_total, slots or 16, first or 1)
+            if count ~= 0 and (start < extent.apps_first or start + count > extent.apps_first + #rows) then
+                extent.requested_app_offset = math.max(0, start - 5)
+                return nil, "pending", { total = extent.apps_total }
+            end
+            return rows, nil, { first = extent.apps_first, total = extent.apps_total }
         end,
         icon = function(row)
             assert(extent, "apps.icon() is only available while rendering a layer")
@@ -260,6 +282,7 @@ local modules = {
             return node
         end,
         row_range = row_range,
+        row_capacity = function(height, stride, gap) return (assert(row_geometry(height, stride, gap or 0, 0), "invalid row geometry")) end,
         rows = function(spec)
             local node = box(spec)
             local gap = spec.gap or 0
@@ -493,8 +516,8 @@ local function wrap(spec)
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, apps = frame.needs_apps or false,
-                 apps_query = frame.requested_query, icon_requests = frame.icon_requests, tray = needs_tray,
-                 clipboard = frame.needs_clipboard or false, clipboard_query = frame.clipboard_query,
+                 apps_query = frame.requested_query, apps_offset = frame.requested_app_offset, icon_requests = frame.icon_requests, tray = needs_tray,
+                 clipboard = frame.needs_clipboard or false, clipboard_query = frame.clipboard_query, clipboard_offset = frame.clipboard_offset,
                  clipboard_preview = frame.requested_preview }
     end
     return spec

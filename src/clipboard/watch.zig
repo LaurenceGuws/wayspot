@@ -325,6 +325,16 @@ fn command(self: *Self, directory: i32) !void {
             const receipt = List.search(self.history, std.Io.Clock.real.now(self.io).toSeconds(), query, &buffer) catch |err| return self.control.reject(err);
             return self.control.reply(receipt);
         }
+        if (std.mem.startsWith(u8, packet, List.window_tag)) {
+            defer std.crypto.secureZero(u8, &request);
+            const body = packet[List.window_tag.len..];
+            if (body.len < List.offset_bytes) return self.control.reject(error.ClipboardMetadataInvalid);
+            const offset = std.mem.readInt(u32, body[0..List.offset_bytes], .little);
+            const query = List.Query.parse(body[List.offset_bytes..]) catch |err| return self.control.reject(err);
+            var buffer: [List.receipt_capacity]u8 = undefined;
+            const receipt = List.window(self.history, std.Io.Clock.real.now(self.io).toSeconds(), query, offset, &buffer) catch |err| return self.control.reject(err);
+            return self.control.reply(receipt);
+        }
         if (Edit.kindOf(packet[0])) |kind| {
             var buffer: [List.receipt_capacity]u8 = undefined;
             const receipt = Edit.apply(self.history, kind, packet, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);

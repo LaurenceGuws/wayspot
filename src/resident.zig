@@ -1402,6 +1402,7 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     const chosen = try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" });
     try t.expectEqual(@as(u64, 106), chosen.activate.clipboard_restore);
     state.clipboard.?.base = 108;
+    state.clipboard.?.reset_selection = true;
     state.clipboard.?.preferred = 2;
     const preview: Preview.Result = .{ .handle = 110, .text = null };
     state.clipboard.?.preview = &preview;
