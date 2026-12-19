@@ -59,6 +59,18 @@ return a table with known keys. Set `wallpaper` to an absolute image directory
 to enable it; omit it or use `nil` to leave it off. The old JSON-only
 `picker` and `shell` keys do not enable a UI.
 
+## Taskbar canary
+
+[The example](assets/examples/taskbar.lua) is an ordinary resident Lua config.
+It shows one taskbar on Snowman. Click a workspace to switch to it or a task
+to focus its window. The task list follows the visible workspace on that
+output. A bar failure leaves configured services running.
+
+Copy the `panel` table into your normal resident config, or use the example as
+your test session's resident config. It controls the edge, dimensions, colors,
+spacing, and order of label, workspace, and window groups. Edit and restart
+the resident to change it. There is no hot reload yet.
+
 ## Clipboard history
 
 Capture is off by default. In a trusted Snowman session with clipboard data

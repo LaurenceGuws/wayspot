@@ -73,6 +73,11 @@ package() {
   install -Dm644 "$srcdir/cli-mod/LICENSE" "$pkgdir/usr/share/licenses/wayspot/cli-mod-LICENSE"
   install -Dm644 "$srcdir/cli-mod/LICENSES/unicode.txt" "$pkgdir/usr/share/licenses/wayspot/cli-mod-Unicode-LICENSE"
   install -Dm644 "$srcdir/wattle/LICENSE" "$pkgdir/usr/share/licenses/wayspot/Wattle-LICENSE"
+  install -Dm644 "$srcdir/wattle/wattle-ui/assets/fonts/LICENSE" "$pkgdir/usr/share/licenses/wayspot/NotoSans-LICENSE"
+  install -Dm644 "$srcdir/wattle/wattle-unicode/LICENSES/unicode.txt" "$pkgdir/usr/share/licenses/wayspot/Wattle-Unicode-LICENSE"
+  for notice in "$srcdir/wattle/wattle-text/LICENSES/"*.txt; do
+    install -Dm644 "$notice" "$pkgdir/usr/share/licenses/wayspot/wattle-text/$(basename "$notice")"
+  done
   install -Dm644 "$srcdir/wattle/wattle-image/vendor/stb/LICENSE" "$pkgdir/usr/share/licenses/wayspot/STB-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-window/vendor/zig-wayland-native/LICENSES/MIT.txt" "$pkgdir/usr/share/licenses/wayspot/zig-wayland-native-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-window/protocols/NOTICE.txt" "$pkgdir/usr/share/licenses/wayspot/wayland-protocols-NOTICE"

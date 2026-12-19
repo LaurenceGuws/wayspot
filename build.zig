@@ -6,7 +6,7 @@ pub fn build(b: *Build) void {
     const wattle = b.dependency("wattle", .{
         .target = target,
         .optimize = optimize,
-        .packages = @as([]const []const u8, &.{ "render", "image", "window" }),
+        .packages = @as([]const []const u8, &.{ "ui", "image", "window" }),
         .@"window-backends" = .wattle,
     });
     const clipboard = wattle.module("wattle_data_control");
@@ -94,6 +94,8 @@ fn addDependencies(
     const sound_c = sound_translate.createModule();
     const roots = [_]*Build.Module{ product, tests };
     for (roots) |root| {
+        root.addImport("wattle_panel_window", wattle.module("wattle_window"));
+        root.addImport("wattle_ui", wattle.module("wattle_ui"));
         root.addImport("wattle_render", wattle.module("wattle_render"));
         root.addImport("wattle_image", wattle.module("wattle_image"));
         root.addImport("canberra_c", sound_c);

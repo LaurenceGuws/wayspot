@@ -9,6 +9,7 @@ const Notification = @import("notifications/root.zig").Service;
 const Wallpaper = @import("wallpaper/service.zig").Service;
 const Clipboard = @import("clipboard/watch.zig");
 const Watcher = @import("tray/watcher.zig").Watcher;
+const Taskbar = @import("taskbar.zig");
 
 const config_capacity = 16 * 1024;
 
@@ -21,11 +22,24 @@ const PollSet = std.enums.EnumArray(enum {
     notifications,
     tray,
     wallpaper,
+    taskbar_display,
+    taskbar_desktop,
+    taskbar_focus,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
 pub const Config = struct {
     // Accept existing profiles without claiming a graphical capability.
+    shell: ?[]const u8 = null,
+    picker: bool = true,
+    notifications: bool = true,
+    tray: bool = true,
+    wallpaper: ?[]const u8 = null,
+    clipboard: ?Clipboard.Config = null,
+    panel: ?Taskbar.Config = null,
+};
+
+const LegacyConfig = struct {
     shell: ?[]const u8 = null,
     picker: bool = true,
     notifications: bool = true,
@@ -91,7 +105,8 @@ fn readProfile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Conf
     var storage: [config_capacity]u8 = undefined;
     const bytes = try config_file.read(io, path, &storage);
     if (std.mem.endsWith(u8, path, ".lua")) return parseLuaConfig(allocator, bytes);
-    return std.json.parseFromSliceLeaky(Config, allocator, bytes, .{ .allocate = .alloc_always });
+    const raw = try std.json.parseFromSliceLeaky(LegacyConfig, allocator, bytes, .{ .allocate = .alloc_always });
+    return .{ .shell = raw.shell, .picker = raw.picker, .notifications = raw.notifications, .tray = raw.tray, .wallpaper = raw.wallpaper, .clipboard = raw.clipboard };
 }
 
 // No globals are needed to return a config table. Copy data while the VM
@@ -116,6 +131,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, source: []const u8) !Config {
             config.wallpaper = try allocator.dupe(u8, path);
         } else if (std.mem.eql(u8, key, "clipboard")) {
             config.clipboard = try parseClipboardConfig(allocator, entry.value);
+        } else if (std.mem.eql(u8, key, "panel")) {
+            config.panel = try Taskbar.Config.parse(allocator, entry.value);
         } else return error.UnknownField;
     }
     return config;
@@ -184,6 +201,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     var clipboard: Clipboard.Resident = .{};
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
+    var taskbar: ?*Taskbar = if (config.panel) |panel| Taskbar.open(init, panel, now(init.io)) catch |err| blk: {
+        std.log.warn("taskbar unavailable: {t}", .{err});
+        break :blk null;
+    } else null;
+    defer if (taskbar) |panel| panel.close();
     var rotating = false;
     var tray_retry: ?u64 = null;
     var notification_ready = notifications != null;
@@ -251,6 +273,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         .wallpaper_outputs = if (wallpaper) |*service| service.count() else 0,
                         .tray = config.tray,
                         .tray_items = if (tray) |*service| service.count() else 0,
+                        .taskbar = if (taskbar) |panel| if (panel.hasPresented()) @as([]const u8, "visible") else "starting" else if (config.panel != null) "failed" else "disabled",
                     }, .{}, &writer);
                     try writer.writeByte('\n');
                     control.reply(writer.buffered());
@@ -277,12 +300,18 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
             }
         }
+        if (taskbar) |panel| panel.turn(init.environ_map, now(init.io)) catch |err| retireTaskbar(&taskbar, err);
         const time = now(init.io);
         var timeout: ?u64 = if (notification_ready or tray_ready) 0 else null;
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
         if (control.deadline) |end| shorten(&timeout, end -| time);
+        const taskbar_display = if (taskbar) |panel| panel.displayPoll() catch |err| blk: {
+            retireTaskbar(&taskbar, err);
+            break :blk pollFd(-1);
+        } else pollFd(-1);
+        if (taskbar) |panel| if (panel.wait(time)) |ms| shorten(&timeout, ms);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
@@ -290,6 +319,9 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .wallpaper = if (wallpaper) |*service| service.pollFd() else pollFd(-1),
+            .taskbar_display = taskbar_display,
+            .taskbar_desktop = pollFd(if (taskbar) |panel| panel.watch else -1),
+            .taskbar_focus = pollFd(if (taskbar) |panel| panel.receipt else -1),
         });
         const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;
         if (ready == 0) continue;
@@ -302,7 +334,21 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         notification_ready = notification_ready or fds.get(.notifications).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
+        if (taskbar) |panel| if (fds.get(.taskbar_display).revents != 0)
+            panel.advanceDisplay(fds.get(.taskbar_display).revents) catch |err| retireTaskbar(&taskbar, err);
+        if (taskbar) |panel| if (fds.get(.taskbar_desktop).revents != 0)
+            panel.observe() catch |err| retireTaskbar(&taskbar, err);
+        if (taskbar) |panel| if (fds.get(.taskbar_focus).revents != 0)
+            panel.receiveFocus() catch |err| std.log.warn("taskbar focus: {t}", .{err});
     }
+}
+
+// zig-audit: acknowledge anyerror
+// reason: An optional panel's transport or presentation error must not stop resident capabilities.
+fn retireTaskbar(taskbar: *?*Taskbar, err: anyerror) void {
+    std.log.warn("taskbar retired: {t}", .{err});
+    if (taskbar.*) |bar| bar.close();
+    taskbar.* = null;
 }
 
 // An interrupted wait belongs to the deadline owner, not a relative-timeout
