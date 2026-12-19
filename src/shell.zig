@@ -50,6 +50,39 @@ pub const AppQuery = struct {
 
 const MenuTarget = struct { item: u32, generation: u64, row: i32 };
 
+/// One anchored view hosted by its parent layer; geometry is in logical units.
+pub const Popup = struct {
+    width: u32,
+    height: u32,
+    view: Lua.Callback,
+    on_key: Lua.Callback,
+
+    fn parse(vm: *Lua, value: Lua.Value) !Popup {
+        var width: ?u32 = null;
+        var height: ?u32 = null;
+        var view: ?Lua.Callback = null;
+        var on_key: ?Lua.Callback = null;
+        var fields = try value.table();
+        defer fields.deinit();
+        while (fields.next()) |entry| {
+            const key = entry.key.string() orelse return error.ExpectedConfigKey;
+            if (eq(key, "width")) {
+                width = try number(entry.value, 2048);
+            } else if (eq(key, "height")) {
+                height = try number(entry.value, 2048);
+            } else if (eq(key, "view")) {
+                view = try vm.retain(entry.value);
+            } else if (eq(key, "on_key")) {
+                on_key = try vm.retain(entry.value);
+            } else return error.UnknownField;
+        }
+        const w = width orelse return error.PopupConfig;
+        const h = height orelse return error.PopupConfig;
+        if (w == 0 or h == 0 or @as(u64, w) * h > 512 * 1024) return error.PopupConfig;
+        return .{ .width = w, .height = h, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig };
+    }
+};
+
 /// Placement and reservation policy for one authored surface.
 pub const Layer = struct {
     output: ?[]const u8 = null,
@@ -62,6 +95,7 @@ pub const Layer = struct {
     reserve: bool = true,
     view: Lua.Callback,
     on_key: ?Lua.Callback = null,
+    popup: ?Popup = null,
 
     /// Copy the layer options while the startup result is borrowed.
     pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
@@ -76,6 +110,8 @@ pub const Layer = struct {
                 has_render = true;
             } else if (eq(key, "on_key")) {
                 config.on_key = try vm.retain(entry.value);
+            } else if (eq(key, "popup")) {
+                config.popup = try Popup.parse(vm, entry.value);
             } else if (eq(key, "output")) {
                 config.output = try allocator.dupe(u8, try checkedText(entry.value, 96));
             } else if (eq(key, "edge")) {
@@ -113,6 +149,7 @@ pub const Action = union(enum) {
     notification_dismiss: u64,
     app_launch: AppId,
     keyboard_capture: Capture,
+    popup_toggle,
 };
 
 /// One copied rectangle with optional paint, text, and click action.
@@ -243,7 +280,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 2 + 2 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + 2 }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -363,6 +400,7 @@ pub const ViewState = struct {
     desktop: ?*const Snowman.Snapshot = null,
     keyboard_focused: bool = false,
     keyboard_mode: ?[]const u8 = null,
+    popup_visible: bool = false,
     notification_count: ?u8 = null,
     active_notification: ?*const Notice = null,
     tray: ?*const Tray.Snapshot = null,
@@ -379,7 +417,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     const vm = &runtime.vm;
     var storage: [snapshot_bytes]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try out.print("return {{width={d},height={d},keyboard_focused={}", .{ state.width, state.height, state.keyboard_focused });
+    try out.print("return {{width={d},height={d},keyboard_focused={},popup_visible={}", .{ state.width, state.height, state.keyboard_focused, state.popup_visible });
     if (state.keyboard_mode) |mode| {
         try out.writeAll(",keyboard_mode=");
         try literal(&out, mode);
@@ -550,7 +588,7 @@ fn appId(value: Lua.Value) !AppId {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -582,7 +620,7 @@ fn action(value: Lua.Value) !Action {
         } else return error.UnknownField;
     }
     const tag = kind orelse return error.ViewAction;
-    if (tag != .app_launch and tag != .keyboard_capture and id == null) return error.ViewAction;
+    if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and id == null) return error.ViewAction;
     const target = id orelse 0;
     return switch (tag) {
         .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
@@ -597,5 +635,6 @@ fn action(value: Lua.Value) !Action {
         .notification_dismiss => .{ .notification_dismiss = target },
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
+        .popup_toggle => .popup_toggle,
     };
 }

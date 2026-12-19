@@ -30,12 +30,15 @@ const Hits = struct {
     items: [64]Hit = undefined,
     count: usize = 0,
 
-    fn at(self: *const Hits, x: f64, y: f64) ?Shell.Action {
+    fn hitAt(self: *const Hits, x: f64, y: f64) ?Hit {
         for (self.items[0..self.count]) |hit| {
-            const b = hit.bounds;
-            if (hitContains(b, x, y)) return hit.target;
+            if (hitContains(hit.bounds, x, y)) return hit;
         }
         return null;
+    }
+
+    fn at(self: *const Hits, x: f64, y: f64) ?Shell.Action {
+        return if (self.hitAt(x, y)) |hit| hit.target else null;
     }
 
     fn contains(self: *const Hits, target: Shell.Action) bool {
@@ -73,8 +76,9 @@ const Panel = struct {
     tray_snapshot: ?*const Tray.Snapshot = null,
     staged: Hits = .{},
     painted: Hits = .{},
-    pressed: ?Shell.Action = null,
+    pressed: ?Hit = null,
     right_pressed: bool = false,
+    popup_visible: bool = false,
     keyboard: enum { idle, requesting, focused, releasing } = .idle,
     keyboard_deadline: ?u64 = null,
     keyboard_mode: ?Shell.Capture = null,
@@ -92,6 +96,7 @@ const Panel = struct {
                 .height = extent.height,
                 .desktop = snapshot,
                 .keyboard_focused = focused,
+                .popup_visible = panel.popup_visible,
                 .keyboard_mode = if (focused) if (panel.keyboard_mode) |*mode| mode.text() else null else null,
                 .notification_count = if (panel.notifications) |service| service.activeCount() else null,
                 .active_notification = if (panel.notifications) |service| service.active() else null,
@@ -145,6 +150,11 @@ const Panel = struct {
     }
 };
 
+const Popup = struct {
+    parent: *Panel,
+    panel: Panel,
+};
+
 allocator: std.mem.Allocator,
 arena: std.mem.Allocator,
 plan: Shell.Plan,
@@ -153,6 +163,7 @@ domain: wattle.Domain,
 display: *Window.Display = undefined,
 renderer: *render.Renderer,
 panels: [Shell.max_layers]?Panel = @splat(null),
+popup: ?Popup = null,
 mounted: bool = false,
 notifications: ?*const Notification = null,
 notification_count: ?u8 = null,
@@ -178,14 +189,14 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
-        .max_textures = ui.glyph_cache_capacity * Shell.max_layers,
+        .max_textures = ui.glyph_cache_capacity * (Shell.max_layers + 1),
         .max_texture_bytes = 16 * 1024 * 1024,
         .max_total_texture_bytes = 32 * 1024 * 1024,
     } });
     errdefer renderer.deinit();
     self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
-        .surfaces = Shell.max_layers,
+        .surfaces = Shell.max_layers + 1,
         .buffers_per_surface = 3,
         .max_side = 8192,
         .max_buffer_bytes = 16 * 1024 * 1024,
@@ -200,6 +211,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
 pub fn close(self: *Self) void {
     Snowman.close(self.watch);
     Snowman.close(self.receipt);
+    if (self.popup) |*live| live.panel.close();
     for (&self.panels) |*slot| if (slot.*) |*panel| panel.close();
     self.display.destroy() catch |err| std.log.warn("layer display retirement: {t}", .{err});
     self.domain.deinit() catch |err| std.log.warn("layer domain retirement: {t}", .{err});
@@ -247,6 +259,35 @@ pub fn observe(self: *Self) !void {
         panel.snapshot = current;
         if (panel.view.snowman) panel.refresh(self.vm);
     };
+    if (self.popup) |*live| if (live.panel.view.snowman) self.refreshPopup();
+}
+
+fn popupPanel(self: *Self, parent: *Panel) ?*Panel {
+    const live = if (self.popup) |*value| value else return null;
+    return if (live.parent == parent) &live.panel else null;
+}
+
+fn refreshPopup(self: *Self) void {
+    const live = if (self.popup) |*value| value else return;
+    live.panel.snapshot = live.parent.snapshot;
+    live.panel.keyboard = live.parent.keyboard;
+    live.panel.notifications = self.notifications;
+    live.panel.apps = self.apps;
+    live.panel.catalogue = self.catalogue;
+    live.panel.app_icons = self.app_icons;
+    live.panel.tray_snapshot = self.tray_snapshot;
+    live.panel.tray_feed = if (self.tray_snapshot != null) self.tray_feed else null;
+    live.panel.refresh(self.vm);
+}
+
+fn closePopup(self: *Self) void {
+    if (self.popup) |*live| {
+        const parent = live.parent;
+        live.panel.close();
+        self.popup = null;
+        parent.popup_visible = false;
+        if (!parent.surface.closed) parent.refresh(self.vm);
+    }
 }
 
 /// Refresh count consumers on count changes and detail consumers on replacements.
@@ -264,10 +305,15 @@ pub fn setNotifications(self: *Self, service: ?*const Notification) void {
         if ((count_changed and panel.view.notifications) or (active_changed and panel.view.active_notification))
             panel.refresh(self.vm);
     };
+    if (self.popup) |*live| {
+        if ((count_changed and live.panel.view.notifications) or (active_changed and live.panel.view.active_notification))
+            self.refreshPopup();
+    }
 }
 
 /// Whether a mounted view has asked for the catalogue.
 pub fn wantsApps(self: *const Self) bool {
+    if (self.popup) |*live| if (live.panel.view.apps) return true;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.view.apps) return true;
     };
@@ -283,6 +329,7 @@ pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []co
         panel.catalogue = catalogue;
         if (panel.view.apps) panel.refresh(self.vm);
     };
+    if (self.popup) |*live| if (live.panel.view.apps) self.refreshPopup();
 }
 
 /// Republish only views that requested a catalogue icon after a worker result.
@@ -290,10 +337,12 @@ pub fn refreshAppIcons(self: *Self) void {
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.view.icon_count != 0) panel.refresh(self.vm);
     };
+    if (self.popup) |*live| if (live.panel.view.icon_count != 0) self.refreshPopup();
 }
 
 /// Whether any mounted Lua view asked to observe live tray items.
 pub fn wantsTray(self: *const Self) bool {
+    if (self.popup) |*live| if (live.panel.view.tray) return true;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.view.tray) return true;
     };
@@ -317,6 +366,7 @@ pub fn setTray(self: *Self, watcher: ?*TrayWatcher, feed: ?*TrayFeed) void {
         panel.tray_feed = if (snapshot != null) feed else null;
         if (panel.view.tray) panel.refresh(self.vm);
     };
+    if (self.popup) |*live| if (live.panel.view.tray) self.refreshPopup();
 }
 
 /// Lose the optional feed without losing any Wattle surfaces.
@@ -332,6 +382,7 @@ pub fn snowmanUnavailable(self: *Self) void {
         panel.pressed = null;
         if (panel.view.snowman) panel.refresh(self.vm);
     };
+    if (self.popup) |*live| if (live.panel.view.snowman) self.refreshPopup();
 }
 
 fn subscribe(self: *Self, env: *const std.process.Environ.Map) !void {
@@ -416,7 +467,7 @@ fn mount(self: *Self) !bool {
                 .left, .right => spec.width,
             }),
             .keyboard = .none,
-            .keyboard_mutable = spec.on_key != null,
+            .keyboard_mutable = spec.on_key != null or spec.popup != null,
             .margin = .{
                 if (spec.edge == .top or spec.fill_height) margin else 0,
                 if (spec.edge == .right or spec.fill_width) margin else 0,
@@ -461,6 +512,11 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         if (panel.surface.logical) |extent| {
             if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
                 panel.extent = extent;
+                if (self.popupPanel(panel) != null) {
+                    panel.after_leave = null;
+                    self.closePopup();
+                    try leaveKeyboard(panel, null, now);
+                }
                 panel.refresh(self.vm);
             }
         }
@@ -470,12 +526,14 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         }
         self.turnPanel(panel, now) catch |err| switch (err) {
             error.LayerClosed => {
+                if (self.popupPanel(panel) != null) self.closePopup();
                 panel.close();
                 slot.* = null;
             },
             else => return err,
         };
     };
+    try self.turnPopup(now);
     for (0..16) |_| switch (try self.display.flushSome()) {
         .transferred => continue,
         .idle, .blocked, .interrupted => break,
@@ -523,7 +581,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
         },
-        .keyboard_capture => {}, // The pointer path acquires capture before dispatch.
+        .keyboard_capture, .popup_toggle => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -555,6 +613,115 @@ fn leaveKeyboard(panel: *Panel, target: ?Shell.Action, now: u64) !void {
     panel.keyboard_deadline = now + 1000;
 }
 
+fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
+    if (self.popup != null or parent.keyboard != .idle) return;
+    const spec = parent.config.popup orelse return;
+    var placement: Window.PopupPlacement = .{ .x = anchor.x, .y = anchor.y, .width = anchor.width, .height = anchor.height };
+    switch (parent.config.edge) {
+        .bottom => {
+            placement.anchor = .top_left;
+            placement.gravity = .top_right;
+        },
+        .top => {
+            placement.anchor = .bottom_left;
+            placement.gravity = .bottom_right;
+        },
+        .left => {
+            placement.anchor = .top_right;
+            placement.gravity = .bottom_right;
+        },
+        .right => {
+            placement.anchor = .top_left;
+            placement.gravity = .bottom_left;
+        },
+    }
+    const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer_popup = .{
+        .parent = parent.surface,
+        .placement = placement,
+        .keyboard = .parent,
+    } });
+    self.requestKeyboard(parent, null, now) catch |err| {
+        surface.destroy() catch |close_err| std.log.warn("popup retirement: {t}", .{close_err});
+        return err;
+    };
+    if (parent.keyboard != .requesting) {
+        try surface.destroy();
+        return;
+    }
+    self.popup = .{ .parent = parent, .panel = .{
+        .allocator = self.allocator,
+        .config = .{ .width = spec.width, .height = spec.height, .view = spec.view, .on_key = spec.on_key },
+        .output_len = parent.output_len,
+        .surface = surface,
+        .renderer = self.renderer,
+        .popup_visible = true,
+    } };
+    parent.popup_visible = true;
+    parent.refresh(self.vm);
+}
+
+fn turnPopup(self: *Self, now: u64) !void {
+    const live = if (self.popup) |*value| value else return;
+    const parent = live.parent;
+    const panel = &live.panel;
+    const surface = panel.surface;
+    if (surface.closed) {
+        self.closePopup();
+        parent.after_leave = null;
+        try leaveKeyboard(parent, null, now);
+        return;
+    }
+    if (surface.logical) |extent| {
+        if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
+            panel.extent = extent;
+            self.refreshPopup();
+        }
+    }
+    for (0..64) |_| {
+        const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
+        if (event != .input) continue;
+        switch (event.input.value) {
+            .pointer_enter => |ent| panel.movePointer(.{ ent.at.x.toDouble(), ent.at.y.toDouble() }),
+            .motion => |motion| panel.movePointer(.{ motion.at.x.toDouble(), motion.at.y.toDouble() }),
+            .pointer_leave => {
+                panel.pressed = null;
+                panel.movePointer(null);
+            },
+            .button => |button| {
+                if (button.code != 272 or parent.keyboard != .focused) continue;
+                const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                if (button.pressed) {
+                    panel.pressed = hit;
+                    continue;
+                }
+                const prior = panel.pressed;
+                panel.pressed = null;
+                if (hit == null or prior == null or !std.meta.eql(hit.?, prior.?)) continue;
+                const target = hit.?.target;
+                if (!currentAction(&panel.view, target) or target == .keyboard_capture) continue;
+                try leaveKeyboard(parent, if (target == .popup_toggle) null else target, now);
+            },
+            else => {},
+        }
+    }
+    switch (try surface.draw(panel, paint)) {
+        .closed => {
+            self.closePopup();
+            parent.after_leave = null;
+            try leaveKeyboard(parent, null, now);
+        },
+        .presented => {
+            panel.painted = panel.staged;
+            if (parent.after_paint) |target| {
+                parent.after_paint = null;
+                if (parent.keyboard == .focused and panel.painted.contains(target) and currentAction(&panel.view, target))
+                    try leaveKeyboard(parent, target, now);
+            }
+        },
+        else => {},
+    }
+}
+
 fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
     const target = if (panel.keyboard == .releasing) panel.after_leave else null;
     if (panel.keyboard == .focused or panel.keyboard == .requesting) try panel.surface.setLayerKeyboard(false);
@@ -563,6 +730,11 @@ fn keyboardLeft(self: *Self, panel: *Panel, now: u64) !void {
     panel.after_leave = null;
     panel.after_paint = null;
     panel.keyboard_deadline = null;
+    if (self.popupPanel(panel)) |child| {
+        if (!child.surface.closed) if (target) |action| self.sendAction(child, action, now);
+        self.closePopup();
+        return;
+    }
     panel.refresh(self.vm);
     // Delivery after the compositor's actual leave keeps focus IPC out of
     // the exclusive-layer interval, and checks the latest desktop snapshot.
@@ -585,7 +757,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             panel.after_leave = null;
             panel.after_paint = null;
             panel.keyboard_deadline = null;
-            panel.refresh(self.vm);
+            if (self.popupPanel(panel) != null) self.closePopup() else panel.refresh(self.vm);
         } else try leaveKeyboard(panel, null, now);
     };
     for (0..64) |_| {
@@ -595,14 +767,15 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             .keyboard_enter => if (panel.keyboard == .requesting) {
                 panel.keyboard = .focused;
                 panel.keyboard_deadline = now + 15000;
-                panel.refresh(self.vm);
+                if (self.popupPanel(panel) != null) self.refreshPopup() else panel.refresh(self.vm);
             },
             .keyboard_leave => if (panel.keyboard != .idle) try self.keyboardLeft(panel, now),
             .key => |key| {
                 if (panel.keyboard != .focused or key.repeated) continue;
-                const input = if (key.pressed and panel.keyboard_mode != null) key.utf8() else "";
+                const view = self.popupPanel(panel) orelse panel;
+                const input = if (key.pressed and (panel.keyboard_mode != null or view != panel)) key.utf8() else "";
                 if ((key.pressed or key.compose_consumed) and input.len == 0) continue;
-                const handler = panel.config.on_key orelse continue;
+                const handler = view.config.on_key orelse continue;
                 var storage: [64]u8 = undefined;
                 const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse if (input.len != 0) "" else continue;
                 panel.keyboard_deadline = now + 15000;
@@ -620,11 +793,11 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 };
                 switch (effect) {
                     .none => {},
-                    .redraw => panel.refresh(self.vm),
+                    .redraw => view.refresh(self.vm),
                     .leave => try leaveKeyboard(panel, null, now),
                     .activate => |target| {
-                        if (target == .keyboard_capture or !currentAction(&panel.view, target)) continue;
-                        if (panel.painted.contains(target)) {
+                        if (target == .keyboard_capture or target == .popup_toggle or !currentAction(&view.view, target)) continue;
+                        if (view.painted.contains(target)) {
                             try leaveKeyboard(panel, target, now);
                         } else if (target == .app_launch) {
                             // Fast Enter waits for the matching result to actually be presented.
@@ -659,7 +832,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     continue;
                 }
                 if (button.code != 272) continue;
-                const hit = panel.painted.at(button.at.x.toDouble(), button.at.y.toDouble());
+                const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     panel.pressed = hit;
                     continue;
@@ -667,14 +840,23 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 const pressed = panel.pressed;
                 panel.pressed = null;
                 if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
-                if (!currentAction(&panel.view, hit.?)) continue;
-                if (hit.? == .keyboard_capture) {
+                const target = hit.?.target;
+                if (!currentAction(&panel.view, target)) continue;
+                if (target == .popup_toggle) {
+                    if (self.popupPanel(panel) != null) {
+                        try leaveKeyboard(panel, null, now);
+                    } else self.openPopup(panel, hit.?.bounds, now) catch |err| {
+                        std.log.warn("anchored popup unavailable: {t}", .{err});
+                    };
+                } else if (target == .keyboard_capture) {
                     if (panel.config.on_key != null and panel.keyboard == .idle) {
-                        try self.requestKeyboard(panel, hit.?.keyboard_capture, now);
+                        try self.requestKeyboard(panel, target.keyboard_capture, now);
                     }
                 } else if (panel.keyboard == .focused) {
-                    try leaveKeyboard(panel, hit.?, now);
-                } else if (panel.keyboard == .idle) self.sendAction(panel, hit.?, now);
+                    if (self.popupPanel(panel) != null) {
+                        try leaveKeyboard(panel, null, now);
+                    } else try leaveKeyboard(panel, target, now);
+                } else if (panel.keyboard == .idle) self.sendAction(panel, target, now);
             },
             else => {},
         }
@@ -683,11 +865,11 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
         .closed => return error.LayerClosed,
         .presented => {
             panel.painted = panel.staged;
-            if (panel.after_paint) |target| {
+            if (self.popupPanel(panel) == null) if (panel.after_paint) |target| {
                 panel.after_paint = null;
                 if (panel.keyboard == .focused and panel.painted.contains(target) and currentAction(&panel.view, target))
                     try leaveKeyboard(panel, target, now);
-            }
+            };
         },
         else => {},
     }

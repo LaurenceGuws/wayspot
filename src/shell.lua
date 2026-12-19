@@ -28,7 +28,7 @@ local function list(name)
 end
 
 local leave_keyboard = {}
-local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed
+local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed, popup_allowed
 local modules = {
     ["wayspot.tray"] = {
         items = function()
@@ -121,6 +121,14 @@ local modules = {
             return extent.notification_count
         end,
     },
+    ["wattle.popup"] = {
+        new = function(spec) return spec end,
+        visible = function() return extent ~= nil and extent.popup_visible end,
+        toggle = function()
+            popup_allowed = true
+            return { kind = "popup_toggle" }
+        end,
+    },
     ["wattle.keyboard"] = {
         focused = function() return extent ~= nil and extent.keyboard_focused end,
         mode = function() return extent and extent.keyboard_mode end,
@@ -192,6 +200,7 @@ local function action_available(action)
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
+    if action.kind == "popup_toggle" then return popup_allowed end
     return focus_allowed
 end
 
@@ -243,6 +252,10 @@ local function environment()
 end
 
 local function wrap(spec)
+    if spec.popup ~= nil then
+        assert(type(spec.popup) == "table" and spec.popup.popup == nil, "expected a single layer popup")
+        wrap(spec.popup)
+    end
     assert(type(spec.view) == "function", "layer.view must be a function")
     if spec.on_key ~= nil then
         local on_key = spec.on_key

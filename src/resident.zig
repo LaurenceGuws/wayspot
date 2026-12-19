@@ -928,3 +928,38 @@ test "a Lua keyboard capture requests one exact catalogue query" {
     const ready = try Shell.render(&vm, spec, state);
     try t.expectEqualStrings("new.desktop", ready.nodes[0].action.?.app_launch.text());
 }
+
+test "Lua popup owns a separate view and key handler without changing its bar" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local popup = require("wattle.popup")
+        \\local keyboard = require("wattle.keyboard")
+        \\local button = require("wattle.button")
+        \\local text = require("wattle.text")
+        \\return { layer = {
+        \\    view = function()
+        \\        return button.new { text = popup.visible() and "Open" or "Apps", action = popup.toggle() }
+        \\    end,
+        \\    popup = popup.new {
+        \\        width = 360, height = 302,
+        \\        view = function() return text.new { text = "Search apps" } end,
+        \\        on_key = function(key) if key.name == "Escape" then return keyboard.leave() end end,
+        \\    },
+        \\} }
+    );
+    const spec = config.layer.?;
+    const closed = try Shell.render(&vm, spec, .{ .width = 700, .height = 40 });
+    const opened = try Shell.render(&vm, spec, .{ .width = 700, .height = 40, .popup_visible = true });
+    try t.expectEqualStrings("Apps", closed.nodes[0].bytes[0..closed.nodes[0].len]);
+    try t.expectEqualStrings("Open", opened.nodes[0].bytes[0..opened.nodes[0].len]);
+    try t.expectEqual(Shell.Action.popup_toggle, opened.nodes[0].action.?);
+    const popup = spec.popup.?;
+    try t.expectEqual(360, popup.width);
+    try t.expectEqual(302, popup.height);
+    const frame = try Shell.renderFrame(&vm, .{ .width = popup.width, .height = popup.height, .view = popup.view }, null);
+    try t.expectEqualStrings("Search apps", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "Escape" })) == .leave);
+}

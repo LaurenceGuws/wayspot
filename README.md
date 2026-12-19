@@ -115,10 +115,14 @@ The bar uses three resident modules:
   entries with `invoke_menu(item, generation, row)`. Disabled entries and
   submenus are not actions in the canary. Right-click still controls keyboard
   focus; there is no separate menu popup.
-- Click **Apps**, then type to rank installed applications using the same
-  catalogue as the CLI. Arrows or Tab select, Enter or a click launches, and
-  Escape hands focus back to the last app. The bar is the whole canary: the
-  query and results are composed in Lua, with no popup or binding installed.
+- Click **Apps** to open the keyboard-first picker above its button. Type to
+  rank installed applications using the same catalogue as the CLI. Arrows or
+  Tab select, Enter or a click launches, and Escape or clicking Apps again
+  closes the picker. The Lua config describes the bar and its popup together:
+  `wattle.popup.new` takes a size, a view and its key handler, and a button
+  returns `wattle.popup.toggle()` to anchor it at the painted button.
+  The bar owns keyboard focus until dismissal; pointer clicks target the
+  popup itself. There is no compositor grab or automatic outside-click close.
   `wayspot.apps.search(query)` returns up to 16 matches from the in-memory
   catalogue; `apps.list()` is the unfiltered preview. The launch action passes
   an exact desktop ID, never an executable or argv. Restart the resident to
