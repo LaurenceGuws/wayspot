@@ -107,6 +107,7 @@ const Panel = struct {
         base: u64,
         time_seconds: i64 = 0,
         requested: bool = false,
+        wanted_query: ClipboardList.Query = .{},
         listed_query: ClipboardList.Query = .{},
         preview: ?Preview.Result = null,
         preferred: usize = 0,
@@ -179,18 +180,24 @@ const Panel = struct {
                     continue;
                 }
             };
-            // A new selection is an intent, not an incomplete frame. Keep
-            // the previous highlight and its preview together until this
-            // generation's payload (or failure) arrives.
+            // Record intent before deciding whether to publish. The watcher
+            // must see the latest query even while the previous frame stays up.
+            var page_pending = false;
             if (panel.clipboard) |*clip| if (frame.clipboard_query) |query| {
-                if (!same(query.text(), clip.listed_query.text()) and clipboardReady(clip.status))
-                    clip.status = .loading;
+                if (!same(query.text(), clip.wanted_query.text())) {
+                    clip.wanted_query = query;
+                    clip.requested = false;
+                    if (clipboardReady(clip.status) or clip.status == .unavailable)
+                        clip.status = .loading; // Old painted actions are now inert.
+                }
+                page_pending = clip.status == .loading;
             };
             panel.desired_preview = frame.clipboard_preview;
-            if (panel.desired_preview) |handle| {
-                if (!panel.previewReady(handle) and panel.surface.presents != 0 and
-                    std.meta.eql(panel.view_extent, @as(?Window.Extent, extent))) return;
-            }
+            const preview_pending = if (panel.desired_preview) |handle| !panel.previewReady(handle) else false;
+            // Query, rows, highlight and preview are one visual generation.
+            // Initial mapping and a changed surface size still need a frame.
+            if ((page_pending or preview_pending) and panel.surface.presents != 0 and
+                std.meta.eql(panel.view_extent, @as(?Window.Extent, extent))) return;
             panel.view_extent = extent;
             panel.view = frame;
             if (panel.app_icons) |icons| if (panel.catalogue) |catalogue| {
@@ -546,7 +553,6 @@ fn turnOverlay(self: *Self, now: u64) !void {
                     self.refreshTransient(panel);
                 }
             }
-            self.requestClipboardList(panel, now);
             self.turnPanel(panel, now) catch |err| switch (err) {
                 error.LayerClosed => live.retire = true,
                 else => return err,
@@ -798,8 +804,8 @@ fn beginClipboardRequest(self: *Self, request: ClipboardRequest, bytes: []const 
 
 fn requestClipboardList(self: *Self, panel: *Panel, now: u64) void {
     const clip = if (panel.clipboard) |*value| value else return;
-    if (!panel.view.clipboard or self.clipboard_fd >= 0) return;
-    const query = panel.view.clipboard_query orelse ClipboardList.Query{};
+    if (!panel.view.clipboard or self.clipboard_fd >= 0 or clipboardBusy(panel) or clip.draft != null) return;
+    const query = clip.wanted_query;
     if (clip.requested and same(query.text(), clip.listed_query.text())) return;
     clip.requested = true;
     clip.listed_query = query;
@@ -919,7 +925,6 @@ fn cancelDraft(self: *Self, view: *Panel, owner: *Panel, now: u64) void {
         clip.page = .{};
         clip.preferred = 0;
         clip.status = .loading;
-        self.requestClipboardList(view, now);
     }
     owner.keyboard_deadline = now + 15_000;
     self.refreshTransient(view);
@@ -1039,8 +1044,7 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
             live.keyboard.keyboard_deadline = now + 15_000;
         },
         .list => |query| {
-            const wanted = live.view.view.clipboard_query orelse ClipboardList.Query{};
-            if (!same(query.text(), wanted.text())) {
+            if (!same(query.text(), clip.wanted_query.text())) {
                 clip.requested = false;
                 return;
             }
@@ -1048,6 +1052,7 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
                 clip.page = page;
                 clip.time_seconds = wall_time;
                 clip.status = .ready;
+                clip.requested = true;
                 // Requests can finish between two input events. A previous
                 // painted result must never alias a row in the new page.
                 clip.base = self.clipboard_base;
@@ -1315,6 +1320,9 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     };
     try self.turnPopup(now);
     try self.turnOverlay(now);
+    // Input may change the query without invalidating the surface. Launch
+    // that request in this turn, before the event loop can sleep.
+    if (self.activeTransient()) |live| self.requestClipboardList(live.view, now);
     self.requestClipboardPreview(now);
     for (0..16) |_| switch (try self.display.flushSome()) {
         .transferred => continue,
@@ -1494,7 +1502,6 @@ fn turnPopup(self: *Self, now: u64) !void {
             self.refreshPopup();
         }
     }
-    self.requestClipboardList(panel, now);
     for (0..64) |_| {
         const event = self.display.input.popDeliveryFor(surface.surface) orelse break;
         if (event != .input) continue;
