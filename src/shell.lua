@@ -29,7 +29,20 @@ end
 
 local leave_keyboard = {}
 local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed, popup_allowed
+local clipboard_allowed
 local modules = {
+    ["wayspot.clipboard"] = {
+        list = function()
+            assert(extent and extent.popup_visible, "clipboard.list() requires an open popup")
+            extent.needs_clipboard = true
+            return extent.clipboard_entries, extent.clipboard_status
+        end,
+        restore = function(entry)
+            assert(type(entry) == "table" and type(entry.handle) == "number", "expected a clipboard entry")
+            clipboard_allowed = true
+            return { kind = "clipboard_restore", id = entry.handle }
+        end,
+    },
     ["wayspot.tray"] = {
         items = function()
             assert(extent, "tray.items() is only available while rendering a layer")
@@ -199,6 +212,7 @@ local function action_available(action)
     if action.kind == "tray_activate" or action.kind == "tray_menu" or action.kind == "tray_invoke" then return tray_allowed end
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
+    if action.kind == "clipboard_restore" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
     return focus_allowed
@@ -280,7 +294,8 @@ local function wrap(spec)
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, apps = frame.needs_apps or false,
-                 apps_query = frame.requested_query, icon_requests = frame.icon_requests, tray = needs_tray }
+                 apps_query = frame.requested_query, icon_requests = frame.icon_requests, tray = needs_tray,
+                 clipboard = frame.needs_clipboard or false }
     end
     return spec
 end

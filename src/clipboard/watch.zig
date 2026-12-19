@@ -7,6 +7,7 @@ const Stop = @import("../stop.zig");
 const History = @import("history.zig");
 const Control = @import("../control.zig");
 const Restore = @import("restore.zig");
+const List = @import("list.zig");
 const Self = @This();
 
 /// Resident configuration is independent of the standalone picker environment.
@@ -301,6 +302,11 @@ fn command(self: *Self, directory: i32) !void {
     const now = self.tick();
     if (try self.control.advancePacket(now, &request)) |packet| {
         if (self.initial_selection or self.transfer != null or self.staging != null) return self.control.reject(error.ClipboardBusy);
+        if (std.mem.eql(u8, packet, List.request)) {
+            var buffer: [List.receipt_capacity]u8 = undefined;
+            const receipt = List.list(self.history, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);
+            return self.control.reply(receipt);
+        }
         self.staging = Restore.open(self.history, directory, packet, now, self.selection_at) catch |err| {
             if (err == error.ClipboardChanged) return self.control.reject(error.ClipboardChanged);
             return self.control.reject(error.RestoreRefused);

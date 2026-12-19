@@ -248,6 +248,18 @@ pub fn beginCall(signature: []const u8, packet: []const u8) !i32 {
     return fd;
 }
 
+/// Receive one complete nonblocking packet; null means no receipt yet.
+pub fn receive(fd: i32, buffer: []u8) !?[]const u8 {
+    const n = linux.recvfrom(fd, buffer.ptr, buffer.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
+    switch (linux.errno(n)) {
+        .AGAIN, .INTR => return null,
+        .SUCCESS => {},
+        else => return error.ControlReceiveFailed,
+    }
+    if (n == 0 or n > buffer.len) return error.ControlReceiptInvalid;
+    return buffer[0..n];
+}
+
 /// Authenticates the server, sends one command and borrows one bounded receipt from buffer.
 /// The client waits at most receipt_timeout_ms after sending.
 pub fn call(
@@ -269,21 +281,7 @@ pub fn call(
         if (fds[0].revents & posix.POLL.IN == 0 and fds[0].revents & failure_events != 0) {
             return error.ControlDisconnected;
         }
-        const n = linux.recvfrom(
-            fd,
-            buffer,
-            buffer.len,
-            linux.MSG.DONTWAIT | linux.MSG.TRUNC,
-            null,
-            null,
-        );
-        switch (linux.errno(n)) {
-            .AGAIN, .INTR => continue,
-            .SUCCESS => {},
-            else => return error.ControlReceiveFailed,
-        }
-        if (n == 0 or n > buffer.len) return error.ControlReceiptInvalid;
-        return buffer[0..n];
+        if (try receive(fd, buffer)) |packet| return packet;
     }
 }
 

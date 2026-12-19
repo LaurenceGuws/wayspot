@@ -82,6 +82,16 @@ return {
 }
 ```
 
+## Clipboard surface canary
+
+[clipboard.lua](assets/examples/clipboard.lua) is a separate example profile
+with an anchored clipboard history popup. Point it at an existing, owner-only
+history directory. It lists up to eight recent text/image entries with type,
+age, size and pin state; no payload, search, or preview is exposed to Lua.
+Click an entry or select it with the arrow keys and Enter. The popup closes
+after the watcher confirms the restored selection. Paste manually into the
+application you were using. Escape closes without a restore.
+
 ## Lua shell canary
 
 The [taskbar](assets/examples/taskbar.lua) is an ordinary resident config.

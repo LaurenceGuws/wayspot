@@ -34,6 +34,7 @@ const PollSet = std.enums.EnumArray(enum {
     layer_display,
     layer_desktop,
     layer_focus,
+    layer_clipboard,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
@@ -280,6 +281,9 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
+    if (layer) |panel| if (config.clipboard) |capture| {
+        panel.clipboard_endpoint = try @import("clipboard/restore.zig").endpoint(init, capture.directory);
+    };
     defer if (layer) |panel| panel.close();
     if (layer) |panel| if (app_icons) |*cache| {
         panel.app_icons = cache;
@@ -459,6 +463,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .layer_display = layer_display,
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
             .layer_focus = pollFd(if (layer) |panel| panel.receipt else -1),
+            .layer_clipboard = pollFd(if (layer) |panel| panel.clipboard_fd else -1),
         });
         const ready = (try pollTurn(init.io, &fds.values, timeout)) orelse continue;
         if (ready == 0) continue;
@@ -479,6 +484,8 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 std.log.warn("layer Snowman data unavailable: {t}", .{err});
                 break :blk;
             };
+        if (layer) |panel| if (fds.get(.layer_clipboard).revents != 0 and panel.clipboard_fd == fds.get(.layer_clipboard).fd)
+            panel.receiveClipboard(init.io, now(init.io)) catch |err| retireLayer(&layer, err);
         if (layer) |panel| if (fds.get(.layer_focus).revents != 0)
             panel.receiveFocus() catch |err| std.log.warn("layer focus: {t}", .{err});
     }

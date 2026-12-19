@@ -5,6 +5,7 @@ const Render = @import("wattle_render");
 const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
 const TrayFeed = @import("tray/feed.zig").Feed;
+const ClipboardList = @import("clipboard/list.zig");
 const Notice = @import("notifications/history.zig").Presentation;
 
 const Applications = @import("apps/desktop_files.zig");
@@ -150,6 +151,7 @@ pub const Action = union(enum) {
     app_launch: AppId,
     keyboard_capture: Capture,
     popup_toggle,
+    clipboard_restore: u64,
 };
 
 /// One copied rectangle with optional paint, text, and click action.
@@ -181,6 +183,7 @@ pub const Frame = struct {
     icon_requests: [24]AppId = undefined,
     icon_count: usize = 0,
     tray: bool = false,
+    clipboard: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
         var frame: Frame = .{};
@@ -203,6 +206,11 @@ pub const Frame = struct {
             var use = try value.field("tray");
             defer use.deinit();
             frame.tray = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
+        }
+        {
+            var use = try value.field("clipboard");
+            defer use.deinit();
+            if (use.value) |field| frame.clipboard = field.boolean() orelse return error.ExpectedBoolean;
         }
         {
             var field = try value.field("apps_query");
@@ -420,6 +428,17 @@ pub const ViewState = struct {
     apps_matches: []const App = &.{},
     catalogue: ?*const Applications.Discovery = null,
     app_icons: ?*const AppIcons = null,
+    clipboard: ?ClipboardView = null,
+};
+
+/// Borrow metadata only while rendering the popup that requested it.
+pub const ClipboardView = struct {
+    /// Presentation state of the one live watcher request.
+    pub const Status = enum { loading, ready, restoring, refused, unavailable };
+    status: Status,
+    base: u64,
+    time_seconds: i64,
+    entries: []const ClipboardList.Entry,
 };
 
 /// Render from the current Wayland and resident-owned facts.
@@ -443,6 +462,14 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         const head = utf8Prefix(notice.summary, label.len);
         for (head, 0..) |byte, i| label[i] = if (byte < 32 or byte == 127) ' ' else byte;
         try literal(&out, label[0..head.len]);
+        try out.writeByte('}');
+    }
+    if (state.clipboard) |clip| {
+        try out.print(",clipboard_status='{s}',clipboard_entries={{", .{@tagName(clip.status)});
+        for (clip.entries, 0..) |entry, index| try out.print(
+            "{{handle={d},age={d},bytes={d},image={},pinned={}}},",
+            .{ clip.base + index, @max(0, clip.time_seconds -| entry.created), entry.bytes, entry.image, entry.key.pinned },
+        );
         try out.writeByte('}');
     }
     if (state.apps) |apps| {
@@ -599,7 +626,7 @@ fn appId(value: Lua.Value) !AppId {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, clipboard_restore };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -647,5 +674,6 @@ fn action(value: Lua.Value) !Action {
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
         .popup_toggle => .popup_toggle,
+        .clipboard_restore => .{ .clipboard_restore = target },
     };
 }
