@@ -1163,7 +1163,7 @@ test "a profile can define independent surfaces without a bar" {
     try t.expectError(error.SurfaceNameInvalid, parseLuaConfig(arena.allocator(), &vm, "return {surfaces={['../apps']={view=function() end,on_key=function() end}}}"));
 }
 
-test "a newly selected row cannot draw the previous clipboard preview" {
+test "clipboard excerpts are available before the exact selected preview arrives" {
     const t = std.testing;
     const List = @import("clipboard/list.zig");
     const Preview = @import("clipboard/preview.zig");
@@ -1176,13 +1176,16 @@ test "a newly selected row cannot draw the previous clipboard preview" {
         \\return { layer = { view = function()
         \\    local copies = clipboard.list()
         \\    local value, status = clipboard.preview(copies[2])
-        \\    return text.new { text = value or status }
+        \\    return text.new { text = copies[2].excerpt .. ": " .. (value or status) }
         \\end } }
     );
-    const entries = [_]List.Entry{
+    var entries = [_]List.Entry{
         .{ .key = .{ .id = 1, .token = @splat(1), .pinned = false }, .created = 100, .bytes = 8, .image = false },
         .{ .key = .{ .id = 2, .token = @splat(2), .pinned = false }, .created = 101, .bytes = 8, .image = false },
     };
+    const excerpt = "quoted \"text\"";
+    @memcpy(entries[1].excerpt_bytes[0..excerpt.len], excerpt);
+    entries[1].excerpt_len = excerpt.len;
     var result: Preview.Result = .{ .handle = 9, .text = try Preview.decode("\x02\x00previous") };
     const state: Shell.ViewState = .{
         .width = 150,
@@ -1192,8 +1195,8 @@ test "a newly selected row cannot draw the previous clipboard preview" {
     };
     const pending = try Shell.render(&vm, config.layer.?, state);
     try t.expectEqual(@as(?u64, 10), pending.clipboard_preview);
-    try t.expectEqualStrings("pending", pending.nodes[0].bytes[0..pending.nodes[0].len]);
+    try t.expectEqualStrings("quoted \"text\": pending", pending.nodes[0].bytes[0..pending.nodes[0].len]);
     result = .{ .handle = 10, .text = try Preview.decode("\x02\x00selected") };
     const shown = try Shell.render(&vm, config.layer.?, state);
-    try t.expectEqualStrings("selected", shown.nodes[0].bytes[0..shown.nodes[0].len]);
+    try t.expectEqualStrings("quoted \"text\": selected", shown.nodes[0].bytes[0..shown.nodes[0].len]);
 }

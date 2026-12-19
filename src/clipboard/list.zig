@@ -1,23 +1,33 @@
-//! Metadata and exact restore keys, never clipboard payload bytes.
+//! A bounded history page with display excerpts and exact restore keys.
 const std = @import("std");
 const sql = @import("sqlite");
 const History = @import("history.zig");
+const Preview = @import("preview.zig");
 
 /// Fixed request to the existing authenticated watcher endpoint.
-pub const request = "history-list-v1";
+pub const request = "history-list-v2";
 /// The first browser asks for only one small page.
 pub const capacity = 8;
-const entry_bytes = 41;
-const version = 1;
-/// Maximum versioned metadata receipt.
+const excerpt_capacity = 96;
+const excerpt_offset = 42;
+const entry_bytes = excerpt_offset + excerpt_capacity;
+const version = 2;
+/// Maximum versioned page receipt.
 pub const receipt_capacity = 2 + capacity * entry_bytes;
 
-/// One retained copy's metadata, with its exact native identity.
+/// One retained copy's metadata and short display excerpt, with its exact native identity.
 pub const Entry = struct {
     key: History.Key,
     created: i64,
     bytes: i64,
     image: bool,
+    excerpt_bytes: [excerpt_capacity]u8 = undefined,
+    excerpt_len: u8 = 0,
+
+    /// Borrow only the display bytes, never the original paste representation.
+    pub fn excerpt(entry: *const Entry) []const u8 {
+        return entry.excerpt_bytes[0..entry.excerpt_len];
+    }
 };
 
 /// One immutable page; the popup never rebinds handles within this page.
@@ -31,17 +41,24 @@ pub const Page = struct {
     }
 };
 
-/// Use the watcher's own SQLite connection to project metadata at one instant.
+/// Project one retained page and a short text prefix per row in the same SQLite snapshot.
 pub fn list(history: *const History, now: i64, buffer: *[receipt_capacity]u8) ![]const u8 {
     const stmt = try History.prepare(history.db,
-        \\SELECT id,token,pinned,created,bytes,mime='image/png'
-        \\FROM copies CROSS JOIN retention
-        \\WHERE singleton=1 AND created > ?1-seconds AND bytes > 0
-        \\ORDER BY pinned DESC,id DESC LIMIT ?2
+        \\WITH page AS MATERIALIZED (
+        \\  SELECT id,token,pinned,created,bytes,mime
+        \\  FROM copies CROSS JOIN retention
+        \\  WHERE singleton=1 AND created > ?1-seconds AND bytes > 0
+        \\  ORDER BY pinned DESC,id DESC LIMIT ?2
+        \\)
+        \\SELECT id,token,pinned,created,bytes,mime='image/png',substr(chunks.data,1,?3)
+        \\FROM page LEFT JOIN chunks ON chunks.copy=page.id AND chunks.part=0
+        \\  AND page.mime IN ('text/plain','text/plain;charset=utf-8','text/plain;charset=UTF-8','UTF8_STRING')
+        \\ORDER BY pinned DESC,id DESC
     );
     defer History.finalize(stmt);
     try History.check(sql.sqlite3_bind_int64(stmt, 1, now));
     try History.check(sql.sqlite3_bind_int(stmt, 2, capacity));
+    try History.check(sql.sqlite3_bind_int(stmt, 3, excerpt_capacity - "…".len));
     var count: u8 = 0;
     while (true) switch (sql.sqlite3_step(stmt)) {
         sql.SQLITE_DONE => break,
@@ -58,6 +75,17 @@ pub fn list(history: *const History, now: i64, buffer: *[receipt_capacity]u8) ![
             std.mem.writeInt(i64, row[32..40], sql.sqlite3_column_int64(stmt, 4), .little);
             row[40] = @as(u8, @intFromBool(sql.sqlite3_column_int(stmt, 2) != 0)) |
                 (@as(u8, @intFromBool(sql.sqlite3_column_int(stmt, 5) != 0)) << 1);
+            @memset(row[excerpt_offset..], 0);
+            row[41] = 0;
+            if (sql.sqlite3_column_blob(stmt, 6)) |data| {
+                const len = std.math.cast(usize, sql.sqlite3_column_bytes(stmt, 6)) orelse return error.ClipboardMetadataInvalid;
+                const size = sql.sqlite3_column_int64(stmt, 4);
+                if (len > excerpt_capacity - "…".len or size < @as(i64, @intCast(len))) return error.ClipboardMetadataInvalid;
+                // zig-audit: acknowledge ptr_cast
+                // reason: SQLite owns the checked prefix until the next step.
+                const source: [*]const u8 = @ptrCast(data);
+                row[41] = @intCast(writeExcerpt(source[0..len], row[excerpt_offset..], size > @as(i64, @intCast(len))));
+            }
             count += 1;
         },
         else => return error.ClipboardMetadataRead,
@@ -65,6 +93,32 @@ pub fn list(history: *const History, now: i64, buffer: *[receipt_capacity]u8) ![
     buffer[0] = version;
     buffer[1] = count;
     return buffer[0 .. 2 + @as(usize, count) * entry_bytes];
+}
+
+// Collapse line breaks and repeated spacing for the list; the selected preview keeps them.
+fn writeExcerpt(source: []const u8, output: []u8, clipped: bool) usize {
+    const len = Preview.sanitize(source, output, clipped);
+    var written: usize = 0;
+    var space = false;
+    for (output[0..len]) |byte| {
+        if (byte == ' ' or byte == '\n') {
+            space = written != 0;
+            continue;
+        }
+        if (space) {
+            output[written] = ' ';
+            written += 1;
+            space = false;
+        }
+        output[written] = byte;
+        written += 1;
+    }
+    if (clipped and written != 0) {
+        @memcpy(output[written..][0.."…".len], "…");
+        written += "…".len;
+    }
+    @memset(output[written..], 0);
+    return written;
 }
 
 /// Copy a complete validated page from a watcher receipt.
@@ -79,16 +133,29 @@ pub fn decode(receipt: []const u8) !Page {
         const created = std.mem.readInt(i64, row[24..32], .little);
         const bytes = std.mem.readInt(i64, row[32..40], .little);
         if (id <= 0 or created < 0 or bytes <= 0 or row[40] > 3) return error.ClipboardMetadataInvalid;
-        entry.* = .{ .key = .{ .id = id, .token = row[8..24].*, .pinned = row[40] & 1 != 0 }, .created = created, .bytes = bytes, .image = row[40] & 2 != 0 };
+        const image = row[40] & 2 != 0;
+        const len = row[41];
+        if (len > excerpt_capacity or (image and len != 0)) return error.ClipboardMetadataInvalid;
+        const excerpt = row[excerpt_offset..][0..len];
+        if (!std.unicode.utf8ValidateSlice(excerpt)) return error.ClipboardMetadataInvalid;
+        for (excerpt) |byte| if (byte < 32 or byte == 127) return error.ClipboardMetadataInvalid;
+        entry.* = .{
+            .key = .{ .id = id, .token = row[8..24].*, .pinned = row[40] & 1 != 0 },
+            .created = created,
+            .bytes = bytes,
+            .image = image,
+            .excerpt_len = len,
+        };
+        @memcpy(entry.excerpt_bytes[0..len], excerpt);
     }
     return page;
 }
 
-test "metadata carries no payload and keeps the exact pinned identity" {
+test "history rows carry display excerpts and keep exact pinned identity" {
     var history = try History.open(":memory:", .{}, 100);
     defer history.deinit();
     try history.begin("text/plain", 100);
-    const text = "fixture content never belongs in the receipt";
+    const text = "  fixture\r\ncontent\t \xff tail  ";
     try std.testing.expect(try history.append(text));
     try history.finish(100);
     try History.exec(history.db, "UPDATE copies SET pinned=1");
@@ -99,7 +166,32 @@ test "metadata carries no payload and keeps the exact pinned identity" {
     try std.testing.expectEqual(1, page.len);
     const entry = page.items[0];
     try std.testing.expect(entry.key.pinned);
+    try std.testing.expectEqualStrings("fixture content ? tail", entry.excerpt());
     try std.testing.expectEqual(100, entry.created);
     try std.testing.expectEqual(@as(i64, text.len), entry.bytes);
     try std.testing.expectEqual(0, (try decode(try list(&history, 100 + 31 * 86400, &buffer))).len);
+}
+
+test "excerpts are bounded UTF-8, and image rows never include pixel bytes" {
+    const t = std.testing;
+    var history = try History.open(":memory:", .{}, 100);
+    defer history.deinit();
+    const content: [excerpt_capacity - 4]u8 = @splat('a');
+    try history.begin("UTF8_STRING", 100);
+    try t.expect(try history.append(&content));
+    try t.expect(try history.append("€ unshown tail"));
+    try history.finish(100);
+    try history.begin("image/png", 101);
+    try t.expect(try history.append("image fixture"));
+    try history.finish(101);
+    var buffer: [receipt_capacity]u8 = undefined;
+    const page = try decode(try list(&history, 102, &buffer));
+    try t.expectEqual(2, page.len);
+    try t.expect(page.items[0].image);
+    try t.expectEqualStrings("", page.items[0].excerpt());
+    const excerpt = page.items[1].excerpt();
+    try t.expectEqualStrings(&content, excerpt[0..content.len]);
+    try t.expectEqualStrings("…", excerpt[content.len..]);
+    buffer[2 + 41] = 1;
+    try t.expectError(error.ClipboardMetadataInvalid, decode(buffer[0 .. 2 + 2 * entry_bytes]));
 }

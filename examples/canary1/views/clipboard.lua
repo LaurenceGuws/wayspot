@@ -12,18 +12,44 @@ local function age(seconds)
     return string.format("%dd ago", math.floor(seconds / 86400))
 end
 
-local function label(entry)
-    local kind = entry.image and "Image" or "Text"
+local function metadata(entry)
     local size = entry.bytes < 1024 and string.format("%d B", entry.bytes)
         or string.format("%.1f KiB", entry.bytes / 1024)
-    return string.format("%s%s   %s   %s", entry.pinned and "Pinned · " or "", kind, size, age(entry.age))
+    return string.format("%s%s  ·  %s", entry.pinned and "Pinned  ·  " or "", size, age(entry.age))
 end
 
-local function preview_line(line)
-    if #line <= 120 then return line end
-    local cut = 121
+local function shorten(line, limit)
+    if #line <= limit then return line end
+    local cut = limit + 1
     while cut > 1 and string.byte(line, cut) & 0xc0 == 0x80 do cut = cut - 1 end
     return string.sub(line, 1, cut - 1) .. "…"
+end
+
+local function history_row(entry, width, selected, interactive)
+    local caption = entry.excerpt
+    if entry.image then
+        caption = "Image"
+    elseif not caption or caption == "" then
+        caption = "Text without an excerpt"
+    end
+    local fill = selected and 0x344d72 or 0x1c273b
+    local content = layout.column {
+        width = width - 12, height = 38,
+        children = {
+            text.new { height = 19, text = shorten(caption, math.max(4, (width - 28) // 8)), text_align = "left", color = 0xe0eaf6 },
+            text.new { height = 19, text = metadata(entry), text_align = "left", color = 0xa6b8ce },
+        },
+    }
+    if interactive then
+        return button.new {
+            height = 38, fill = fill, hover = 0x415d85, radius = 6,
+            action = clipboard.restore(entry), child = content,
+        }
+    end
+    return layout.row {
+        height = 38, fill = fill, radius = 6,
+        children = { layout.row { width = 6, children = {} }, content },
+    }
 end
 
 local function preview_pane(entry, width, height)
@@ -59,7 +85,7 @@ local function preview_pane(entry, width, height)
             }
             if line ~= "" then
                 columns[2] = text.new {
-                    width = width - 60, text = preview_line(line), text_align = "left", color = 0xe0eaf6,
+                    width = width - 60, text = shorten(line, 120), text_align = "left", color = 0xe0eaf6,
                 }
             end
             body[#body + 1] = layout.row { height = 21, gap = 10, children = columns }
@@ -81,12 +107,12 @@ end
 return function()
     local selected, visible, last_handle = 1, {}, nil
     return layer.new {
-        width = 648, height = 356,
+        width = 684, height = 390,
         view = function()
             local entries, status = clipboard.list()
             local width, height = layer.size()
             local gap = 12
-            local list_width = math.min(252, math.floor((width - gap) / 2))
+            local list_width = math.min(272, math.floor((width - gap) / 2))
             local header = ({
                 loading = "Loading clipboard history…",
                 unavailable = "Clipboard history unavailable",
@@ -101,17 +127,10 @@ return function()
             local rows = {
                 text.new { height = 34, text = header or "Clipboard history", text_align = "left", fill = 0x25334c, color = 0xdce7fa, radius = 7 },
             }
-            local count = math.min(#visible, math.max(0, math.floor((height - 42) / 36)))
+            local count = math.min(#visible, math.max(0, math.floor((height - 42) / 42)))
             for i = count + 1, #visible do visible[i] = nil end
             for i, entry in ipairs(visible) do
-                local row = { height = 32, text = label(entry), text_align = "left", fill = i == selected and 0x344d72 or 0x1c273b, color = 0xdce7fa, radius = 6 }
-                if status == "ready" or status == "refused" then
-                    row.action = clipboard.restore(entry)
-                    row.hover = 0x415d85
-                    rows[#rows + 1] = button.new(row)
-                else
-                    rows[#rows + 1] = text.new(row)
-                end
+                rows[#rows + 1] = history_row(entry, list_width, i == selected, status == "ready" or status == "refused")
             end
             return layout.row {
                 width = width, height = height, gap = gap, fill = 0x121a29, children = {

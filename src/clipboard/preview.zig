@@ -71,7 +71,8 @@ pub fn read(history: *const History, request: []const u8, now: i64, buffer: *[re
     return buffer[0 .. 2 + written];
 }
 
-fn sanitize(input: []const u8, output: []u8, clipped: bool) usize {
+/// Normalize a bounded payload prefix for display without splitting UTF-8.
+pub fn sanitize(input: []const u8, output: []u8, clipped: bool) usize {
     var cursor: usize = 0;
     var written: usize = 0;
     while (cursor < input.len) {

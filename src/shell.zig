@@ -474,7 +474,7 @@ pub const ViewState = struct {
     clipboard: ?ClipboardView = null,
 };
 
-/// Borrow clipboard metadata and at most one selected preview for this view.
+/// Borrow clipboard rows and at most one selected multiline preview for this view.
 pub const ClipboardView = struct {
     /// Presentation state of the one live watcher request.
     pub const Status = enum { loading, ready, restoring, refused, unavailable };
@@ -514,10 +514,14 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     }
     if (state.clipboard) |clip| {
         try out.print(",clipboard_status='{s}',clipboard_entries={{", .{@tagName(clip.status)});
-        for (clip.entries, 0..) |entry, index| try out.print(
-            "{{handle={d},age={d},bytes={d},image={},pinned={}}},",
-            .{ clip.base + index, @max(0, clip.time_seconds -| entry.created), entry.bytes, entry.image, entry.key.pinned },
-        );
+        for (clip.entries, 0..) |*entry, index| {
+            try out.print(
+                "{{handle={d},age={d},bytes={d},image={},pinned={},excerpt=",
+                .{ clip.base + index, @max(0, clip.time_seconds -| entry.created), entry.bytes, entry.image, entry.key.pinned },
+            );
+            try literal(&out, entry.excerpt());
+            try out.writeAll("},");
+        }
         try out.writeByte('}');
         if (clip.preview) |preview| {
             try out.print(",clipboard_preview_handle={d}", .{preview.handle});
