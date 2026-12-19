@@ -62,6 +62,26 @@ built-in Wayspot modules. Set `wallpaper` to an absolute image directory
 to enable it; omit it or use `nil` to leave it off. The old JSON-only
 `picker` and `shell` keys do not enable a UI.
 
+### Wallpaper per output
+
+Use the output names reported by the compositor. An exact match pins a PNG or
+JPEG on that output. `cover` (the default) crops to fill without distortion;
+`stretch` scales the whole image to the output. The optional directory still
+rotates on outputs without a pinned image. Without it, unmatched outputs are
+left alone and rotation is disabled.
+
+```lua
+return {
+    wallpaper = {
+        directory = "/home/me/Pictures/wallpapers",
+        outputs = {
+            ["DP-1"] = { image = "/home/me/Pictures/forest.jpg" },
+            ["HDMI-A-1"] = { image = "/home/me/Pictures/tiles.png", fit = "stretch" },
+        },
+    },
+}
+```
+
 ## Lua shell canary
 
 The [taskbar](assets/examples/taskbar.lua) is an ordinary resident config.

@@ -712,12 +712,32 @@ fn fuzzImage(format: wallpaper.ImageFormat, smith: *std.testing.Smith) !void {
     } else |_| {}
 }
 
+/// Startup wallpaper policy. Named outputs take precedence over the rotating default.
+pub const Config = struct {
+    directory: ?[]const u8 = null,
+    outputs: []const OutputConfig = &.{},
+};
+
+/// A fixed wallpaper and scaling policy for one exact compositor output name.
+pub const OutputConfig = struct {
+    name: []const u8,
+    image: []const u8,
+    fit: wallpaper.Fit = .cover,
+};
+
+const FixedImage = struct {
+    name: []const u8,
+    encoded: wallpaper.EncodedImage,
+    fit: wallpaper.Fit,
+};
+
 // A stable array entry owns the wl_output and its layer. Geometry changes
 // replace pixels, never the surface. Only registry removal or layer.closed
 // retires that role. The array is never moved while callbacks borrow entries.
 const Output = struct {
     id: ?OutputId = null,
     layer: LayerSurface = undefined,
+    fixed: ?usize = null,
     layer_live: bool = false,
     facts: outputs.Facts = .{},
     observed_pixels: ?window.geometry.Extent = null,
@@ -840,7 +860,7 @@ const Display = struct {
         self.* = .{};
     }
 
-    fn syncOutputs(self: *Display, now: u64) !void {
+    fn syncOutputs(self: *Display, now: u64, fixed: []const FixedImage, rotating: bool) !void {
         const display = self.connection.?;
         self.ready = display.ready();
         if (!self.ready) return;
@@ -856,6 +876,11 @@ const Display = struct {
             const output = for (&self.records) |*record| {
                 if (record.id == current.id) break record;
             } else try self.reserveOutput(current.id);
+            if (fixed.len != 0 and current.name.len == 0) continue;
+            output.fixed = for (fixed, 0..) |image, index| {
+                if (std.mem.eql(u8, current.name, image.name)) break index;
+            } else null;
+            if (!rotating and output.fixed == null) continue;
             if (current.pixels) |extent| output.updatePixels(extent);
             if (output.layer_live) {
                 if (output.layer.closed) {
@@ -893,7 +918,7 @@ const Display = struct {
         if (!self.ready) return false;
         var n: usize = 0;
         for (&self.records) |*output| {
-            if (output.id == null) continue;
+            if (output.id == null or output.fixed != null) continue;
             if (output.suspended or output.facts.geometry() == null) return false;
             n += 1;
         }
@@ -902,6 +927,7 @@ const Display = struct {
 
     const Plan = struct {
         targets: [wallpaper.monitor_capacity]?outputs.Geometry = @splat(null),
+        fixed: [wallpaper.monitor_capacity]?usize = @splat(null),
         count: usize = 0,
     };
 
@@ -909,19 +935,20 @@ const Display = struct {
         var result: Plan = .{};
         var pixels: u64 = 0;
         for (&self.records, 0..) |*output, i| {
-            if (output.id == null or output.suspended) continue;
+            if (output.id == null or output.suspended or (force and output.fixed != null)) continue;
             const geometry = output.facts.geometry() orelse continue;
             pixels += @as(u64, geometry.pixels.width) * geometry.pixels.height;
             if (pixels > wallpaper.round_pixel_capacity) return error.RoundPixelsTooMany;
             if (!force and !output.facts.needsBuffer()) continue;
             result.targets[i] = geometry;
+            result.fixed[i] = output.fixed;
             result.count += 1;
         }
         return result;
     }
 
-    fn publish(self: *Display, source: *Source, allocator: std.mem.Allocator, image: *const wallpaper.Image, pending: Plan, stop_fd: std.posix.fd_t) !void {
-        try publishBuffers(StaticBuffer, self, source, allocator, try wallpaper.imageView(image), pending, stop_fd);
+    fn publish(self: *Display, source: *Source, allocator: std.mem.Allocator, image: ?render.PixelView, fixed: []const FixedImage, pending: Plan, stop_fd: std.posix.fd_t) !void {
+        try publishBuffers(StaticBuffer, self, source, allocator, image, fixed, pending, stop_fd);
         try flush(source, self.connection.?, stop_fd);
         if (pending.count != 0) std.log.info("wallpaper published {d} output surfaces ({d} attachments)", .{ self.publishedCount(), pending.count });
     }
@@ -961,7 +988,8 @@ fn publishBuffers(
     destination: anytype,
     source: *Source,
     allocator: std.mem.Allocator,
-    image: render.PixelView,
+    image: ?render.PixelView,
+    fixed: []const FixedImage,
     plan: Display.Plan,
     stop_fd: std.posix.fd_t,
 ) !void {
@@ -972,13 +1000,15 @@ fn publishBuffers(
     for (plan.targets, 0..) |target, index| {
         const geometry = target orelse continue;
         try checkStop(source.io, stop_fd);
-        var pixels = try wallpaper.coverImage(
-            source,
-            allocator,
-            image,
-            geometry.pixels.width,
-            geometry.pixels.height,
-        );
+        var pixels = pixels: {
+            if (plan.fixed[index]) |fixed_index| {
+                const entry = &fixed[fixed_index];
+                var decoded = try wallpaper.decodeImage(source, allocator, &entry.encoded);
+                defer decoded.deinit();
+                break :pixels try wallpaper.fitImage(source, allocator, try wallpaper.imageView(&decoded), geometry.pixels.width, geometry.pixels.height, entry.fit);
+            }
+            break :pixels try wallpaper.coverImage(source, allocator, image orelse return error.WallpaperDefaultMissing, geometry.pixels.width, geometry.pixels.height);
+        };
         defer pixels.deinit(allocator);
         buffers[index] = try destination.createBuffer(source.io, &pixels);
     }
@@ -1068,8 +1098,10 @@ fn flush(source: *Source, display: *window.Window.Display, stop_fd: std.posix.fd
 pub const Service = struct {
     allocator: std.mem.Allocator,
     source: Source,
-    catalog: wallpaper.Catalog,
-    selected: wallpaper.EncodedImage,
+    catalog: ?wallpaper.Catalog = null,
+    selected: ?wallpaper.EncodedImage = null,
+    fixed: [wallpaper.monitor_capacity]FixedImage = undefined,
+    fixed_count: usize = 0,
     schedule: wallpaper.Schedule = .{},
     display: Display = .{},
     direct: bool = false,
@@ -1081,21 +1113,38 @@ pub const Service = struct {
     rotation_result: ?bool = null,
 
     /// Owns the startup catalogue and one admitted encoded image, without a display connection.
-    pub fn init(init_process: std.process.Init, root_path: []const u8) !Service {
-        var catalog = try discoverCatalog(init_process.io, init_process.gpa, root_path);
-        errdefer catalog.deinit();
-        var source: Source = .{ .io = init_process.io };
-        var first = try wallpaper.choose(&source, init_process.gpa, &catalog);
-        first.image.deinit();
-        catalog.published = first.index;
-        return .{ .allocator = init_process.gpa, .source = source, .catalog = catalog, .selected = first.encoded, .env = init_process.environ_map };
+    pub fn init(init_process: std.process.Init, config: Config) !Service {
+        const allocator = init_process.gpa;
+        var self: Service = .{ .allocator = allocator, .source = .{ .io = init_process.io }, .env = init_process.environ_map };
+        errdefer self.deinit();
+        var retained: usize = 0;
+        for (config.outputs) |output| {
+            if (self.fixed_count == self.fixed.len) return error.WallpaperOutputsTooMany;
+            var encoded = try wallpaper.readEncodedImage(&self.source, allocator, output.image);
+            errdefer encoded.deinit(allocator);
+            retained += encoded.bytes.len;
+            if (retained > wallpaper.image_file_capacity) return error.WallpaperFixedImagesTooLarge;
+            var decoded = try wallpaper.decodeImage(&self.source, allocator, &encoded);
+            decoded.deinit();
+            self.fixed[self.fixed_count] = .{ .name = output.name, .encoded = encoded, .fit = output.fit };
+            self.fixed_count += 1;
+        }
+        if (config.directory) |root_path| {
+            self.catalog = try discoverCatalog(init_process.io, allocator, root_path);
+            var first = try wallpaper.choose(&self.source, allocator, &self.catalog.?);
+            first.image.deinit();
+            self.catalog.?.published = first.index;
+            self.selected = first.encoded;
+        }
+        return self;
     }
 
-    /// Retires display resources, retained image, catalogue and legacy endpoint.
+    /// Retires display resources, retained images, catalogue and legacy endpoint.
     pub fn deinit(self: *Service) void {
         self.display.deinit();
-        self.selected.deinit(self.allocator);
-        self.catalog.deinit();
+        if (self.selected) |*image| image.deinit(self.allocator);
+        if (self.catalog) |*catalog| catalog.deinit();
+        for (self.fixed[0..self.fixed_count]) |*entry| entry.encoded.deinit(self.allocator);
         self.source.closeRotation();
     }
 
@@ -1107,6 +1156,7 @@ pub const Service = struct {
 
     /// Admits one direct rotation and its bounded readiness deadline.
     pub fn request(self: *Service) !void {
+        if (self.catalog == null) return error.WallpaperRotationDisabled;
         if (self.direct or self.rotation_result != null) return error.RotationBusy;
         if (self.display.connection == null) return error.WallpaperResidentUnavailable;
         self.direct = true;
@@ -1137,7 +1187,7 @@ pub const Service = struct {
     /// Returns milliseconds to the earliest owned deadline, or null when idle.
     pub fn wake(self: *const Service, now: u64) ?u64 {
         if (self.display.connection == null) return self.reconnect_at -| now;
-        var timeout = self.schedule.wake(now, self.display.allReady());
+        var timeout = if (self.catalog != null) self.schedule.wake(now, self.display.allReady()) else null;
         for ([_]?u64{ self.request_deadline, self.retry_at }) |deadline| if (deadline) |end| {
             timeout = if (timeout) |old| @min(old, end -| now) else end -| now;
         };
@@ -1181,8 +1231,7 @@ pub const Service = struct {
         const display = &self.display;
         const source = &self.source;
         const allocator = self.allocator;
-        const catalog = &self.catalog;
-        const selected = &self.selected;
+        const fixed = self.fixed[0..self.fixed_count];
         const schedule = &self.schedule;
         const connection = display.connection.?;
         var interest = try connection.interest();
@@ -1196,16 +1245,16 @@ pub const Service = struct {
         interest.poll = descriptor[0];
         try connection.advance(interest);
         const now = source.now();
-        try display.syncOutputs(now);
+        try display.syncOutputs(now, fixed, self.catalog != null);
         if (self.request_deadline) |end| {
             if (now >= end or (self.direct and display.ready and display.count() == 0)) {
                 self.finishRequest(false);
             }
         }
         // A direct request may expedite recovery of a closed background role.
-        if (self.direct or schedule.due(now, display.allReady())) {
+        if (self.catalog != null and (self.direct or schedule.due(now, display.allReady()))) {
             if (display.allReady()) {
-                const success = rotate(display, source, allocator, catalog, selected, stop_fd) catch |err| switch (err) {
+                const success = rotate(display, source, allocator, &self.catalog.?, &self.selected.?, stop_fd) catch |err| switch (err) {
                     error.Stopped, error.Canceled, error.ConnectionClosed, error.WaylandDisplayLost => return err,
                     else => blk: {
                         if (connection.conn.failure() != null) return err;
@@ -1222,10 +1271,15 @@ pub const Service = struct {
             if (display.plan(false)) |pending| {
                 if (pending.count != 0) {
                     const result = result: {
-                        var image = wallpaper.decodeImage(source, allocator, selected) catch |err|
-                            break :result err;
-                        defer image.deinit();
-                        break :result display.publish(source, allocator, &image, pending, stop_fd);
+                        var decoded: ?wallpaper.Image = null;
+                        defer if (decoded) |*image| image.deinit();
+                        for (pending.targets, pending.fixed) |target, rule| {
+                            if (target == null or rule != null) continue;
+                            decoded = wallpaper.decodeImage(source, allocator, &self.selected.?) catch |err| break :result err;
+                            break;
+                        }
+                        const view = if (decoded) |*image| wallpaper.imageView(image) catch |err| break :result err else null;
+                        break :result display.publish(source, allocator, view, fixed, pending, stop_fd);
                     };
                     result catch |err| switch (err) {
                         error.Stopped, error.Canceled, error.ConnectionClosed, error.WaylandDisplayLost => return err,
@@ -1235,7 +1289,7 @@ pub const Service = struct {
                             self.retry_at = source.now() +| 1000;
                         },
                     };
-                    if (self.retry_at == null and schedule.deadline == null)
+                    if (self.catalog != null and self.retry_at == null and schedule.deadline == null)
                         try schedule.advance(source.now());
                 }
             } else |err| {
@@ -1257,7 +1311,7 @@ pub const Service = struct {
 pub fn run(init_process: std.process.Init, root_path: []const u8) !void {
     const stop = try Stop.open();
     defer stop.close();
-    var service = try Service.init(init_process, root_path);
+    var service = try Service.init(init_process, .{ .directory = root_path });
     defer service.deinit();
     const signature = try sessionIdentifier(init_process.environ_map.get("XDG_RUNTIME_DIR") orelse return error.RuntimeDirectoryMissing, init_process.environ_map.get("WAYLAND_DISPLAY") orelse return error.WaylandDisplayMissing);
     try service.source.openRotation(&signature);
@@ -1326,7 +1380,7 @@ fn rotate(display: *Display, source: *Source, allocator: std.mem.Allocator, cata
     var candidate = try wallpaper.choose(source, allocator, catalog);
     defer candidate.image.deinit();
     errdefer candidate.encoded.deinit(allocator);
-    try display.publish(source, allocator, &candidate.image, pending, stop_fd);
+    try display.publish(source, allocator, try wallpaper.imageView(&candidate.image), &.{}, pending, stop_fd);
     selected.deinit(allocator);
     selected.* = candidate.encoded;
     catalog.published = candidate.index;
@@ -1458,14 +1512,14 @@ test "all buffer preparation precedes every commit and failures discard only can
     plan.targets[5] = geometry;
     for (0..3) |failure| {
         var target: Target = .{ .fail_at = failure };
-        try std.testing.expectError(error.SurfaceBufferFailed, publishBuffers(usize, &target, &source, std.testing.allocator, image, plan, -1));
+        try std.testing.expectError(error.SurfaceBufferFailed, publishBuffers(usize, &target, &source, std.testing.allocator, image, &.{}, plan, -1));
         try std.testing.expectEqual(failure, target.created);
         try std.testing.expectEqual(failure, target.discarded);
         try std.testing.expectEqual(@as(usize, 0), target.committed);
         try std.testing.expect(!target.invalid);
         target = .{};
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = failure });
-        try std.testing.expectError(error.OutOfMemory, publishBuffers(usize, &target, &source, failing.allocator(), image, plan, -1));
+        try std.testing.expectError(error.OutOfMemory, publishBuffers(usize, &target, &source, failing.allocator(), image, &.{}, plan, -1));
         try std.testing.expectEqual(failure, target.discarded);
         try std.testing.expectEqual(@as(usize, 0), target.committed);
         try std.testing.expect(!target.invalid);
@@ -1485,7 +1539,7 @@ test "all buffer preparation precedes every commit and failures discard only can
         };
         try std.testing.expectError(
             error.Stopped,
-            publishBuffers(usize, &target, &source, std.testing.allocator, image, plan, fds[0]),
+            publishBuffers(usize, &target, &source, std.testing.allocator, image, &.{}, plan, fds[0]),
         );
         try std.testing.expectEqual(prepared, target.created);
         try std.testing.expectEqual(prepared, target.discarded);
@@ -1494,7 +1548,7 @@ test "all buffer preparation precedes every commit and failures discard only can
         for (target.retired[0..prepared]) |retired| try std.testing.expect(retired);
     }
     var success: Target = .{};
-    try publishBuffers(usize, &success, &source, std.testing.allocator, image, plan, -1);
+    try publishBuffers(usize, &success, &source, std.testing.allocator, image, &.{}, plan, -1);
     try std.testing.expectEqual(@as(usize, 3), success.committed);
     try std.testing.expectEqual(@as(usize, 0), success.discarded);
     try std.testing.expect(!success.invalid);

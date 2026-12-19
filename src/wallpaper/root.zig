@@ -222,10 +222,10 @@ fn loadImage(source: *ImageTranscript, allocator: std.mem.Allocator, path: []con
     return decodeImage(source, allocator, &encoded);
 }
 
-// Read once so the resident can survive changes to the image directory.
+/// Retains one validated file read so future publications need no file access.
 // zig-audit: acknowledge anytype
 // reason: Zig file I/O and strict image transcripts share exact open/read/close ownership.
-fn readEncodedImage(source: anytype, allocator: std.mem.Allocator, path: []const u8) !EncodedImage {
+pub fn readEncodedImage(source: anytype, allocator: std.mem.Allocator, path: []const u8) !EncodedImage {
     try validateImagePath(path);
     const format = imageFormat(path) orelse return error.ImageFormatUnsupported;
     try source.open(path);
@@ -263,8 +263,24 @@ fn imageFormat(path: []const u8) ?ImageFormat {
     return null;
 }
 
-/// Constructs one owned, centered cover buffer, leaving source pixels unchanged.
+/// How the selected image maps to the output extent.
+pub const Fit = enum { cover, stretch };
+
+/// Constructs one owned, centered cover buffer without changing its source.
 pub fn coverImage(
+    // zig-audit: acknowledge anytype
+    // reason: Share the renderer with the existing deterministic scale transcript.
+    source: anytype,
+    allocator: std.mem.Allocator,
+    image: render.PixelView,
+    width: u32,
+    height: u32,
+) !Cover {
+    return fitImage(source, allocator, image, width, height, .cover);
+}
+
+/// Scales a source crop or the complete image into an owned monitor buffer.
+pub fn fitImage(
     // zig-audit: acknowledge anytype
     // reason: Zig scaler and failure transcript share bounded allocation and crop policy.
     source: anytype,
@@ -272,10 +288,14 @@ pub fn coverImage(
     image: render.PixelView,
     width: u32,
     height: u32,
+    fit: Fit,
 ) !Cover {
     try validateView(image);
     const count = try surfacePixelCount(width, height);
-    const crop = cropForExtents(image.extent.width, image.extent.height, width, height);
+    const crop: Crop = switch (fit) {
+        .cover => cropForExtents(image.extent.width, image.extent.height, width, height),
+        .stretch => .{ .x = 0, .y = 0, .width = image.extent.width, .height = image.extent.height },
+    };
     const pixels = try allocator.alloc(u32, count);
     errdefer allocator.free(pixels);
     try source.scale(image, crop, width, height, pixels);

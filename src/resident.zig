@@ -5,7 +5,8 @@ const Control = @import("control.zig");
 const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
 const Notification = @import("notifications/root.zig").Service;
-const Wallpaper = @import("wallpaper/service.zig").Service;
+const wallpaper_service = @import("wallpaper/service.zig");
+const Wallpaper = wallpaper_service.Service;
 const Clipboard = @import("clipboard/watch.zig");
 const Watcher = @import("tray/watcher.zig").Watcher;
 const TrayFeed = @import("tray/feed.zig").Feed;
@@ -43,7 +44,7 @@ pub const Config = struct {
     notifications: bool = true,
     tray: bool = true,
     icon_theme: []const u8 = "hicolor",
-    wallpaper: ?[]const u8 = null,
+    wallpaper: ?wallpaper_service.Config = null,
     clipboard: ?Clipboard.Config = null,
     layer: ?Shell.Layer = null,
     layers: ?Lua.Callback = null,
@@ -116,7 +117,7 @@ fn readProfile(io: std.Io, allocator: std.mem.Allocator, vm: *Shell.Runtime, pat
     const bytes = try config_file.read(io, path, &storage);
     if (std.mem.endsWith(u8, path, ".lua")) return parseLuaConfig(allocator, vm, bytes);
     const raw = try std.json.parseFromSliceLeaky(LegacyConfig, allocator, bytes, .{ .allocate = .alloc_always });
-    return .{ .shell = raw.shell, .picker = raw.picker, .notifications = raw.notifications, .tray = raw.tray, .wallpaper = raw.wallpaper, .clipboard = raw.clipboard };
+    return .{ .shell = raw.shell, .picker = raw.picker, .notifications = raw.notifications, .tray = raw.tray, .wallpaper = if (raw.wallpaper) |directory| .{ .directory = try wallpaperPath(allocator, directory) } else null, .clipboard = raw.clipboard };
 }
 
 // The resident owns the VM; profiles without a view only use it at startup.
@@ -137,9 +138,7 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             if (!IconSource.validName(name)) return error.IconThemeInvalid;
             config.icon_theme = try allocator.dupe(u8, name);
         } else if (std.mem.eql(u8, key, "wallpaper")) {
-            const path = entry.value.string() orelse return error.ExpectedString;
-            if (std.mem.indexOfScalar(u8, path, 0) != null) return error.WallpaperRootInvalid;
-            config.wallpaper = try allocator.dupe(u8, path);
+            config.wallpaper = try parseWallpaperConfig(allocator, entry.value);
         } else if (std.mem.eql(u8, key, "clipboard")) {
             config.clipboard = try parseClipboardConfig(allocator, entry.value);
         } else if (std.mem.eql(u8, key, "layer")) {
@@ -149,6 +148,53 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
         } else return error.UnknownField;
     }
     if (config.layer != null and config.layers != null) return error.ConflictingLayerConfig;
+    return config;
+}
+
+fn wallpaperPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (!std.fs.path.isAbsolute(path) or path.len > 4095 or
+        std.mem.indexOfScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path))
+        return error.WallpaperPathInvalid;
+    return allocator.dupe(u8, path);
+}
+
+fn parseWallpaperConfig(allocator: std.mem.Allocator, value: Lua.Value) !wallpaper_service.Config {
+    if (value.string()) |directory| return .{ .directory = try wallpaperPath(allocator, directory) };
+    var fields = try value.table();
+    defer fields.deinit();
+    var config: wallpaper_service.Config = .{};
+    while (fields.next()) |field| {
+        const key = field.key.string() orelse return error.ExpectedConfigKey;
+        if (std.mem.eql(u8, key, "directory")) {
+            config.directory = try wallpaperPath(allocator, field.value.string() orelse return error.ExpectedString);
+        } else if (std.mem.eql(u8, key, "outputs")) {
+            var outputs = try field.value.table();
+            defer outputs.deinit();
+            var rules: std.ArrayList(wallpaper_service.OutputConfig) = .empty;
+            while (outputs.next()) |entry| {
+                const name = entry.key.string() orelse return error.ExpectedConfigKey;
+                if (name.len == 0 or name.len > 96 or std.mem.indexOfScalar(u8, name, 0) != null or
+                    !std.unicode.utf8ValidateSlice(name)) return error.WallpaperOutputInvalid;
+                if (rules.items.len == @import("wallpaper/root.zig").monitor_capacity) return error.WallpaperOutputsTooMany;
+                var options = try entry.value.table();
+                defer options.deinit();
+                var image: ?[]const u8 = null;
+                var fit: @FieldType(wallpaper_service.OutputConfig, "fit") = .cover;
+                while (options.next()) |option| {
+                    const option_key = option.key.string() orelse return error.ExpectedConfigKey;
+                    if (std.mem.eql(u8, option_key, "image")) {
+                        image = try wallpaperPath(allocator, option.value.string() orelse return error.ExpectedString);
+                    } else if (std.mem.eql(u8, option_key, "fit")) {
+                        const mode = option.value.string() orelse return error.ExpectedString;
+                        fit = std.meta.stringToEnum(@TypeOf(fit), mode) orelse return error.WallpaperFitInvalid;
+                    } else return error.UnknownField;
+                }
+                try rules.append(allocator, .{ .name = try allocator.dupe(u8, name), .image = image orelse return error.MissingField, .fit = fit });
+            }
+            config.outputs = try rules.toOwnedSlice(allocator);
+        } else return error.UnknownField;
+    }
+    if (config.directory == null and config.outputs.len == 0) return error.WallpaperConfigEmpty;
     return config;
 }
 
@@ -193,7 +239,6 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     defer vm.deinit();
     const config = try readConfig(init, arena.allocator(), &vm, path);
     if (config.shell != null) std.log.warn("shell configuration is inactive in this service-only build", .{});
-    if (config.wallpaper) |root| if (!std.fs.path.isAbsolute(root)) return error.WallpaperRootInvalid;
     if (config.clipboard) |capture| {
         try capture.validate();
         // An inherited single connection cannot be consumed by two owners.
@@ -209,7 +254,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         service.flush() catch |err| std.log.err("notification final flush failed: {s}", .{@errorName(err)});
         service.deinit();
     };
-    var wallpaper: ?Wallpaper = if (config.wallpaper) |root| try Wallpaper.init(init, root) else null;
+    var wallpaper: ?Wallpaper = if (config.wallpaper) |policy| try Wallpaper.init(init, policy) else null;
     defer if (wallpaper) |*service| service.deinit();
     if (wallpaper) |*service| try service.reserveStandalone(&identity);
     var tray: ?Watcher = if (config.tray) .{} else null;
@@ -587,11 +632,34 @@ test "resident Lua config copies its service policy out of Lua" {
         \\}
     );
     try t.expect(!value.notifications and value.tray);
-    try t.expectEqualStrings("/fixture/images", value.wallpaper.?);
+    try t.expectEqualStrings("/fixture/images", value.wallpaper.?.directory.?);
     try t.expectEqualStrings("/fixture/history", value.clipboard.?.directory);
     try t.expectEqual(7, value.clipboard.?.limits.days);
     try t.expectEqual(12, value.clipboard.?.limits.entries);
     try t.expectEqual(128 * 1024 * 1024, value.clipboard.?.limits.copy_bytes);
+}
+
+test "Lua wallpaper admits exact output names and strict fit rules" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(a, &vm,
+        \\local image = "/fixture/wide.png"
+        \\return { wallpaper = { outputs = { ["DP-1"] = { image = image, fit = "stretch" } } } }
+    );
+    const policy = config.wallpaper.?;
+    try t.expect(policy.directory == null);
+    try t.expectEqual(1, policy.outputs.len);
+    try t.expectEqualStrings("DP-1", policy.outputs[0].name);
+    try t.expectEqualStrings("/fixture/wide.png", policy.outputs[0].image);
+    try t.expectEqual(.stretch, policy.outputs[0].fit);
+    try t.expectError(error.WallpaperConfigEmpty, parseLuaConfig(a, &vm, "return {wallpaper = {outputs = {}}}"));
+    try t.expectError(error.WallpaperPathInvalid, parseLuaConfig(a, &vm, "return {wallpaper = {outputs = {panel = {image = 'relative.png'}}}}"));
+    try t.expectError(error.WallpaperFitInvalid, parseLuaConfig(a, &vm, "return {wallpaper = {outputs = {panel = {image = '/image.png', fit = 'typo'}}}}"));
 }
 
 test "resident Lua refuses unknown keys, wrong types and unbounded scripts" {
