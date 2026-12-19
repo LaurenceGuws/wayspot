@@ -137,7 +137,16 @@ the selected row gets a longer multiline preview. Click a row or use **Copy**
 without adding a duplicate or renewing its retention age. Use **Pin / Unpin** (P)
 or **Remove** (Delete) on the selected entry. These change only history, not
 the live clipboard. Pinning sorts an entry first and favors it under capacity
-limits; it does not bypass the age limit. Search and image previews are not enabled.
+limits; it does not bypass the age limit.
+
+**Edit** (E) opens the exact retained UTF-8 text up to 4 KiB, not the
+shortened preview. **Save as new** (Ctrl+S) adds a separate history entry;
+it never replaces the original or copies the draft to the live clipboard.
+An unchanged draft adds nothing. A full history refuses the save instead
+of evicting another entry. **Cancel** (Esc) discards only the draft. Use
+arrows, Home/End, or Ctrl+Home/End to navigate; Tab and Enter edit the
+text. Existing tabs and line endings remain intact. Image, binary-control
+and oversized entries aren’t editable. Search and image previews are not enabled.
 
 ## Canaries exercise capabilities, not built-in views
 

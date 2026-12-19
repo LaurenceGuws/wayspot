@@ -7,6 +7,7 @@ const Stop = @import("../stop.zig");
 const History = @import("history.zig");
 const Control = @import("../control.zig");
 const Restore = @import("restore.zig");
+const Draft = @import("draft.zig");
 const Edit = @import("edit.zig");
 const List = @import("list.zig");
 const Preview = @import("preview.zig");
@@ -304,7 +305,7 @@ fn dispatch(self: *Self, conn: *Clipboard) !bool {
 }
 
 fn command(self: *Self, directory: i32) !void {
-    var request: [32]u8 = undefined;
+    var request: [Draft.request_capacity]u8 = undefined;
     const now = self.tick();
     if (try self.control.advancePacket(now, &request)) |packet| {
         if (self.initial_selection or self.transfer != null or self.staging != null) return self.control.reject(error.ClipboardBusy);
@@ -316,6 +317,14 @@ fn command(self: *Self, directory: i32) !void {
         if (Edit.kindOf(packet[0])) |kind| {
             var buffer: [List.receipt_capacity]u8 = undefined;
             const receipt = Edit.apply(self.history, kind, packet, std.Io.Clock.real.now(self.io).toSeconds(), &buffer) catch |err| return self.control.reject(err);
+            return self.control.reply(receipt);
+        }
+        if (packet[0] == Draft.read_tag or packet[0] == Draft.save_tag) {
+            var buffer: [Draft.receipt_capacity]u8 = undefined;
+            defer std.crypto.secureZero(u8, &buffer);
+            defer std.crypto.secureZero(u8, &request);
+            const wall = std.Io.Clock.real.now(self.io).toSeconds();
+            const receipt = (if (packet[0] == Draft.read_tag) Draft.read(self.history, packet, wall, &buffer) else Draft.save(self.history, packet, wall, &buffer)) catch |err| return self.control.reject(err);
             return self.control.reply(receipt);
         }
         if (packet[0] == Preview.operation) {

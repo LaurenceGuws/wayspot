@@ -65,6 +65,13 @@ local modules = {
             if extent.clipboard_preview_text == nil then return nil, "unavailable" end
             return extent.clipboard_preview_text, extent.clipboard_preview_truncated and "truncated" or "ready"
         end,
+        draft = function()
+            assert(extent and extent.transient, "clipboard.draft() requires an open transient surface")
+            return extent.clipboard_draft, extent.clipboard_draft_notice
+        end,
+        edit = function(entry) return clipboard_action("clipboard_edit", entry) end,
+        save_as_new = function() return clipboard_action("clipboard_save", { handle = 0 }) end,
+        cancel_edit = function() return clipboard_action("clipboard_cancel", { handle = 0 }) end,
         restore = function(entry) return clipboard_action("clipboard_restore", entry) end,
         pin = function(entry) return clipboard_action("clipboard_pin", entry) end,
         unpin = function(entry) return clipboard_action("clipboard_unpin", entry) end,
@@ -260,7 +267,8 @@ local function action_available(action)
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
     if action.kind == "clipboard_restore" or action.kind == "clipboard_pin"
-       or action.kind == "clipboard_unpin" or action.kind == "clipboard_remove" then return clipboard_allowed end
+       or action.kind == "clipboard_unpin" or action.kind == "clipboard_remove" or action.kind == "clipboard_edit"
+       or action.kind == "clipboard_save" or action.kind == "clipboard_cancel" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
     if action.kind == "surface_toggle" then return surface_allowed end

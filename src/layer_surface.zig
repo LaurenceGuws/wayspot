@@ -7,6 +7,8 @@ const ui = @import("wattle_ui");
 const grapheme = @import("wattle_unicode");
 const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
 const Control = @import("control.zig");
+const Draft = @import("clipboard/draft.zig");
+const ClipboardEditor = @import("clipboard/editor.zig");
 const Edit = @import("clipboard/edit.zig");
 const History = @import("clipboard/history.zig");
 const ClipboardList = @import("clipboard/list.zig");
@@ -97,7 +99,9 @@ const Panel = struct {
         requested: bool = false,
         preview: ?Preview.Result = null,
         preferred: usize = 0,
-        after_preview: ?union(enum) { restore: [32]u8, edit: ClipboardEdit } = null,
+        after_preview: ?union(enum) { restore: [32]u8, edit: ClipboardEdit, draft: History.Key } = null,
+        draft: ?*ClipboardEditor = null,
+        draft_notice: ?Shell.ClipboardView.DraftNotice = null,
     } = null,
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
@@ -117,6 +121,10 @@ const Panel = struct {
         const snapshot = if (panel.snapshot) |*value| value else null;
         for (0..2) |_| {
             const focused = panel.keyboard == .focused;
+            const draft_view = if (panel.clipboard) |clip|
+                if (clip.draft) |draft| draft.view(extent.width, extent.height) else null
+            else
+                null;
             const frame = Shell.render(vm, panel.config, .{
                 .width = extent.width,
                 .height = extent.height,
@@ -142,6 +150,8 @@ const Panel = struct {
                     .entries = clip.page.slice(),
                     .preferred = clip.preferred,
                     .preview = if (clip.preview) |*preview| preview else null,
+                    .draft = if (draft_view) |*draft| draft else null,
+                    .draft_notice = clip.draft_notice,
                 } else null,
             }) catch |err| {
                 std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
@@ -207,7 +217,18 @@ const Panel = struct {
         }
     }
 
+    fn clearDraft(panel: *Panel) void {
+        const clip = if (panel.clipboard) |*state| state else return;
+        if (clip.draft) |draft| {
+            std.crypto.secureZero(u8, &draft.buffer);
+            panel.allocator.destroy(draft);
+            clip.draft = null;
+        }
+        clip.draft_notice = null;
+    }
+
     fn close(panel: *Panel) void {
+        panel.clearDraft();
         panel.surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
         panel.resetPainters();
     }
@@ -717,7 +738,8 @@ fn refreshTransient(self: *Self, panel: *Panel) void {
 }
 
 const ClipboardEdit = struct { kind: Edit.Kind, key: History.Key, index: usize };
-const ClipboardRequest = union(enum) { list, preview: u64, restore, edit: ClipboardEdit };
+const ClipboardRequest = union(enum) { list, preview: u64, restore, edit: ClipboardEdit, draft_read: History.Key, draft_save: History.Key };
+const draft_idle_ms = 300_000;
 
 fn closeClipboardRequest(self: *Self) void {
     if (self.clipboard_fd >= 0) Restore.closeFd(self.clipboard_fd);
@@ -783,16 +805,93 @@ fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at:
 }
 
 fn clipboardReady(status: Shell.ClipboardView.Status) bool {
-    return status == .ready or status == .refused or status == .edit_refused;
+    return switch (status) {
+        .ready, .refused, .edit_refused, .draft_saved, .draft_unchanged, .draft_unavailable => true,
+        else => false,
+    };
 }
 
 fn clipboardBusy(panel: *const Panel) bool {
     const clip = if (panel.clipboard) |*value| value else return false;
-    return clip.status == .restoring or clip.status == .updating;
+    return switch (clip.status) {
+        .restoring, .updating, .draft_loading, .draft_saving => true,
+        else => false,
+    };
 }
 
 fn beginClipboardEdit(self: *Self, edit: ClipboardEdit, now: u64) bool {
     return self.beginClipboardRequest(.{ .edit = edit }, &Edit.packet(edit.kind, edit.key), now + 2000);
+}
+
+fn beginDraftRead(self: *Self, key: History.Key, now: u64) bool {
+    return self.beginClipboardRequest(.{ .draft_read = key }, &Draft.request(Draft.read_tag, key), now + 2000);
+}
+
+fn saveDraft(self: *Self, view: *Panel, now: u64) void {
+    const clip = if (view.clipboard) |*state| state else return;
+    const draft = clip.draft orelse return;
+    if (clip.status != .draft_ready or self.clipboard_fd >= 0) return;
+    if (draft.len == 0) {
+        clip.draft_notice = .empty;
+    } else {
+        var packet: [Draft.request_capacity]u8 = undefined;
+        const header = Draft.request(Draft.save_tag, draft.key);
+        packet[0..header.len].* = header;
+        @memcpy(packet[header.len..][0..draft.len], draft.slice());
+        defer std.crypto.secureZero(u8, &packet);
+        if (self.beginClipboardRequest(.{ .draft_save = draft.key }, packet[0 .. header.len + draft.len], now + 2000)) {
+            clip.draft_notice = null;
+            clip.status = .draft_saving;
+        } else clip.draft_notice = .refused;
+    }
+    self.refreshTransient(view);
+}
+
+fn cancelDraft(self: *Self, view: *Panel, owner: *Panel, now: u64) void {
+    const clip = if (view.clipboard) |*state| state else return;
+    if (clip.draft == null or clipboardBusy(view)) return;
+    const reload = clip.status == .draft_unconfirmed;
+    view.clearDraft();
+    clip.status = .ready;
+    // If a save may have committed, reload on this same lease instead of
+    // offering a retry or showing a page whose ordering is no longer known.
+    if (reload) {
+        clip.preview = null;
+        clip.requested = false;
+        clip.base = self.clipboard_base;
+        self.clipboard_base += ClipboardList.capacity;
+        clip.page = .{};
+        clip.preferred = 0;
+        clip.status = .loading;
+        self.requestClipboardList(view, now);
+    }
+    owner.keyboard_deadline = now + 15_000;
+    self.refreshTransient(view);
+}
+
+fn draftKey(self: *Self, view: *Panel, panel: *Panel, key: Shell.Key, now: u64) void {
+    const clip = if (view.clipboard) |*state| state else return;
+    const draft = clip.draft orelse return;
+    if (!view.painted.contains(.{ .clipboard_cancel = 0 })) return;
+    panel.keyboard_deadline = now + draft_idle_ms;
+    if (key.alt or key.logo) return;
+    if (same(key.name, "Escape") and !key.pressed) {
+        self.cancelDraft(view, panel, now);
+        return;
+    }
+    if (clip.status != .draft_ready) return;
+    if (key.control and (same(key.name, "s") or same(key.name, "S"))) {
+        if (!key.pressed and view.painted.contains(.{ .clipboard_save = 0 })) self.saveDraft(view, now);
+        return;
+    }
+    if (!key.pressed) return;
+    if (draft.input(key.name, key.text, key.control)) |changed| {
+        if (!changed) return;
+        clip.draft_notice = null;
+    } else |err| {
+        clip.draft_notice = if (err == error.TextLimit) .limit else .refused;
+    }
+    self.refreshTransient(view);
 }
 
 // Called only for exact actions in the current painted transient. A history
@@ -801,6 +900,30 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
     const kind: Edit.Kind, const handle = switch (action) {
         .clipboard_restore => |id| {
             self.restoreClipboard(view, owner, id, at, now);
+            return true;
+        },
+        .clipboard_edit => |id| {
+            const clip = if (view.clipboard) |*state| state else return true;
+            if (!clipboardReady(clip.status) or id < clip.base or id - clip.base >= clip.page.len) return true;
+            const entry = clip.page.items[id - clip.base];
+            if (entry.image or entry.bytes > Draft.capacity) return true;
+            if (self.clipboard_request) |request| {
+                if (request != .preview) return true;
+                clip.after_preview = .{ .draft = entry.key };
+                clip.status = .draft_loading;
+            } else {
+                clip.status = if (self.beginDraftRead(entry.key, now)) .draft_loading else .draft_unavailable;
+            }
+            owner.keyboard_deadline = now + draft_idle_ms;
+            self.refreshTransient(view);
+            return true;
+        },
+        .clipboard_save => {
+            self.saveDraft(view, now);
+            return true;
+        },
+        .clipboard_cancel => {
+            self.cancelDraft(view, owner, now);
             return true;
         },
         .clipboard_pin => |id| .{ .pin, id },
@@ -828,7 +951,9 @@ fn activateClipboard(self: *Self, view: *Panel, owner: *Panel, action: Shell.Act
 
 /// Read the serialized watcher receipt before relinquishing its request.
 pub fn receiveClipboard(self: *Self, io: std.Io, now: u64) !void {
-    var bytes: [@max(128, ClipboardList.receipt_capacity, Preview.receipt_capacity)]u8 = undefined;
+    var bytes: [Draft.receipt_capacity]u8 = undefined;
+    const wipe = if (self.clipboard_request) |request| request == .draft_read or request == .draft_save else false;
+    defer if (wipe) std.crypto.secureZero(u8, &bytes);
     const result = Control.receive(self.clipboard_fd, &bytes) catch &.{};
     const packet = result orelse return;
     try self.finishClipboard(packet, std.Io.Clock.real.now(io).toSeconds(), now);
@@ -872,6 +997,47 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
         } else |_| {
             clip.status = .edit_refused;
         },
+        .draft_read => |key| {
+            clip.status = .draft_unavailable;
+            live.keyboard.keyboard_deadline = now + 15_000;
+            if (packet.len > 1 and packet[0] == Draft.read_tag) initialized: {
+                const draft = live.view.allocator.create(ClipboardEditor) catch break :initialized;
+                draft.init(key, packet[1..]) catch {
+                    live.view.allocator.destroy(draft);
+                    break :initialized;
+                };
+                clip.draft = draft;
+                clip.status = .draft_ready;
+                live.keyboard.keyboard_deadline = now + draft_idle_ms;
+            }
+        },
+        .draft_save => |key| {
+            // A lost receipt may mean the commit succeeded. Keep the draft
+            // visible, but require a fresh page before another save.
+            clip.status = .draft_unconfirmed;
+            if (packet.len > 9 and packet[0] == Draft.save_tag) saved: {
+                const page = ClipboardList.decode(packet[9..]) catch break :saved;
+                const id = std.mem.readInt(i64, packet[1..9], .little);
+                if (id <= 0) break :saved;
+                live.view.clearDraft();
+                clip.page = page;
+                clip.time_seconds = wall_time;
+                clip.status = if (id == key.id) .draft_unchanged else .draft_saved;
+                clip.base = self.clipboard_base;
+                self.clipboard_base += ClipboardList.capacity;
+                clip.preview = null;
+                clip.preferred = 0;
+                for (page.slice(), 0..) |entry, index| {
+                    if (entry.key.id != id) continue;
+                    clip.preferred = index;
+                    break;
+                }
+                live.keyboard.keyboard_deadline = now + 15_000;
+            } else if (std.mem.startsWith(u8, packet, "error:") and !same(packet, "error:ControlTimedOut\n")) {
+                clip.status = .draft_ready;
+                clip.draft_notice = if (same(packet, "error:ClipboardDraftNoRoom\n")) .full else if (same(packet, "error:ClipboardEntryChanged\n")) .changed else .refused;
+            }
+        },
         .preview => |handle| {
             if (live.view.desired_preview == handle) {
                 clip.preview = .{ .handle = handle, .text = Preview.decode(packet) catch null };
@@ -882,6 +1048,11 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
                     .restore => |restore| {
                         if (self.beginClipboardRequest(.restore, &restore, now + 30_000)) return;
                         clip.status = .refused;
+                        live.keyboard.keyboard_deadline = now + 15_000;
+                    },
+                    .draft => |key| {
+                        if (self.beginDraftRead(key, now)) return;
+                        clip.status = .draft_unavailable;
                         live.keyboard.keyboard_deadline = now + 15_000;
                     },
                     .edit => |edit| {
@@ -1077,7 +1248,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
         },
-        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove => {}, // Surface actions are handled by their parent.
+        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -1322,14 +1493,28 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 if (panel.standalone) return;
             },
             .key => |key| {
-                if (panel.keyboard != .focused or key.repeated) continue;
+                if (panel.keyboard != .focused) continue;
                 const view = self.popupPanel(panel) orelse panel;
                 if (clipboardBusy(view)) continue;
                 const input = if (key.pressed and (panel.keyboard_mode != null or view != panel or panel.standalone)) key.utf8() else "";
                 // A popup may recognize a modifier chord on press, but decide
                 // to release its lease only after the chord's key has gone up.
                 const shortcut_press = key.pressed and (view != panel or panel.standalone) and key.modifiers.logo;
-                if ((key.pressed or key.compose_consumed) and input.len == 0 and !shortcut_press) continue;
+                if (view.clipboard) |clip| if (clip.draft != null) {
+                    if (key.compose_consumed and input.len == 0) continue;
+                    var key_name: [64]u8 = undefined;
+                    self.draftKey(view, panel, .{
+                        .name = @TypeOf(self.display.input).keyName(key.symbol, &key_name) orelse "",
+                        .text = input,
+                        .pressed = key.pressed,
+                        .shift = key.modifiers.shift,
+                        .control = key.modifiers.control,
+                        .alt = key.modifiers.alt,
+                        .logo = key.modifiers.logo,
+                    }, now);
+                    continue;
+                };
+                if (key.repeated or ((key.pressed or key.compose_consumed) and input.len == 0 and !shortcut_press)) continue;
                 const handler = view.config.on_key orelse continue;
                 var storage: [64]u8 = undefined;
                 const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse if (input.len != 0) "" else continue;

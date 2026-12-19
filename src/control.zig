@@ -178,7 +178,7 @@ pub fn advance(self: *Self, now: u64) !?Command {
 }
 
 /// Share peer authentication and deadlines with the separate watcher endpoint.
-pub fn advancePacket(self: *Self, now: u64, bytes: *[32]u8) !?[]const u8 {
+pub fn advancePacket(self: *Self, now: u64, bytes: []u8) !?[]const u8 {
     std.debug.assert(self.listener >= 0);
     std.debug.assert((self.client >= 0) == (self.deadline != null));
     if (self.pending) std.debug.assert(self.client >= 0);
@@ -213,7 +213,7 @@ pub fn advancePacket(self: *Self, now: u64, bytes: *[32]u8) !?[]const u8 {
     if (self.client < 0) return null;
     const n = linux.recvfrom(
         self.client,
-        bytes,
+        bytes.ptr,
         bytes.len,
         linux.MSG.DONTWAIT | linux.MSG.TRUNC,
         null,

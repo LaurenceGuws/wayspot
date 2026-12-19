@@ -8,6 +8,7 @@ pub fn build(b: *Build) void {
         .optimize = optimize,
         .packages = @as([]const []const u8, &.{ "ui", "image", "window" }),
         .@"window-backends" = .wattle,
+        .@"ui-grapheme-editor" = true,
     });
     const clipboard = wattle.module("wattle_data_control");
     const wallpaper_window = wattle.module("wattle_window_cpu");
@@ -99,6 +100,7 @@ fn addDependencies(
         root.addImport("wattle_panel_window", wattle.module("wattle_window"));
         root.addImport("wattle_ui", wattle.module("wattle_ui"));
         root.addImport("wattle_unicode", wattle.module("wattle_unicode"));
+        root.addImport("wattle_ui_grapheme_editor", wattle.module("wattle_ui_grapheme_editor"));
         root.addAnonymousImport("JetBrainsMonoNL-Regular.ttf", .{ .root_source_file = b.path("assets/fonts/JetBrainsMonoNL-Regular.ttf") });
         root.addImport("wattle_render", wattle.module("wattle_render"));
         root.addImport("wattle_image", wattle.module("wattle_image"));

@@ -6,6 +6,8 @@ const Snowman = @import("snowman.zig");
 const Tray = @import("tray/host.zig");
 const TrayFeed = @import("tray/feed.zig").Feed;
 const ClipboardList = @import("clipboard/list.zig");
+const ClipboardDraft = @import("clipboard/draft.zig");
+const ClipboardEditor = @import("clipboard/editor.zig");
 const Preview = @import("clipboard/preview.zig");
 const Notice = @import("notifications/history.zig").Presentation;
 
@@ -192,6 +194,9 @@ pub const Action = union(enum) {
     clipboard_pin: u64,
     clipboard_unpin: u64,
     clipboard_remove: u64,
+    clipboard_edit: u64,
+    clipboard_save: u64,
+    clipboard_cancel: u64,
 };
 
 /// The shell's two font roles. Renderers own their actual painter instances.
@@ -508,13 +513,32 @@ pub const ViewState = struct {
 /// Borrow clipboard rows and at most one selected multiline preview for this view.
 pub const ClipboardView = struct {
     /// Presentation state of the one live watcher request.
-    pub const Status = enum { loading, ready, restoring, refused, unavailable, updating, edit_refused };
+    pub const Status = enum {
+        loading,
+        ready,
+        restoring,
+        refused,
+        unavailable,
+        updating,
+        edit_refused,
+        draft_loading,
+        draft_ready,
+        draft_saving,
+        draft_unconfirmed,
+        draft_unavailable,
+        draft_saved,
+        draft_unchanged,
+    };
+    /// A recoverable draft refusal, independent of the stored text.
+    pub const DraftNotice = enum { limit, empty, full, changed, refused };
     status: Status,
     base: u64,
     time_seconds: i64,
     entries: []const ClipboardList.Entry,
     preferred: usize = 0,
     preview: ?*const Preview.Result = null,
+    draft: ?*const ClipboardEditor.View = null,
+    draft_notice: ?DraftNotice = null,
 };
 
 /// Render from the current Wayland and resident-owned facts.
@@ -548,13 +572,23 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try out.print(",clipboard_status='{s}',clipboard_preferred={d},clipboard_entries={{", .{ @tagName(clip.status), clip.preferred + 1 });
         for (clip.entries, 0..) |*entry, index| {
             try out.print(
-                "{{handle={d},age={d},bytes={d},image={},pinned={},excerpt=",
-                .{ clip.base + index, @max(0, clip.time_seconds -| entry.created), entry.bytes, entry.image, entry.key.pinned },
+                "{{handle={d},age={d},bytes={d},image={},pinned={},editable={},excerpt=",
+                .{ clip.base + index, @max(0, clip.time_seconds -| entry.created), entry.bytes, entry.image, entry.key.pinned, !entry.image and entry.bytes <= ClipboardDraft.capacity },
             );
             try literal(&out, entry.excerpt());
             try out.writeAll("},");
         }
         try out.writeByte('}');
+        if (clip.draft_notice) |notice| try out.print(",clipboard_draft_notice='{s}'", .{@tagName(notice)});
+        if (clip.draft) |draft| {
+            try out.print(",clipboard_draft={{empty={},lines={{", .{draft.empty});
+            for (draft.lines[0..draft.len]) |*row| {
+                try out.print("{{number={d},active={},text=", .{ row.number, row.active });
+                try literal(&out, row.slice());
+                try out.writeAll("},");
+            }
+            try out.writeAll("}}");
+        }
         if (clip.preview) |preview| {
             try out.print(",clipboard_preview_handle={d}", .{preview.handle});
             if (preview.text) |*text| {
@@ -717,7 +751,7 @@ fn appId(value: Lua.Value) !AppId {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, notification_dismiss, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -777,5 +811,8 @@ fn action(value: Lua.Value) !Action {
         .clipboard_pin => .{ .clipboard_pin = target },
         .clipboard_unpin => .{ .clipboard_unpin = target },
         .clipboard_remove => .{ .clipboard_remove = target },
+        .clipboard_edit => .{ .clipboard_edit = target },
+        .clipboard_save => .{ .clipboard_save = target },
+        .clipboard_cancel => .{ .clipboard_cancel = target },
     };
 }

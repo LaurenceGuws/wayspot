@@ -60,23 +60,71 @@ local function pin_action(entry)
 end
 
 local function history_actions(entry, width)
-    local hints = width >= 264
+    local hints = not entry.editable and width >= 264
     local pin = entry.pinned and "Unpin" or "Pin"
-    return layout.row {
-        width = width, height = 36, gap = space.gap,
-        children = {
-            button.new {
-                grow = 1, style = style.copy,
-                text = hints and "Copy  [Enter]" or "Copy", action = clipboard.restore(entry),
-            },
-            button.new {
-                grow = 1, style = style.button,
-                text = hints and pin .. "  [P]" or pin, action = pin_action(entry),
-            },
-            button.new {
-                grow = 1, style = style.warning_button, text = hints and "Remove  [Del]" or width >= 188 and "Remove" or "Del",
-                action = clipboard.remove(entry),
-            },
+    local actions = {
+        button.new {
+            grow = 1, style = style.copy,
+            text = hints and "Copy  [Enter]" or "Copy", action = clipboard.restore(entry),
+        },
+        button.new {
+            grow = 1, style = style.button,
+            text = hints and pin .. "  [P]" or pin, action = pin_action(entry),
+        },
+        button.new {
+            grow = 1, style = style.warning_button,
+            text = hints and "Remove  [Del]" or width >= 188 and "Remove" or "Del",
+            action = clipboard.remove(entry),
+        },
+    }
+    if entry.editable then
+        actions[#actions + 1] = button.new {
+            grow = 1, style = style.button,
+            text = width >= 340 and "Edit  [E]" or "Edit", action = clipboard.edit(entry),
+        }
+    end
+    return layout.row { width = width, height = 36, gap = space.gap, children = actions }
+end
+
+local function draft_pane(width, height, status)
+    local draft, notice = clipboard.draft()
+    local message = ({
+        limit = "Text limit: 4 KiB", empty = "Start typing before saving",
+        full = "History is full · draft kept", changed = "Original changed · draft kept",
+        refused = "Save refused · draft kept",
+    })[notice] or ({
+        draft_loading = "Opening original text…",
+        draft_saving = "Saving a new history entry…",
+        draft_unconfirmed = "Save not confirmed · Cancel to check history",
+    })[status] or "Edit clipboard text"
+    local rows = {}
+    if draft then
+        for _, line in ipairs(draft.lines) do
+            rows[#rows + 1] = layout.row {
+                height = 21, gap = space.gap, fill = line.active and palette.selected or nil,
+                children = {
+                    text.new { width = 32, style = style.gutter, text = tostring(line.number) },
+                    text.new { style = style.code_line, text = line.text, overflow = "ellipsis" },
+                },
+            }
+        end
+    end
+    local footer = {}
+    if draft and status ~= "draft_saving" then
+        footer[1] = button.new {
+            width = 156, style = style.button, text = "Cancel  [Esc]", action = clipboard.cancel_edit(),
+        }
+        if status == "draft_ready" then
+            footer[2] = button.new {
+                grow = 1, style = style.copy, text = "Save as new  [Ctrl+S]", action = clipboard.save_as_new(),
+            }
+        end
+    end
+    return layout.column {
+        width = width, height = height, style = style.surface, gap = space.gap, children = {
+            text.new { height = title_height, style = style.title, text = message, overflow = "ellipsis" },
+            layout.column { grow = 1, style = style.code, children = rows },
+            layout.row { height = 36, gap = space.gap, children = footer },
         },
     }
 end
@@ -147,6 +195,9 @@ return function()
                 capacity = 0
                 return text.new { fill = palette.surface, text = "Clipboard needs more room" }
             end
+            if status == "draft_loading" or status == "draft_ready" or status == "draft_saving" or status == "draft_unconfirmed" then
+                return draft_pane(width, height, status)
+            end
             local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
             local header = ({
                 loading = "Loading clipboard history…",
@@ -155,6 +206,10 @@ return function()
                 refused = "Restore refused · Esc to reopen",
                 updating = "Updating history…",
                 edit_refused = "Change not confirmed · reopen",
+                draft_saved = "Saved as new · clipboard unchanged",
+                draft_unchanged = "No changes to save",
+                draft_unavailable = "This copy cannot be edited",
+
             })[status]
             if #entries == 0 and not header then header = "Clipboard history is empty" end
             local refused = status == "edit_refused" or status == "refused"
@@ -168,6 +223,7 @@ return function()
             -- Fit a window around the chosen entry; geometry never picks a new clip.
             local first = math.max(1, selected - capacity + 1)
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
+                or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"
             for i = first, first + capacity - 1 do
                 rows[#rows + 1] = history_row(entries[i], i == selected, interactive)
             end
@@ -199,6 +255,8 @@ return function()
                 return pin_action(entries[selected])
             elseif key.name == "Delete" then
                 return clipboard.remove(entries[selected])
+            elseif (key.name == "e" or key.name == "E") and entries[selected].editable then
+                return clipboard.edit(entries[selected])
             end
         end,
     }
