@@ -35,6 +35,7 @@ const PollSet = std.enums.EnumArray(enum {
     layer_desktop,
     layer_focus,
     layer_clipboard,
+    search_paste,
 }, posix.pollfd);
 
 /// Independently enabled capabilities for one session-owned resident.
@@ -492,6 +493,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
             .layer_focus = pollFd(if (layer) |panel| panel.receipt else -1),
             .layer_clipboard = pollFd(if (layer) |panel| panel.clipboard_fd else -1),
+            .search_paste = pollFd(if (layer) |panel| panel.searchPasteFd() else -1),
         });
         if ((try pollTurn(init.io, &fds.values, timeout)) == null) continue;
         if (fds.get(.stop).revents != 0) {

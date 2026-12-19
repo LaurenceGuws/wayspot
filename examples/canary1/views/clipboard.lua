@@ -1,5 +1,6 @@
 local clipboard = require("wayspot.clipboard")
 local button = require("wattle.button")
+local field = require("wattle.field")
 local keyboard = require("wattle.keyboard")
 local image = require("wattle.image")
 local layer = require("wattle.layer")
@@ -194,10 +195,11 @@ end
 
 return function()
     local selected, entries, page_handle, capacity = 1, {}, nil, 0
-    local searching, query = false, ""
+    local searching = false
     return layer.new {
         width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "text",
         view = function()
+            local query = searching and field.text() or ""
             local page, status, preferred = clipboard.list(query)
             entries = page or {}
             local handle = entries[1] and entries[1].handle
@@ -235,9 +237,9 @@ return function()
                 fill = refused and palette.warning or nil, color = refused and palette.warning_text or nil,
                 overflow = "ellipsis",
             }
-            local search_field = searching and text.new {
+            local search_field = searching and field.new {
                 height = title_height, style = style.title, fill = palette.selected,
-                text = query ~= "" and query or "Search copied text…", overflow = "ellipsis",
+                placeholder = "Search copied text…", selection_fill = palette.hover,
             } or nil
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
                 or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"
@@ -283,23 +285,8 @@ return function()
                 return true
             end
             if searching and key.name == "Escape" and not key.pressed then
-                searching, query, selected = false, "", 1
-                return true
-            end
-            if searching and key.pressed then
-                if key.name == "BackSpace" then
-                    if #query == 0 then return end
-                    local cut = #query
-                    while cut > 1 and string.byte(query, cut) & 0xc0 == 0x80 do cut = cut - 1 end
-                    query, selected = string.sub(query, 1, cut - 1), 1
-                    return true
-                elseif key.text then
-                    local input = string.gsub(key.text, "%c", "")
-                    if input ~= "" and #query + #input <= 128 then
-                        query, selected = query .. input, 1
-                        return true
-                    end
-                end
+                searching, selected = false, 1
+                return field.clear()
             end
             if key.name == "Up" or key.name == "Down" then
                 if not key.pressed or capacity == 0 then return end

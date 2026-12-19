@@ -217,6 +217,7 @@ pub const Action = union(enum) {
     clipboard_save: u64,
     clipboard_cancel: u64,
     clipboard_caret: u64,
+    search_caret,
 };
 
 /// The shell's two font roles. Renderers own their actual painter instances.
@@ -263,6 +264,7 @@ pub const Frame = struct {
     clipboard: bool = false,
     clipboard_preview: ?u64 = null,
     clipboard_query: ?ClipboardList.Query = null,
+    search_field: bool = false,
 
     fn read(value: Lua.Value, width: u32, height: u32) !Frame {
         var frame: Frame = .{};
@@ -329,6 +331,7 @@ pub const Frame = struct {
         defer items.deinit();
         while (items.next()) |value_node| {
             var node: Node = .{};
+            var search_field = false;
             var fields = try value_node.table();
             defer fields.deinit();
             while (fields.next()) |entry| {
@@ -337,6 +340,8 @@ pub const Frame = struct {
                     const label = try checkedText(entry.value, node.bytes.len);
                     @memcpy(node.bytes[0..label.len], label);
                     node.len = label.len;
+                } else if (eq(key, "search_field")) {
+                    search_field = entry.value.boolean() orelse return error.ExpectedBoolean;
                 } else if (eq(key, "padding")) {
                     var sides = try entry.value.array(4);
                     defer sides.deinit();
@@ -381,6 +386,11 @@ pub const Frame = struct {
                 return error.NodeOutOfBounds;
             if (node.padding) |pad| {
                 if (pad[1] + pad[3] >= node.width or pad[0] + pad[2] >= node.height) return error.ViewPadding;
+            }
+            if (search_field) {
+                if (frame.search_field or node.action != null or node.image != null) return error.ViewAction;
+                frame.search_field = true;
+                node.action = .search_caret;
             }
             frame.nodes[frame.count] = node;
             frame.count += 1;
@@ -552,6 +562,7 @@ pub const ViewState = struct {
     tray: ?*const Tray.Snapshot = null,
     tray_feed: ?*const TrayFeed = null,
     apps: ?[]const App = null,
+    field_text: []const u8 = "",
     apps_query: []const u8 = "",
     apps_matches: []const App = &.{},
     catalogue: ?*const Applications.Discovery = null,
@@ -598,6 +609,8 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     var storage: [snapshot_bytes]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
     try out.print("return {{width={d},height={d},keyboard_focused={},popup_visible={},transient={}", .{ state.width, state.height, state.keyboard_focused, state.popup_visible, state.transient });
+    try out.writeAll(",field_text=");
+    try literal(&out, state.field_text);
     if (state.active_surface) |*name| {
         try out.writeAll(",active_surface=");
         try literal(&out, name.slice());
@@ -731,7 +744,7 @@ fn writeAppIcon(out: *std.Io.Writer, name: ?[]const u8, cache: ?*const AppIcons)
 }
 
 /// The authored key callback can redraw, leave, or return a normal focus action.
-pub const KeyEffect = union(enum) { none, redraw, leave, activate: Action };
+pub const KeyEffect = union(enum) { none, redraw, clear_field, leave, activate: Action };
 
 /// Stable Lua key data for a physical transition or admitted repeat.
 pub const Key = struct {
@@ -771,7 +784,7 @@ pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
         if (eq(name, "action")) {
             effect = .{ .activate = try action(entry.value) };
         } else if (entry.value.boolean() == true) {
-            effect = if (eq(name, "redraw")) .redraw else if (eq(name, "leave")) .leave else return error.UnknownField;
+            effect = if (eq(name, "redraw")) .redraw else if (eq(name, "leave")) .leave else if (eq(name, "clear_field")) .clear_field else return error.UnknownField;
         } else return error.InvalidKeyEffect;
     }
     return if (key.repeated and effect != .redraw) .none else effect;

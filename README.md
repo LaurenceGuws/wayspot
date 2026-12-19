@@ -147,7 +147,10 @@ Press `/` or Ctrl+F to search retained text, including copies outside the
 recent list. Search matches literal substrings in the first 4 KiB of each
 text copy (ASCII letters ignore case); images are not searched. Arrow keys
 choose a match and Enter copies it. Esc clears search, then closes the
-surface on a second press.
+surface on a second press. The clipboard and Apps views use the same
+`wattle.field`: click to place the caret, use Left/Right or Home/End to
+move it, Shift to extend selection, Ctrl+A to select all, and Ctrl+V to
+paste from the focused clipboard. Up/Down still navigate the results.
 
 The preview pane fits the selected PNG without stretching and shows its
 original dimensions. Previews are limited to 8 MiB encoded and 12 million

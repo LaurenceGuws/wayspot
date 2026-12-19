@@ -6,7 +6,7 @@ pub fn build(b: *Build) void {
     const wattle = b.dependency("wattle", .{
         .target = target,
         .optimize = optimize,
-        .packages = @as([]const []const u8, &.{ "ui", "image", "window" }),
+        .packages = @as([]const []const u8, &.{ "ui", "image", "window", "platform" }),
         .@"window-backends" = .wattle,
         .@"ui-grapheme-editor" = true,
         .@"text-visual-layout" = true,
@@ -99,6 +99,7 @@ fn addDependencies(
     const roots = [_]*Build.Module{ product, tests };
     for (roots) |root| {
         root.addImport("wattle_panel_window", wattle.module("wattle_window"));
+        root.addImport("wattle_platform", wattle.module("wattle_platform"));
         root.addImport("wattle_ui", wattle.module("wattle_ui"));
         root.addImport("wattle_text_visual", wattle.module("wattle_text_visual"));
         root.addImport("wattle_unicode", wattle.module("wattle_unicode"));

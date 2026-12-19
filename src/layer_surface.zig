@@ -27,13 +27,15 @@ const posix = std.posix;
 const Self = @This();
 
 const Shell = @import("shell.zig");
+const SearchField = @import("search_field.zig");
+const SearchPaste = @import("search_paste.zig");
 const SurfaceName = @import("surface_name.zig");
 
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const DraftLineCache = ui.field_line.Cache(Shell.text_capacity);
+const EditableLineCache = ui.field_line.Cache(Shell.text_capacity);
 const FieldHit = struct { revision: u64, origin: f32, font: Shell.Font, scale: u32 };
 const Hit = struct { bounds: render.Rect, target: Shell.Action, field: ?FieldHit = null };
 fn hitContains(b: render.Rect, x: f64, y: f64) bool {
@@ -85,9 +87,14 @@ const Panel = struct {
     renderer: *render.Renderer,
     painters: [@typeInfo(Shell.Font).@"enum".field_names.len]?*ui.Painter = @splat(null),
     scale: u32 = 0,
-    field_cache: ?*DraftLineCache = null,
+    field_cache: ?*EditableLineCache = null,
     field_scroll: f32 = 0,
     field_start: ?usize = null,
+    search: SearchField = .{},
+    search_frame: SearchField = .{},
+    search_active: bool = false,
+    search_focused: bool = false,
+    search_scroll: f32 = 0,
     extent: ?Window.Extent = null,
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
@@ -153,6 +160,7 @@ const Panel = struct {
                 .notification_count = if (panel.notifications) |service| service.activeCount() else null,
                 .active_notification = if (panel.notifications) |service| service.active() else null,
                 .apps = panel.apps,
+                .field_text = panel.search.text(),
                 .apps_query = panel.apps_query.text(),
                 .apps_matches = panel.apps_matches.slice(),
                 .catalogue = panel.catalogue,
@@ -185,6 +193,7 @@ const Panel = struct {
                     continue;
                 }
             };
+            panel.search_active = frame.search_field;
             // Record intent before deciding whether to publish. The watcher
             // must see the latest query even while the previous frame stays up.
             var page_pending = false;
@@ -217,6 +226,8 @@ const Panel = struct {
                     clip.image = null;
                 } else panel.clearPendingPreview();
             };
+            panel.search_frame = panel.search;
+            panel.search_focused = focused;
             panel.view_extent = extent;
             panel.view = frame;
             if (panel.app_icons) |icons| if (panel.catalogue) |catalogue| {
@@ -278,9 +289,9 @@ const Panel = struct {
         panel.field_start = null;
     }
 
-    fn draftCache(panel: *Panel) !*DraftLineCache {
+    fn editableCache(panel: *Panel) !*EditableLineCache {
         if (panel.field_cache) |cache| return cache;
-        const cache = try panel.allocator.create(DraftLineCache);
+        const cache = try panel.allocator.create(EditableLineCache);
         errdefer panel.allocator.destroy(cache);
         try cache.init();
         panel.field_cache = cache;
@@ -308,6 +319,8 @@ const Panel = struct {
 
     fn close(panel: *Panel) void {
         panel.clearDraft();
+        panel.search.clear();
+        panel.search_frame.clear();
         panel.clearPendingPreview();
         if (panel.visible_image) |visible| visible.raster.deinit();
         panel.visible_image = null;
@@ -368,6 +381,7 @@ endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 watch_attempted: bool = false,
 receipt: i32 = -1,
+paste: ?SearchPaste = null,
 clipboard_endpoint: ?[32]u8 = null,
 clipboard_images: ?*ImagePreview.Slot = null,
 clipboard_image_ticket: u64 = 0,
@@ -397,6 +411,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
         .mapped_bytes = 96 * 1024 * 1024,
         .seat_name = "seat0",
         .compose_locale = "C.UTF-8",
+        .clipboard = true,
     });
     return self;
 }
@@ -406,6 +421,7 @@ pub fn close(self: *Self) void {
     Snowman.close(self.watch);
     Snowman.close(self.receipt);
     self.closeClipboardRequest();
+    if (self.paste) |*paste| paste.close();
     if (self.popup) |*live| live.panel.close();
     if (self.overlay) |*live| live.panel.close();
     for (&self.panels) |*slot| if (slot.*) |*panel| panel.close();
@@ -1246,6 +1262,10 @@ fn armRepeat(self: *Self, event: wattle.input.Event, now: u64) !void {
 pub fn wait(self: *const Self, now: u64) ?u64 {
     var timeout: ?u64 = self.startup_deadline orelse self.deadline;
     if (self.clipboard_deadline) |end| timeout = @min(timeout orelse end, end);
+    if (self.paste) |*paste| if (paste.interest()) |interest| {
+        const end = (interest.deadline_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms;
+        timeout = @min(timeout orelse end, end);
+    };
     if (self.display.repeatDeadline()) |ns| {
         const end = (ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms;
         timeout = @min(timeout orelse end, end);
@@ -1349,7 +1369,13 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     if (self.clipboard_deadline) |end| {
         if (now >= end) try self.finishClipboard(&.{}, 0, now);
     }
-    if (!self.mounted and self.display.ready()) self.mounted = try self.mount();
+    if (!self.mounted and self.display.ready()) {
+        self.mounted = try self.mount();
+        if (self.mounted) self.paste = SearchPaste.open(self.allocator, self.display) catch |err| blk: {
+            std.log.info("search paste unavailable: {t}", .{err});
+            break :blk null;
+        };
+    }
     if (self.startup_deadline) |end| {
         if (self.mounted) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
     }
@@ -1380,6 +1406,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     };
     try self.turnPopup(now);
     try self.turnOverlay(now);
+    if (self.activeTransient() == null) if (self.paste) |*paste| paste.cancel();
     // Input may change the query without invalidating the surface. Launch
     // that request in this turn, before the event loop can sleep.
     if (self.activeTransient()) |live| self.requestClipboardList(live.view, now);
@@ -1431,7 +1458,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
         },
-        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret => {}, // Surface actions are handled by their parent.
+        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -1584,6 +1611,10 @@ fn turnPopup(self: *Self, now: u64) !void {
                 if (hit == null or prior == null or !std.meta.eql(hit.?, prior.?)) continue;
                 const target = hit.?.target;
                 if (!currentAction(&panel.view, target) or target == .keyboard_capture) continue;
+                if (target == .search_caret) {
+                    self.placeSearchCaret(panel, parent, hit.?, button.at.x.toDouble(), now);
+                    continue;
+                }
                 if (target == .clipboard_caret) {
                     self.placeDraftCaret(panel, parent, hit.?, button.at.x.toDouble(), now);
                     continue;
@@ -1594,6 +1625,7 @@ fn turnPopup(self: *Self, now: u64) !void {
             else => {},
         }
     }
+    self.advanceSearchPaste(now);
     switch (try surface.draw(panel, paint)) {
         .closed => {
             self.closePopup();
@@ -1630,6 +1662,51 @@ fn placeDraftCaret(self: *Self, panel: *Panel, owner: *Panel, hit: Hit, x: f64, 
     self.display.input.cancelActiveRepeat();
     owner.keyboard_deadline = now + draft_idle_ms;
     self.refreshTransient(panel);
+}
+
+fn searchDestination(view: *const Panel) SearchPaste.Destination {
+    return .{ .surface = view.surface.surface.stamp, .revision = view.search.revision };
+}
+
+/// Wake the resident only while the bounded clipboard reader is live.
+pub fn searchPasteFd(self: *const Self) i32 {
+    const paste = if (self.paste) |*value| value else return -1;
+    const interest = paste.interest() orelse return -1;
+    return interest.poll.fd;
+}
+
+fn advanceSearchPaste(self: *Self, now: u64) void {
+    const paste = if (self.paste) |*value| value else return;
+    const live = self.activeTransient() orelse {
+        paste.cancel();
+        return;
+    };
+    if (live.keyboard.keyboard != .focused or !live.view.search_active or clipboardBusy(live.view)) {
+        paste.cancel();
+        return;
+    }
+    if (paste.advance(searchDestination(live.view), &live.view.search, now) catch |err| failed: {
+        std.log.info("search paste refused: {t}", .{err});
+        break :failed false;
+    }) self.refreshTransient(live.view);
+}
+
+fn placeSearchCaret(self: *Self, view: *Panel, owner: *Panel, hit: Hit, x: f64, now: u64) void {
+    const field = hit.field orelse return;
+    if (!view.search_active or view.search.revision != field.revision or view.scale != field.scale) return;
+    const painter = view.painters[@backingInt(field.font)] orelse return;
+    const cache = view.field_cache orelse return;
+    // zig-audit: acknowledge discard
+    // reason: Hit tests the exact painted source at the checked revision.
+    _ = cache.prepare(painter, view.search.text()) catch return;
+    const scale = @as(f32, @floatFromInt(field.scale)) / 120;
+    const position = @as(f32, @floatCast(x - @as(f64, @floatFromInt(hit.bounds.x)))) - field.origin;
+    const stop = cache.hit(position * scale) catch return;
+    view.search.jump(stop.byte, false) catch return;
+    owner.after_paint = null;
+    owner.keyboard_deadline = now + 15_000;
+    self.display.input.cancelActiveRepeat();
+    self.refreshTransient(view);
 }
 
 fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
@@ -1739,12 +1816,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         try self.armRepeat(event.input, now);
                     continue;
                 };
-                if ((key.pressed or key.compose_consumed) and !repeatable and input.len == 0 and !shortcut_press) continue;
-                const handler = view.config.on_key orelse continue;
                 var storage: [64]u8 = undefined;
                 const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse if (input.len != 0) "" else continue;
-                panel.keyboard_deadline = now + 15000;
-                const effect = Shell.onKey(self.vm, handler, .{
+                const authored: Shell.Key = .{
                     .name = name,
                     .text = input,
                     .pressed = key.pressed,
@@ -1753,7 +1827,30 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     .control = key.modifiers.control,
                     .alt = key.modifiers.alt,
                     .logo = key.modifiers.logo,
-                }) catch |err| {
+                };
+                if (view.search_active and (!key.compose_consumed or input.len != 0)) {
+                    const edit = view.search.input(authored);
+                    if (edit == .handled) {
+                        self.display.input.cancelActiveRepeat();
+                        continue;
+                    }
+                    if (edit != .none) {
+                        panel.after_paint = null;
+                        panel.keyboard_deadline = now + 15_000;
+                        if (edit == .paste) {
+                            if (self.paste) |*paste| paste.begin(searchDestination(view), panel.surface.surface.stamp, now) catch |err|
+                                std.log.info("search paste refused: {t}", .{err});
+                        } else {
+                            view.refresh(self.vm);
+                            if (!key.repeated and repeatable) try self.armRepeat(event.input, now);
+                        }
+                        continue;
+                    }
+                }
+                if ((key.pressed or key.compose_consumed) and !repeatable and input.len == 0 and !shortcut_press) continue;
+                const handler = view.config.on_key orelse continue;
+                panel.keyboard_deadline = now + 15000;
+                const effect = Shell.onKey(self.vm, handler, authored) catch |err| {
                     std.log.warn("Lua layer key rejected: {t} {s}", .{ err, self.vm.vm.lastDiagnostic() });
                     try self.leaveKeyboard(panel, null, now);
                     continue;
@@ -1765,7 +1862,8 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 }
                 switch (effect) {
                     .none => {},
-                    .redraw => {
+                    .redraw, .clear_field => {
+                        if (effect == .clear_field) view.search.clear();
                         if (panel.after_paint) |pending| if (pending.action == .clipboard_restore) {
                             panel.after_paint = null;
                         };
@@ -1829,6 +1927,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         .name = target.surface_toggle.name,
                         .launcher = self.fromLauncher(panel, hit.?),
                     }, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
+                } else if (target == .search_caret) {
+                    if (panel.standalone and panel.keyboard == .focused)
+                        self.placeSearchCaret(panel, panel, hit.?, button.at.x.toDouble(), now);
                 } else if (target == .clipboard_caret) {
                     if (panel.standalone and panel.keyboard == .focused)
                         self.placeDraftCaret(panel, panel, hit.?, button.at.x.toDouble(), now);
@@ -1853,6 +1954,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             else => {},
         }
     }
+    // Deliver completed reads after input has invalidated stale destinations,
+    // but before drawing. Otherwise no display event may wake the next paint.
+    if (panel.standalone) self.advanceSearchPaste(now);
     switch (try surface.draw(panel, paint)) {
         .closed => return error.LayerClosed,
         .presented => {
@@ -1920,12 +2024,21 @@ fn ellipsize(painter: *ui.Painter, text: []const u8, available: f32, out: []u8) 
     return out[0 .. end + ellipsis.len];
 }
 
-fn paintDraftLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, line: *const ClipboardEditor.View.Line, node: Shell.Node, y: f32, revision: u64) !void {
-    const cache = try panel.draftCache();
-    const prepared = cache.prepare(painter, line.slice()) catch |err| {
+const EditableLine = struct {
+    bytes: []const u8,
+    caret_byte: ?u32,
+    selection: ?[2]u32,
+    selected_break: bool = false,
+    placeholder: []const u8 = "",
+};
+
+fn paintEditableLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, line: EditableLine, node: Shell.Node, y: f32, scroll: *f32) !?f32 {
+    const cache = try panel.editableCache();
+    const prepared = cache.prepare(painter, line.bytes) catch |err| {
         if (!ui.field_line.isLayoutRefusal(err)) return err;
         // Unsupported visual layout remains display-only; don't guess a click offset.
-        return painter.drawPixelAligned(inner, line.slice(), rgb(node.color), 0, y);
+        try painter.drawPixelAligned(inner, line.bytes, rgb(node.color), 0, y);
+        return null;
     };
     const width: f32 = @floatFromInt(inner.bounds.width);
     const height: f32 = @floatFromInt(inner.bounds.height);
@@ -1934,11 +2047,8 @@ fn paintDraftLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, lin
     if (line.caret_byte) |at| {
         const stop = try prepared.caret(try cache.displayOffset(at), .downstream);
         const caret = painter.logicalPosition(stop.x);
-        const start = line.source(0);
-        if (panel.field_start != start) panel.field_scroll = 0;
-        panel.field_start = start;
-        panel.field_scroll = ui.field_line.reveal(painter.logicalPosition(try prepared.width()), caret, @max(0, width - 1), panel.field_scroll);
-        origin = -panel.field_scroll;
+        scroll.* = ui.field_line.reveal(painter.logicalPosition(try prepared.width()), caret, @max(0, width - 1), scroll.*);
+        origin = -scroll.*;
         caret_x = @min(@max(0, width - 1), caret + origin);
     }
     const line_height = @min(height - y, painter.lineHeight());
@@ -1957,10 +2067,28 @@ fn paintDraftLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, lin
         const advance = painter.logicalPosition(try prepared.width());
         try inner.fillFractionalRect(.{ .x = origin + advance, .y = y, .width = try painter.width(" "), .height = line_height }, selection_fill);
     }
-    try painter.drawVisualPixelAligned(inner, prepared, rgb(node.color), origin, y);
+    if (line.bytes.len == 0 and line.placeholder.len != 0) {
+        const inset: f32 = if (caret_x != null) 3 else 0;
+        try painter.drawPixelAligned(inner, line.placeholder, rgb(node.color), inset, y);
+    } else try painter.drawVisualPixelAligned(inner, prepared, rgb(node.color), origin, y);
     if (caret_x) |x| {
         try inner.fillFractionalRect(.{ .x = x, .y = y, .width = 1, .height = line_height }, rgb(0x82beff));
     }
+    return origin;
+}
+
+fn paintDraftLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, line: *const ClipboardEditor.View.Line, node: Shell.Node, y: f32, revision: u64) !void {
+    if (line.caret_byte != null) {
+        const start = line.source(0);
+        if (panel.field_start != start) panel.field_scroll = 0;
+        panel.field_start = start;
+    }
+    const origin = (try paintEditableLine(panel, inner, painter, .{
+        .bytes = line.slice(),
+        .caret_byte = line.caret_byte,
+        .selection = line.selection,
+        .selected_break = line.selected_break,
+    }, node, y, &panel.field_scroll)) orelse return;
     panel.staged.append(.{
         .bounds = inner.bounds,
         .target = .{ .clipboard_caret = line.number },
@@ -1999,7 +2127,7 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             .height = node.height - pad[0] - pad[2],
         } else .{ .x = 0, .y = 0, .width = node.width, .height = node.height };
         // The inner canvas clips content, not the background or painted hit area.
-        const field = if (node.action) |action| action == .clipboard_caret else false;
+        const field = if (node.action) |action| action == .clipboard_caret or action == .search_caret else false;
         const inner = if (node.padding != null and (node.image != null or node.len != 0 or field)) try child.child(content) else child;
         if (node.image) |handle| {
             const icon: ?Pixels = switch (handle) {
@@ -2050,6 +2178,24 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
             const width: f32 = @floatFromInt(content.width);
             const height: f32 = @floatFromInt(content.height);
             const y = @max(0, (height - painter.lineHeight()) / 2);
+            if (field and node.action.? == .search_caret) {
+                const search = &self.search_frame;
+                const bytes = search.text();
+                const selected = try search.editor.selected(bytes);
+                if (try paintEditableLine(self, inner, painter, .{
+                    .bytes = bytes,
+                    .caret_byte = if (self.search_focused) @intCast(search.editor.cursor) else null,
+                    .selection = if (self.search_focused) if (selected) |range| .{ @intCast(range.start), @intCast(range.end) } else null else null,
+                    .placeholder = label,
+                }, node, y, &self.search_scroll)) |origin| {
+                    self.staged.append(.{
+                        .bounds = rect,
+                        .target = .search_caret,
+                        .field = .{ .revision = search.revision, .origin = origin + @as(f32, @floatFromInt(inner.bounds.x - rect.x)), .font = node.font, .scale = self.scale },
+                    });
+                }
+                continue;
+            }
             if (field) {
                 const view = if (projected) |*value| value else continue;
                 const line = for (view.lines[0..view.len]) |*row| {

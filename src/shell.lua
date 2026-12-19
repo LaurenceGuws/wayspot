@@ -40,7 +40,7 @@ local function list(name)
     return input[name]
 end
 
-local leave_keyboard = {}
+local leave_keyboard, clear_field = {}, {}
 local notification_allowed, apps_allowed, keyboard_allowed, app_image_allowed, popup_allowed
 local clipboard_allowed, surface_allowed, clipboard_image_allowed
 local function clipboard_action(kind, entry)
@@ -50,6 +50,19 @@ local function clipboard_action(kind, entry)
 end
 
 local modules = {
+    ["wattle.field"] = {
+        new = function(spec)
+            assert(extent and extent.transient, "field.new() requires an open transient surface")
+            local node = box(spec)
+            node.action, node.text, node.search_field = nil, spec.placeholder, true
+            return node
+        end,
+        text = function()
+            assert(extent and extent.transient, "field.text() requires an open transient surface")
+            return extent.field_text
+        end,
+        clear = function() return clear_field end,
+    },
     ["wayspot.clipboard"] = {
         list = function(query)
             assert(extent and extent.transient, "clipboard.list() requires an open transient surface")
@@ -334,7 +347,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         inner_w, inner_h = width - left - right, height - top - bottom
         assert(inner_w > 0 and inner_h > 0, "padding consumes the node")
     end
-    if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image then
+    if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image or node.search_field then
         assert(action_available(node.action), "action must come from a Wayspot module")
         assert(not node.image or needs_tray, "tray image source must come from the live tray")
         assert(not node.app_image or app_image_allowed, "application image source must come from the catalogue")
@@ -342,7 +355,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset,
-            text = node.text, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, color = color,
+            text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, color = color,
             hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = node.action, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }
     end
@@ -428,6 +441,7 @@ local function wrap(spec)
         spec.on_key = function(key)
             local result = on_key(key)
             if result == leave_keyboard then return { leave = true } end
+            if result == clear_field then return { clear_field = true } end
             if result == true then return { redraw = true } end
             if not result then return {} end
             assert(type(result) == "table" and action_available(result), "invalid keyboard action")
