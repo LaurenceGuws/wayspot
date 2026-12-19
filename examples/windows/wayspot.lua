@@ -1,6 +1,6 @@
 -- Bottom taskbar and an anchored Apps launcher. Enable the optional services
 -- below if this resident should own them in your session.
-local taskbar = require("wayspot.taskbar")
+local taskbar = require("views.taskbar")
 
 return {
     notifications = false,

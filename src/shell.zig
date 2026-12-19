@@ -290,7 +290,7 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + 4 }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 4 + 3 }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -299,17 +299,7 @@ pub const Runtime = struct {
         errdefer self.vm.deinit();
         self.modules = .{};
         self.bootstrap = try self.vm.retain(try self.vm.run(@embedFile("shell.lua")));
-        self.install_imports = try self.vm.retain(try self.vm.call(self.bootstrap, 2, 100_000));
-        const register_taskbar = try self.vm.retain(try self.vm.call(self.bootstrap, 1, 100_000));
-        // zig-audit: acknowledge discard
-        // reason: The embedded recipe uses the same restricted environment as authored Lua.
-        _ = try self.vm.call(self.bootstrap, 0, 100_000);
-        // zig-audit: acknowledge discard
-        // reason: Pass the borrowed table of Lua functions to the private module register.
-        _ = try self.vm.runWithEnvironment(@embedFile("taskbar.lua"));
-        // zig-audit: acknowledge discard
-        // reason: Registration has no public return value.
-        _ = try self.vm.callWithResult(register_taskbar, 100_000);
+        self.install_imports = try self.vm.retain(try self.vm.call(self.bootstrap, 1, 100_000));
         self.vm.discardResult();
     }
 

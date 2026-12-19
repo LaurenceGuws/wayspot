@@ -121,10 +121,12 @@ The clipboard example lists up to eight retained entries. Click or press Enter
 to restore the selected copy, then paste manually. Escape closes without
 restoring. It does not show clipboard content, search, or previews.
 
-## Taskbar capabilities
+## Windows taskbar example
 
-The bundled taskbar, used by the Windows example, is still available as
-`require("wayspot.taskbar")`. Its source is separate from the playground.
+The Windows flavor owns its taskbar in
+[views/taskbar.lua](examples/windows/views/taskbar.lua). It is not embedded
+in Wayspot. Copy the flavor directory if you want to change the design.
+
 It imports built-in modules by the capability they expose:
 
 - `wattle.layer` declares the surface.
@@ -142,16 +144,8 @@ receives no automatic desktop argument. Calling a Snowman source in that
 view requests one shared watch. Imports alone don't connect to Snowman.
 Lua decides what to draw while the data is unavailable.
 
-A resident profile can reuse the same bundled taskbar without loading another
-file:
-
-```lua
-local taskbar = require("wayspot.taskbar")
-return { notifications = true, tray = true, layers = taskbar.layers }
-```
-
 Bind `wayspot popup toggle` as a compositor shortcut to open that popup
-without starting another resident. The bundled Apps popup handles Meta+Space
+without starting another resident. The example's Apps popup handles Meta+Space
 itself once it has keyboard focus, closing on Space release. This preserves
 Snowman's existing exclusive-layer behavior and does not bind lone Meta.
 

@@ -311,12 +311,6 @@ end
 return function(config)
     if config == 0 then return environment() end
     if config == 1 then
-        -- Native initialization supplies the already evaluated, bundled recipe.
-        return function(recipe)
-            modules["wayspot.taskbar"] = { layers = assert(recipe.layers) }
-        end
-    end
-    if config == 2 then
         return function(compile, provider)
             local cache, loading = {}, {}
             import_local = function(name)
