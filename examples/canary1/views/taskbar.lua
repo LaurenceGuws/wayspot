@@ -3,139 +3,25 @@ local layer = require("wattle.layer")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
 local button = require("wattle.button")
-local image = require("wattle.image")
 local keyboard = require("wattle.keyboard")
-local popup = require("wattle.popup")
+local surface = require("wattle.surface")
 local workspaces = require("snowman.workspaces")
 local windows = require("snowman.windows")
 local focus = require("snowman.focus")
 local notifications = require("wayspot.notifications")
 local tray = require("wayspot.tray")
-local apps = require("wayspot.apps")
+local application_label = require("views.app_label")
 
 local previous_key, next_key = "Left", "Right"
-
-local function application_label(row, label, row_width, row_height, color)
-    if row_width < 52 then return text.new { text = label, color = color } end
-    local source = apps.icon(row)
-    local side = math.min(18, row_height)
-    local icon = source and image.new { source = source, width = side, height = side }
-        or text.new { width = side, height = side, text = "◇", color = color }
-    local top = (row_height - side) // 2
-    local gutter = {}
-    if top > 0 then gutter[1] = layout.row { height = top, children = {} } end
-    gutter[#gutter + 1] = icon
-    return layout.row {
-        gap = 4, children = {
-            layout.row { width = 6, children = {} },
-            layout.column { width = side, children = gutter },
-            text.new { width = row_width - side - 14, text = label, color = color },
-        },
-    }
-end
 
 local function taskbar(output)
     -- Each output owns its own keyboard selection. Never derive logical size from mode pixels.
     local selected, visible_workspaces = nil, {}
-    local query, app_index, visible_apps = "", 1, {}
-    local shortcut_down = false
     local bar_height = output.logical and math.max(32, math.min(56, output.logical.height // 16)) or 44
-
-    local function launcher_key(key)
-        if key.name == "space" then
-            if key.pressed and key.logo and not key.control and not key.alt and not key.shift then
-                shortcut_down = true
-                return
-            elseif not key.pressed and shortcut_down then
-                shortcut_down = false
-                return keyboard.leave()
-            end
-        end
-        if key.control or key.alt or key.logo then return end
-        if key.text then
-            local input = string.gsub(key.text, "%c", "")
-            if input ~= "" and #query + #input <= 80 then
-                query, app_index = query .. input, 1
-                return true
-            end
-            return
-        end
-        if key.name == "Escape" then return keyboard.leave() end
-        if key.name == "BackSpace" and #query > 0 then
-            local index = #query
-            -- Skip UTF-8 continuation bytes so Backspace never splits a codepoint.
-            while index > 1 and (string.byte(query, index) & 0xc0) == 0x80 do
-                index = index - 1
-            end
-            query, app_index = string.sub(query, 1, index - 1), 1
-            return true
-        end
-        if key.name == "Return" and visible_apps[app_index] then
-            return apps.launch(visible_apps[app_index].id)
-        end
-        if #visible_apps == 0 then return end
-        local backwards = key.name == "Up" or key.name == "Left" or key.name == "ISO_Left_Tab"
-        local forwards = key.name == "Down" or key.name == "Right" or key.name == "Tab"
-        if backwards or forwards then
-            local delta = (backwards or key.name == "Tab" and key.shift) and -1 or 1
-            app_index = (app_index - 1 + delta) % #visible_apps + 1
-            return true
-        end
-    end
 
     return layer.new {
         output = output.name,
         edge = "bottom", width = "fill", height = bar_height, margin = 8, reserve = true,
-        popup = popup.new {
-            width = 360, height = 302,
-            on_key = launcher_key,
-            view = function()
-                local width, height = layer.size()
-                local inset, gap, row_height = 10, 5, 35
-                if width <= 2 * inset or height <= 2 * inset + 44 then return text.new { fill = 0x121623 } end
-                local content_width = width - 2 * inset
-                local rows = {
-                    layout.row { height = inset - gap, children = {} },
-                    text.new {
-                        width = content_width, height = 40, radius = 10, fill = 0x31537a,
-                        text = query ~= "" and query or "Search apps · Esc closes",
-                        color = 0xf4eeff,
-                    },
-                }
-                local results, status = apps.search(query)
-                visible_apps = {}
-                if results then
-                    local capacity = (height - inset - 40 - gap) // (row_height + gap)
-                    if app_index > #results then app_index = 1 end
-                    if capacity > 0 then
-                        local first = ((app_index - 1) // capacity) * capacity + 1
-                        for i = first, math.min(#results, first + capacity - 1) do
-                            local app = results[i]
-                            rows[#rows + 1] = button.new {
-                                width = content_width, height = row_height, radius = 8,
-                                fill = i == app_index and 0x81e5c4 or 0x252d40,
-                                child = application_label(app, string.gsub(app.name, "%c", " "), content_width,
-                                    row_height, i == app_index and 0x182b29 or 0xd3deff),
-                                action = apps.launch(app.id),
-                            }
-                        end
-                        visible_apps = results
-                    end
-                    if #results == 0 and height >= 85 then
-                        rows[#rows + 1] = text.new { height = 30, text = "No matching apps", color = 0xd3deff }
-                    end
-                elseif status ~= "pending" and height >= 85 then
-                    rows[#rows + 1] = text.new { height = 30, text = "Apps unavailable", color = 0xd3deff }
-                end
-                return layout.row {
-                    fill = 0x121623,
-                    children = {
-                        layout.row { width = inset, children = {} },
-                        layout.column { width = content_width, gap = gap, children = rows },
-                    },
-                }
-            end,
-        },
         on_key = function(key)
             if key.control or key.alt or key.logo then return end
             if key.name == "Escape" then return keyboard.leave() end
@@ -163,9 +49,7 @@ local function taskbar(output)
                 return true
             end
 
-            local opened = popup.visible()
-            if not opened then query, app_index, visible_apps, shortcut_down = "", 1, {}, false end
-            local focused = keyboard.focused() and not opened
+            local focused = keyboard.focused()
             if focused then
                 add(text.new {
                     width = 168, radius = 14, corner_style = "continuous",
@@ -174,8 +58,13 @@ local function taskbar(output)
             else
                 add(button.new {
                     width = 104, radius = 14, corner_style = "continuous",
-                    fill = opened and 0x31537a or 0x273151, color = 0xd3deff, text = "Apps",
-                    action = popup.toggle(),
+                    fill = surface.visible("apps") and 0x31537a or 0x273151, color = 0xd3deff, text = "Apps",
+                    action = surface.toggle("apps"),
+                })
+                add(button.new {
+                    width = 104, radius = 14, corner_style = "continuous",
+                    fill = surface.visible("clipboard") and 0x31537a or 0x273151,
+                    color = 0xd3deff, text = "Clipboard", action = surface.toggle("clipboard"),
                 })
             end
 

@@ -26,7 +26,8 @@ wayspot apps terminal           # Search installed applications
 wayspot org.gnome.Nautilus.desktop  # Launch an exact desktop ID, if installed
 wayspot resident                # Start the configured services in the foreground
 wayspot resident status         # Inspect the resident for this Wayland session
-wayspot popup toggle            # Toggle the mounted Lua popup
+wayspot surface toggle apps     # Toggle a named surface from the Lua profile
+wayspot popup toggle            # Toggle an authored bar-anchored popup
 wayspot notifications history   # Print retained notifications
 wayspot wallpaper rotate        # Ask the running wallpaper service to rotate
 wayspot help clipboard watch    # Show capture options
@@ -100,33 +101,36 @@ return {
 }
 ```
 
-## Example flavors
+## Canary playground
 
-Each directory is an ordinary profile with one entrypoint, `wayspot.lua`.
-Use one flavor at a time in a Wayland session. From the checkout:
+From the checkout, use one resident in the current Wayland session:
 
 ```sh
-./zig-out/bin/wayspot resident examples/windows/wayspot.lua
+./zig-out/bin/wayspot resident examples/canary1/wayspot.lua
 ```
 
-- [Windows-inspired](examples/windows/wayspot.lua): bottom taskbar and Apps popup.
-- [GNOME-inspired](examples/gnome/wayspot.lua): top panel with workspaces and a focused-window title.
-- [myBeautifulDesktop](examples/myBeautifulDesktop/wayspot.lua): small clipboard popup playground. Set `history_directory` to an existing, owner-only directory to enable capture and restore.
+The [canary](examples/canary1/wayspot.lua) has three authored views: the
+bottom bar and two independent overlay surfaces, Apps and Clipboard. The
+bar's buttons do not own either overlay. Toggle them without clicking a bar:
 
-To make your own, copy a flavor directory and edit its entrypoint or its local
-`views/` files. No new build target or directory discovery is involved.
-Only the GNOME and Windows examples use the Snowman workspace/window feed.
+```sh
+./zig-out/bin/wayspot surface toggle apps
+./zig-out/bin/wayspot surface toggle clipboard
+```
 
-The clipboard example lists up to eight retained entries. Click or press Enter
-to restore the selected copy, then paste manually. Escape closes without
-restoring. It does not show clipboard content, search, or previews.
+To run without a bar, remove `layers = taskbar.layers` from that profile.
+Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action
+and the command target the same authored name. Only one overlay takes
+keyboard focus at a time. Escape closes it and returns focus.
 
-## Windows taskbar example
+Set `history_directory` in the profile to an existing owner-only directory
+to opt in to clipboard capture. Open Clipboard, choose a copy, then paste
+manually in the previous app. No search or content preview is shown.
 
-The Windows flavor owns its taskbar in
-[views/taskbar.lua](examples/windows/views/taskbar.lua). It is not embedded
-in Wayspot. Copy the flavor directory if you want to change the design.
+## Canaries exercise capabilities, not built-in views
 
+Wayspot does not embed the bar, app picker, or clipboard layout.
+The canary includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:
 
 - `wattle.layer` declares the surface.
@@ -144,10 +148,10 @@ receives no automatic desktop argument. Calling a Snowman source in that
 view requests one shared watch. Imports alone don't connect to Snowman.
 Lua decides what to draw while the data is unavailable.
 
-Bind `wayspot popup toggle` as a compositor shortcut to open that popup
-without starting another resident. The example's Apps popup handles Meta+Space
-itself once it has keyboard focus, closing on Space release. This preserves
-Snowman's existing exclusive-layer behavior and does not bind lone Meta.
+Bind `wayspot surface toggle apps` as a compositor shortcut to open Apps
+even when the bar is not mounted. The example handles Meta+Space release
+while it has keyboard focus. The legacy `wayspot popup toggle` addresses
+a different role: an explicitly bar-anchored popup.
 
 The `layers` factory creates one bar per startup output using
 `wattle.outputs.list()`. Each output has a name and optional `logical` and
