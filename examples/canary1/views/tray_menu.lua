@@ -5,6 +5,7 @@ local layout = require("wattle.layout")
 local keyboard = require("wattle.keyboard")
 local button = require("wattle.button")
 local text = require("wattle.text")
+local scroll_thumb = require("views.scroll_thumb")
 
 local inset, header, gap, row_height = 8, 27, 2, 26
 local max_rows = 12
@@ -131,15 +132,7 @@ return function()
                         return visible
                     end,
                 }
-                if slots > 0 and last_start() > 1 then
-                    local thumb = math.max(12, body_height * slots // #menu.rows)
-                    local offset = (body_height - thumb) * (first - 1) // (#menu.rows - slots)
-                    rows = layout.overlay {
-                        height = body_height, base = rows, x = list_width - 4, y = offset,
-                        decoration = text.new { width = 2, height = thumb, radius = 1,
-                            fill = 0x9bb5df, fill_opacity = 36 },
-                    }
-                end
+                rows = scroll_thumb(rows, list_width, body_height, #menu.rows, slots, first)
             end
             return layout.column { width = width, height = height, padding = inset, gap = gap,
                 fill = 0x121a29, children = { heading, rows },

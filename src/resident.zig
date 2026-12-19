@@ -1341,6 +1341,8 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     var vm: Shell.Runtime = undefined;
     try vm.init();
     defer vm.deinit();
+    try files.dir.createDirPath(io, "views");
+    try files.dir.writeFile(io, .{ .sub_path = "views/scroll_thumb.lua", .data = @embedFile("scroll-thumb.lua") });
     try files.dir.writeFile(io, .{ .sub_path = "clipboard.lua", .data = @embedFile("clipboard-canary.lua") });
     try files.dir.writeFile(io, .{ .sub_path = "theme.lua", .data = @embedFile("clipboard-theme.lua") });
     try files.dir.writeFile(io, .{ .sub_path = "test.lua", .data = "return {layer=require('clipboard')()}" });
@@ -1362,7 +1364,9 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
         .clipboard = .{ .status = .ready, .base = 100, .time_seconds = 2, .entries = &entries },
     };
     const layer = config.layer.?;
-    try t.expectEqual(@as(?u64, 100), (try Shell.render(&vm, layer, state)).clipboard_preview);
+    const initial = try Shell.render(&vm, layer, state);
+    try t.expectEqual(@as(?u64, 100), initial.clipboard_preview);
+    for (initial.nodes[0..initial.count]) |node| try t.expectEqual(@as(u8, 255), node.fill_opacity);
     for (0..6) |_| {
         try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Down", .pressed = true })) == .redraw);
         const frame = try Shell.render(&vm, layer, state);
@@ -1375,7 +1379,13 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
         const frame = try Shell.render(&vm, layer, state);
         try t.expectEqual(@as(?u64, 106), frame.clipboard_preview);
         var visible: usize = 0;
+        var thumbs: usize = 0;
         for (frame.nodes[0..frame.count]) |node| {
+            if (node.fill_opacity == 36) {
+                try t.expectEqual(@as(u32, 2), node.width);
+                try t.expect(node.action == null);
+                thumbs += 1;
+            }
             const action = node.action orelse continue;
             if (action != .clipboard_restore or node.x != 12) continue;
             try t.expectEqual(50 + @as(u32, @intCast(visible)) * 46, node.y);
@@ -1384,6 +1394,7 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
             visible += 1;
         }
         try t.expectEqual(expected, visible);
+        try t.expectEqual(@as(usize, 1), thumbs);
     }
     state.height = 190;
     const short = try Shell.render(&vm, layer, state);

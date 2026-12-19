@@ -5,6 +5,7 @@ local keyboard = require("wattle.keyboard")
 local layer = require("wattle.layer")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
+local scroll_thumb = require("views.scroll_thumb")
 local application_label = require("views.app_label")
 
 return function()
@@ -79,7 +80,7 @@ return function()
             end
             local list_height = height - inset - 40 - 2 * gap
             if list_height > 0 then
-                rows[#rows + 1] = layout.rows {
+                local list = layout.rows {
                     height = list_height, row_height = row_height, gap = gap,
                     children = function(capacity)
                         if capacity == 0 then return {} end
@@ -108,6 +109,7 @@ return function()
                         return children
                     end,
                 }
+                rows[#rows + 1] = scroll_thumb(list, content_width, list_height, total, slots, first)
             end
             return layout.row {
                 fill = 0x121623,

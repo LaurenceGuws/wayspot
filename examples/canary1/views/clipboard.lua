@@ -6,6 +6,7 @@ local image = require("wattle.image")
 local layer = require("wattle.layer")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
+local scroll_thumb = require("views.scroll_thumb")
 
 local theme = require("theme")
 local palette, space, style = theme.palette, theme.space, theme.styles
@@ -291,7 +292,7 @@ return function()
             } or nil
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
                 or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"
-            local rows = list_height > 0 and layout.rows {
+            local rows = scroll_thumb(layout.rows {
                 height = list_height, row_height = row_height, gap = space.rows,
                 children = function(capacity)
                     local start, count = layout.row_range(total, capacity, first)
@@ -302,7 +303,7 @@ return function()
                     end
                     return visible
                 end,
-            } or nil
+            }, list_width, list_height, #entries > 0 and total or 0, slots, first)
             local right_width = inner_w - list_width - space.pane_gap
             local entry = slots > 0 and entry_at(selected) or nil
             local actions = entry and interactive and inner_h >= 154 and right_width >= 150

@@ -36,6 +36,7 @@ pub fn build(b: *Build) void {
     }
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product });
     tests.addAnonymousImport("clipboard-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/clipboard.lua") });
+    tests.addAnonymousImport("scroll-thumb.lua", .{ .root_source_file = b.path("examples/canary1/views/scroll_thumb.lua") });
     tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("examples/canary1/theme.lua") });
     const source_tests = b.addTest(.{ .root_module = tests });
     for ([_]*Build.Step.Compile{ executable, source_tests }) |artifact| {
