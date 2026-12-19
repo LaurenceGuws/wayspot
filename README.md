@@ -183,6 +183,8 @@ It imports built-in modules by the capability they expose:
   places a bounded list of equal-height rows. The callback returns up to
   `capacity` authored children. Gaps are not clickable; wrap the list to add
   padding. The clipboard example uses this for its history list.
+  `layout.overlay { base, decoration, x, y }` places a passive decoration
+  above its base without taking space or input.
 - `wattle.text` and `wattle.button` construct the visible content.
   Rows, columns, buttons and text accept `padding = 8` or named sides like
   `padding = { left = 12, right = 12 }` (omitted sides are zero). Padding is
@@ -199,7 +201,7 @@ It imports built-in modules by the capability they expose:
   line numbers, not for its buttons or list captions.
   The example's `theme.lua` defines the palette, spacing and named styles.
   A node's explicit fields override its `style` table; only `font` and `color`
-  inherit through child boxes. Styles do not set dimensions, actions or content.
+  inherit through child boxes. `fill_opacity` is 0–255 (default 255). Styles do not set dimensions, actions or content.
   Set `monospace_font` to an absolute font path on the surface (the clipboard
   forwards this from its theme) to select another face. If it cannot be loaded,
   Wayspot logs the failure and uses the bundled monospace face.
@@ -252,10 +254,10 @@ The bar uses three resident modules:
   fallback locations. Missing icons still get a dot. Click an icon to activate
   its app, or right-click for its menu. A menu-only icon opens its menu on
   either click. The canary uses a neutral heading when the app has no title.
-  Menus grow to 12 visible rows where they fit; the scrollbar shows overflow
-  and the wheel scrolls the list beneath a fixed highlight slot. Arrow keys
-  move the highlight instead. Submenus open beside their
-  painted row, flipping inward at the display edge. Left or Escape closes
+  Menus grow to 12 visible rows where they fit. A faint thumb overlays the
+  right edge only when they overflow. The wheel scrolls the list beneath a
+  fixed highlight slot; arrow keys move the highlight instead. Submenus open
+  beside their painted row, flipping inward at the display edge. Left or Escape closes
   one submenu, while selecting a leaf closes the whole tray menu.
   Lua supplies the menu view and optional `height_for_rows(count)`, bounded by
   the popup's configured height.

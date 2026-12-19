@@ -96,13 +96,12 @@ return function()
                 }
             end
             local body_height = height - 2 * inset - header - gap
-            local rows, track
+            local rows
             if menu then
                 slots = math.min(max_rows, (body_height + gap) // (row_height + gap))
                 reveal_selected()
                 local clipped = slots > 0 and #menu.rows > slots
-                local rail, rail_gap = 4, 5
-                local list_width = width - 2 * inset - (clipped and rail + rail_gap or 0)
+                local list_width = width - 2 * inset
                 rows = layout.rows {
                     width = list_width, height = body_height, row_height = row_height, gap = gap,
                     children = function(capacity)
@@ -134,12 +133,12 @@ return function()
                 if clipped then
                     local thumb = math.max(12, body_height * slots // #menu.rows)
                     local offset = (body_height - thumb) * (first - 1) // (#menu.rows - slots)
-                    local segments = {}
-                    if offset > 0 then segments[1] = text.new { height = offset } end
-                    segments[#segments + 1] = text.new { height = thumb, radius = 2, fill = 0x9bb5df }
-                    track = layout.column { width = rail, height = body_height, fill = 0x263651, children = segments }
+                    rows = layout.overlay {
+                        height = body_height, base = rows, x = list_width - 4, y = offset,
+                        decoration = text.new { width = 2, height = thumb, radius = 1,
+                            fill = 0x9bb5df, fill_opacity = 36 },
+                    }
                 end
-                rows = layout.row { height = body_height, gap = rail_gap, children = { rows, track } }
             end
             return layout.column { width = width, height = height, padding = inset, gap = gap,
                 fill = 0x121a29, children = { heading, rows },

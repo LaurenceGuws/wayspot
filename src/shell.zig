@@ -271,6 +271,7 @@ pub const Node = struct {
     radius: u32 = 0,
     corner_style: Render.CornerStyle = .circular,
     fill: ?u32 = null,
+    fill_opacity: u8 = 255,
     hover: ?u32 = null,
     selection_fill: ?u32 = null,
     color: u32 = 0xffffff,
@@ -405,6 +406,8 @@ pub const Frame = struct {
                 } else if (eq(key, "app_image")) {
                     if (node.image != null) return error.MultipleImageSources;
                     node.image = .{ .app = try number(entry.value, std.math.maxInt(u32)) };
+                } else if (eq(key, "fill_opacity")) {
+                    node.fill_opacity = @intCast(try number(entry.value, 255));
                 } else if (eq(key, "corner_style")) {
                     const style = entry.value.string() orelse return error.ExpectedString;
                     node.corner_style = std.meta.stringToEnum(Render.CornerStyle, style) orelse return error.CornerStyle;

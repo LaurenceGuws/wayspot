@@ -6,7 +6,7 @@ local function copy(from)
 end
 
 -- Styles are just reusable values. Geometry and actions are authored on the box.
-local style_fields = { "padding", "text_align", "font", "color", "fill", "hover", "selection_fill", "radius", "corner_style", "overflow" }
+local style_fields = { "padding", "text_align", "font", "color", "fill", "fill_opacity", "hover", "selection_fill", "radius", "corner_style", "overflow" }
 local allowed_style = {}
 for _, field in ipairs(style_fields) do allowed_style[field] = true end
 
@@ -245,6 +245,11 @@ local modules = {
     ["wattle.layout"] = {
         row = function(spec) return stack(spec, false) end,
         column = function(spec) return stack(spec, true) end,
+        overlay = function(spec)
+            local node = box(spec)
+            node.overlay = { base = assert(spec.base), decoration = assert(spec.decoration), x = spec.x or 0, y = spec.y or 0 }
+            return node
+        end,
         rows = function(spec)
             local node = box(spec)
             local gap = spec.gap or 0
@@ -316,19 +321,20 @@ local function action_available(action)
     return focus_allowed
 end
 
+local function pixels(n, message)
+    assert(type(n) == "number" and n >= 0 and n <= 8192 and n % 1 == 0, message)
+    return n
+end
+
 local function padding(value)
-    local function pixels(n)
-        assert(type(n) == "number" and n >= 0 and n <= 8192 and n % 1 == 0, "padding must be nonnegative logical pixels")
-        return n
-    end
     if type(value) == "number" then
-        local n = pixels(value)
+        local n = pixels(value, "padding must be nonnegative logical pixels")
         return { n, n, n, n }
     end
     assert(type(value) == "table", "expected padding number or sides")
     for side in pairs(value) do
         assert(side == "top" or side == "right" or side == "bottom" or side == "left", "unknown padding side")
-        pixels(value[side])
+        pixels(value[side], "padding must be nonnegative logical pixels")
     end
     return { value.top or 0, value.right or 0, value.bottom or 0, value.left or 0 }
 end
@@ -359,7 +365,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset,
-            text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, color = color,
+            text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
             hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }
     end
@@ -375,6 +381,20 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
             local count, top, span = row_geometry(inner_h, node.rows.height, node.rows.gap, i)
             assert(count, "row exceeds list bounds")
             resolve(row, inner_x, inner_y + top, inner_w, span, frame, depth + 1, font, color)
+        end
+    end
+    if node.overlay then
+        local overlay = node.overlay
+        local dx, dy = overlay.x, overlay.y
+        pixels(dx, "overlay x must be nonnegative logical pixels")
+        pixels(dy, "overlay y must be nonnegative logical pixels")
+        assert(dx < inner_w and dy < inner_h, "overlay origin is outside the box")
+        resolve(overlay.base, inner_x, inner_y, inner_w, inner_h, frame, depth + 1, font, color)
+        local first = #frame + 1
+        resolve(overlay.decoration, inner_x + dx, inner_y + dy, inner_w - dx, inner_h - dy, frame, depth + 1, font, color)
+        -- A decoration paints last but cannot obscure the base's event targets.
+        for i = first, #frame do
+            assert(not frame[i].action and not frame[i].secondary and not frame[i].search_field, "overlay decoration must be passive")
         end
     end
     if node.children then
