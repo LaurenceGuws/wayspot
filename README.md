@@ -143,7 +143,8 @@ gap. `"start"` and `"end"` align to the bar's outer edges; omitting `align`
 aligns to the button. This does not give the surface a parent. The canary uses its per-output bar margin for
 Apps, Clipboard, and the root tray menu. The tray gap is transparent and
 outside its input region, so the XDG popup itself can stay attached.
-Nested tray menus keep their row anchor.
+Nested tray menus keep their row anchor. Apps and Clipboard use the same
+continuous outer corners as the taskbar.
 Shortcuts and the CLI keep normal centered placement. The canary assumes
 its bar is the only panel on that output edge; where logical output geometry
 is missing or the bar is inset, placement falls back to centering.

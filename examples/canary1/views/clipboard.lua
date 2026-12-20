@@ -221,6 +221,7 @@ return function()
 
     return layer.new {
         width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "text",
+        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         on_scroll = history_scroll,
         view = function()
             local width, height = layer.size()

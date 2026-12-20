@@ -61,6 +61,7 @@ return function()
 
     return layer.new {
         width = 360, height = 302,
+        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         on_key = launcher_key, on_scroll = launcher_scroll, key_repeat = "text",
         view = function()
             local width, height = layer.size()

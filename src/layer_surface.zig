@@ -722,6 +722,7 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
             .anchor = if (placed != null) .{ .top = true, .left = true } else .{},
             // A positioned overlay uses full-output coordinates and does not reserve any space.
             .exclusive_zone = if (placed != null) -1 else 0,
+            .alpha = spec.radius != 0,
             .margin = if (placed) |at| .{ at.y, 0, 0, at.x } else @splat(0),
             .keyboard = .none,
             .keyboard_mutable = true,

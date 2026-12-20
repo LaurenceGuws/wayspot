@@ -206,7 +206,7 @@ pub const Layer = struct {
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "on_scroll") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat")))
+            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "on_scroll") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat") or eq(key, "radius") or eq(key, "corner_style")))
                 return error.SurfaceConfig;
             if (role == .banner and !(eq(key, "view") or eq(key, "output") or eq(key, "edge") or eq(key, "align") or eq(key, "width") or eq(key, "height") or eq(key, "margin")))
                 return error.NotificationBannerConfig;
