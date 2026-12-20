@@ -96,7 +96,43 @@ local function menu_view(raw)
     return view
 end
 
+-- A view can display the request, but editing its table cannot change its ticket.
+local portal_context
+local function portal_action(request, kind, window_id)
+    local context = portal_context
+    assert(context and context.request == request and context.ticket, "expected a live portal request")
+    assert(context.count < 32, "too many portal actions in one frame")
+    context.count = context.count + 1
+    local token = {}
+    context.actions[token] = { kind = kind, id = window_id or context.ticket, generation = context.ticket }
+    return token
+end
+
+local function private_portal_action(token)
+    return portal_context and portal_context.actions and portal_context.actions[token]
+end
+
 local modules = {
+    ["wayspot.portal"] = {
+        pending = function()
+            assert(extent and extent.transient, "portal.pending() requires a consent surface")
+            local view = extent.portal_request
+            if not view or view.phase ~= "choosing" then return nil end
+            local context = portal_context
+            assert(context, "portal consent context missing")
+            if not context.request then
+                context.request = { app_id = view.app_id, target = view.target }
+                context.ticket = view.ticket
+            end
+            return context.request
+        end,
+        approve = function(request, window_id)
+            assert(type(window_id) == "number" and window_id > 0 and math.type(window_id) == "integer",
+                   "expected a selected window ID")
+            return portal_action(request, "portal_approve", window_id)
+        end,
+        cancel = function(request) return portal_action(request, "portal_cancel") end,
+    },
     ["wattle.field"] = {
         new = function(spec)
             assert(extent and extent.transient, "field.new() requires an open transient surface")
@@ -409,7 +445,8 @@ end
 
 local function action_available(action)
     if not action then return true end
-    if tray_action(action) then return true end
+    if tray_action(action) or private_portal_action(action) then return true end
+    if action.kind == "portal_approve" or action.kind == "portal_cancel" then return false end
     if action.kind == "tray_activate" or action.kind == "tray_menu" then return tray_allowed end
     if action.kind == "tray_invoke" or action.kind == "tray_navigate" or action.kind == "tray_back" then return false end
     if action.kind == "notification_dismiss" then return notification_allowed end
@@ -468,7 +505,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset, control_icon = node.control_icon,
             text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
-            hover = node.hover, expanded_fill = node.expanded_fill, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
+            hover = node.hover, expanded_fill = node.expanded_fill, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or private_portal_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }
     end
     if node.child then
@@ -561,20 +598,22 @@ local function wrap(spec)
         wrap(spec.popup)
     end
     assert(type(spec.view) == "function", "layer.view must be a function")
-    local context = {}
+    local context, consent = {}, {}
     if spec.on_key ~= nil then
         local on_key = spec.on_key
         assert(type(on_key) == "function", "layer.on_key must be a function")
         spec.on_key = function(key)
+            portal_context = consent
             local result = on_key(key)
+            portal_context = nil
             if result == leave_keyboard then return { leave = true } end
             if result == clear_field then return { clear_field = true } end
             if result == true then return { redraw = true } end
             if not result then return {} end
-            tray_context = context
+            tray_context, portal_context = context, consent
             local valid = type(result) == "table" and action_available(result)
-            local packed = valid and (tray_action(result) or result)
-            tray_context = nil
+            local packed = valid and (tray_action(result) or private_portal_action(result) or result)
+            tray_context, portal_context = nil, nil
             assert(valid, "invalid keyboard action")
             return { action = packed }
         end
@@ -583,7 +622,8 @@ local function wrap(spec)
     spec.view = function(frame)
         context.previous_view, context.previous_raw = context.view, context.raw
         context.view, context.raw, context.actions = nil, nil, nil
-        tray_context = context
+        tray_context, portal_context = context, consent
+        consent.request, consent.ticket, consent.actions, consent.count = nil, nil, frame.portal_request and {} or nil, 0
         input, extent, needs_snowman, needs_notifications, needs_tray = frame.desktop, frame, false, false, false
         frame.icon_set, frame.icon_requests = {}, {}
         app_image_allowed, clipboard_image_allowed = false, nil
@@ -591,7 +631,7 @@ local function wrap(spec)
         input, extent = nil, nil
         local nodes = {}
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
-        tray_context = nil
+        tray_context, portal_context = nil, nil
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, notification_icon_requested = frame.needs_notification_icon or false,
                  apps = frame.needs_apps or false,

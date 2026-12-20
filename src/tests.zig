@@ -18,6 +18,7 @@ test {
         @import("notifications/history.zig"),
         @import("notifications/root.zig"),
         @import("notifications/sound.zig"),
+        @import("portal/bus.zig"),
         @import("resident.zig"),
         @import("layer_surface.zig"),
         @import("snowman.zig"),

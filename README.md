@@ -383,3 +383,26 @@ wayspot completion bash
 
 This prints a registration script. The supported shells are Bash, Fish, Zsh,
 Nushell, and PowerShell.
+
+### Experimental screenshot portal
+
+`examples/portal/wayspot.lua` is a standalone, opt-in consent profile. It
+uses `require("wayspot.portal")` to display a pending request and author
+the approve and cancel buttons. Only input on the dedicated consent
+surface can approve a capture. The native service owns the request,
+timeout, source selection check, and export; Lua never gets a file path
+or a D-Bus address.
+
+The profile opts in with `portal = "screenshot"`, naming one entry in
+`surfaces`. The current backend offers **window screenshots only**, from
+the consent surface's workspace on Snowman. It uses Snowman's existing
+capture command and returns a PNG from the user's runtime directory.
+Exports are session-scoped, with at most 32 successful exports per
+resident run. It does not capture audio, record, or provide ScreenCast,
+PickColor or remote desktop.
+
+The example `wayspot.portal` descriptor is not installed or selected by
+default. In a private portal session, route only
+`org.freedesktop.impl.portal.Screenshot=wayspot` and keep the existing
+Access, permissions and documents services. Do not replace the public
+`xdg-desktop-portal` service or change the ScreenCast route.

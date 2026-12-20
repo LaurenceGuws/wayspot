@@ -28,6 +28,8 @@ const posix = std.posix;
 const Self = @This();
 
 const Shell = @import("shell.zig");
+const Portal = @import("portal/request.zig");
+const PortalCapture = @import("portal/capture.zig");
 const SearchField = @import("search_field.zig");
 const SearchPaste = @import("search_paste.zig");
 const SurfaceName = @import("surface_name.zig");
@@ -197,6 +199,7 @@ const Panel = struct {
     visible_image: ?PreviewImage = null,
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
+    portal_request: ?Portal.View = null,
     standalone: bool = false,
     keyboard: enum { idle, requesting, focused, releasing } = .idle,
     keyboard_deadline: ?u64 = null,
@@ -236,6 +239,7 @@ const Panel = struct {
                 .keyboard_focused = focused,
                 .popup_visible = panel.popup_visible,
                 .active_surface = panel.active_surface,
+                .portal_request = if (panel.portal_request) |*request| request else null,
                 .transient = panel.standalone or panel.popup_visible and panel.clipboard != null,
                 .keyboard_mode = if (focused) if (panel.keyboard_mode) |*mode| mode.text() else null else null,
                 .notification_count = if (panel.notifications) |service| service.activeCount() else null,
@@ -481,6 +485,8 @@ arena: std.mem.Allocator,
 plan: ?Shell.Plan,
 surfaces: []const Shell.NamedSurface,
 overlay: ?Overlay = null,
+portal_prompt: ?struct { name: SurfaceName, request: Portal.View } = null,
+portal_intent: ?union(enum) { approve: PortalCapture.Selection, cancel: Portal.Ticket } = null,
 next_surface: ?Invocation = null,
 placement: ?Placement = null,
 environment: *const std.process.Environ.Map,
@@ -778,6 +784,36 @@ fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, s
     };
 }
 
+/// Only this explicit surface invocation receives a portal ticket.
+pub fn openPortalPrompt(self: *Self, name: SurfaceName, request: Portal.View, now: u64) !void {
+    if (!self.mounted or self.portal_prompt != null or self.overlay != null or
+        self.placement != null or self.next_surface != null or self.popup != null or self.receipt >= 0)
+        return error.PortalSurfaceBusy;
+    const spec = self.namedLayer(name) orelse return error.SurfaceUnavailable;
+    self.portal_prompt = .{ .name = name, .request = request };
+    errdefer self.portal_prompt = null;
+    const endpoint = self.endpoint orelse try Snowman.Endpoint.init(self.environment, (try self.displayPoll()).fd);
+    const watch = try endpoint.subscribe(self.allocator);
+    errdefer Snowman.close(watch);
+    try self.openOverlay(.{ .name = name }, spec, now);
+    // Get a fresh inventory even when no taskbar exists or no window changed.
+    Snowman.close(self.watch);
+    self.watch = watch;
+    self.endpoint = endpoint;
+    self.watch_attempted = true;
+}
+
+/// Withdraw the exact consent overlay without toggling other surfaces.
+pub fn closePortalPrompt(self: *Self) void {
+    self.portal_prompt = null;
+    self.portal_intent = null;
+    if (self.overlay) |*overlay| {
+        if (overlay.panel.portal_request == null) return;
+        overlay.panel.portal_request = null;
+        overlay.retire = true;
+    }
+}
+
 /// Open or close one Lua-authored overlay without a launcher reference.
 pub fn toggleSurface(self: *Self, name: SurfaceName, now: u64) !void {
     try self.toggleInvocation(.{ .name = name, .follow_keyboard = true }, now);
@@ -902,6 +938,7 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
         .output_len = target.len,
         .standalone = true,
         .active_surface = name,
+        .portal_request = if (self.portal_prompt) |prompt| if (std.meta.eql(prompt.name, name)) prompt.request else null else null,
         .clipboard = .{ .base = self.clipboard_base, .session = self.clipboard_base },
     } };
     @memcpy(self.overlay.?.panel.output[0..target.len], target);
@@ -938,6 +975,7 @@ fn turnOverlay(self: *Self, now: u64) !void {
             self.closeClipboardRequest();
             panel.close();
             self.overlay = null;
+            self.portal_prompt = null;
             self.updateOpenSurface(null);
         }
     }
@@ -979,6 +1017,15 @@ pub fn observe(self: *Self) !void {
         }
         panel.snapshot = current;
         if (panel.view.snowman) panel.refresh(self.vm);
+    };
+    if (self.overlay) |*live| if (live.panel.portal_request != null) {
+        const panel = &live.panel;
+        const current = report.project(panel.output[0..panel.output_len]);
+        if (panel.snapshot) |*prior| {
+            if (!same(&prior.incarnation, &current.incarnation)) return error.DesktopIncarnationChanged;
+        }
+        panel.snapshot = current;
+        self.refreshTransient(panel);
     };
     if (self.popup) |*live| if (live.active().view.snowman) self.refreshPopup();
 }
@@ -1225,6 +1272,7 @@ pub fn snowmanUnavailable(self: *Self) void {
     self.watch = -1;
     self.receipt = -1;
     self.endpoint = null;
+    self.closePortalPrompt();
     self.deadline = null;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         panel.snapshot = null;
@@ -1985,6 +2033,17 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         },
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
+        },
+        .portal_approve => |choice| {
+            const request = panel.portal_request orelse return;
+            if (request.ticket != choice.ticket or self.portal_intent != null) return;
+            const snapshot = if (panel.snapshot) |*value| value else return;
+            if (!snapshot.contains(.{ .kind = .window, .id = choice.window })) return;
+            self.portal_intent = .{ .approve = .{ .ticket = choice.ticket, .window = choice.window, .incarnation = snapshot.incarnation } };
+        },
+        .portal_cancel => |ticket| {
+            const request = panel.portal_request orelse return;
+            if (request.ticket == ticket and self.portal_intent == null) self.portal_intent = .{ .cancel = ticket };
         },
         .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
 

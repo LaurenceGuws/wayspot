@@ -4,6 +4,7 @@ const posix = std.posix;
 const Control = @import("control.zig");
 const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
+const Portal = @import("portal/root.zig").Service;
 const Notification = @import("notifications/root.zig").Service;
 const wallpaper_service = @import("wallpaper/service.zig");
 const Wallpaper = wallpaper_service.Service;
@@ -27,6 +28,8 @@ const PollSet = std.enums.EnumArray(enum {
     listener,
     client,
     notifications,
+    portal_bus,
+    portal_child,
     tray,
     tray_feed,
     tray_menu,
@@ -47,6 +50,7 @@ pub const Config = struct {
     shell: ?[]const u8 = null,
     picker: bool = true,
     notifications: bool = true,
+    portal: ?SurfaceName = null,
     tray: bool = true,
     tray_item: ?SurfaceName = null,
     icon_theme: []const u8 = "hicolor",
@@ -152,6 +156,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
         if (std.mem.eql(u8, key, "notifications")) {
             config.notifications = entry.value.boolean() orelse return error.ExpectedBoolean;
+        } else if (std.mem.eql(u8, key, "portal")) {
+            config.portal = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "tray")) {
             config.tray = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "tray_item")) {
@@ -189,6 +195,11 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
         for (config.surfaces) |surface| {
             if (std.mem.eql(u8, target.slice(), surface.name.slice())) break;
         } else return error.TrayItemRequiresNamedSurface;
+    }
+    if (config.portal) |target| {
+        for (config.surfaces) |surface| {
+            if (std.meta.eql(target, surface.name)) break;
+        } else return error.PortalRequiresNamedSurface;
     }
     return config;
 }
@@ -284,7 +295,7 @@ fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
 
 fn sameServices(startup: Config, next: Config) bool {
     if (startup.notifications != next.notifications or startup.tray != next.tray or
-        !std.meta.eql(startup.tray_item, next.tray_item) or !std.mem.eql(u8, startup.icon_theme, next.icon_theme)) return false;
+        !std.meta.eql(startup.portal, next.portal) or !std.meta.eql(startup.tray_item, next.tray_item) or !std.mem.eql(u8, startup.icon_theme, next.icon_theme)) return false;
     if (startup.clipboard) |before| {
         const after = next.clipboard orelse return false;
         if (!std.mem.eql(u8, before.directory, after.directory) or !std.meta.eql(before.limits, after.limits)) return false;
@@ -424,6 +435,14 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         panel.clipboard_images = &clipboard.images;
     };
     defer if (layer) |panel| panel.close();
+    var portal: ?Portal = if (config.portal) |surface| blk: {
+        if (layer == null) break :blk null;
+        break :blk Portal.open(surface) catch |err| failed: {
+            std.log.warn("portal unavailable: {t}", .{err});
+            break :failed null;
+        };
+    } else null;
+    defer if (portal) |*service| service.close(init.io, layer);
     if (layer) |panel| if (app_icons) |*cache| {
         panel.app_icons = cache;
     };
@@ -439,6 +458,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     std.log.info("WAYSPOT | powered by Zig | Startup: {d} µs (resident entry -> event loop)", .{startup_us});
     while (true) {
         const tick = now(init.io);
+        if (portal) |*service| service.advance(init, layer, tick) catch |err| {
+            std.log.warn("portal retired: {t}", .{err});
+            service.close(init.io, layer);
+            portal = null;
+        };
         if (notifications) |*service| {
             const signaled = try service.expire(tick);
             if (notification_ready or signaled or due(service.wake(), tick)) {
@@ -677,6 +701,10 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         const time = now(init.io);
         var timeout: ?u64 = if (notification_ready or tray_ready or tray_started) 0 else null;
         if (layer) |panel| if (panel.dismiss_generation != null) shorten(&timeout, 0);
+        if (portal) |*service| {
+            if (service.bus_ready or service.child_ready) shorten(&timeout, 0);
+            if (service.wake()) |end| shorten(&timeout, end -| time);
+        }
         if (notifications) |*service| if (service.wake()) |end| shorten(&timeout, end -| time);
         if (wallpaper_deadline) |end| shorten(&timeout, end -| time);
         if (tray_retry) |end| shorten(&timeout, end -| time);
@@ -699,11 +727,19 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 };
             }
         }
+        const portal_bus = if (portal) |*service| service.bus.interest() catch |err| blk: {
+            std.log.warn("portal bus retired: {t}", .{err});
+            service.close(init.io, layer);
+            portal = null;
+            break :blk pollFd(-1);
+        } else pollFd(-1);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
             .client = pollFd(control.client),
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
+            .portal_bus = portal_bus,
+            .portal_child = pollFd(if (portal) |*service| service.childFd() else -1),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .tray_feed = pollFd(if (tray_feed) |*feed| feed.fd else -1),
             .tray_menu = pollFd(if (tray_feed) |*feed| feed.menuFd() else -1),
@@ -725,6 +761,10 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         }
         control_ready = fds.get(.listener).revents != 0 or fds.get(.client).revents != 0;
         notification_ready = notification_ready or fds.get(.notifications).revents != 0;
+        if (portal) |*service| {
+            service.bus_ready = service.bus_ready or fds.get(.portal_bus).revents != 0;
+            service.child_ready = service.child_ready or fds.get(.portal_child).revents != 0;
+        }
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
         if (candidate) |pending| if (pending.layer) |panel| if (fds.get(.reload_display).revents != 0) {
