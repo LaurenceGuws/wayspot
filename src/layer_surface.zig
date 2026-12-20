@@ -1546,31 +1546,35 @@ fn mount(self: *Self) !bool {
         const name = spec.output orelse outputs[0].name;
         const output = self.display.outputNamed(name) orelse return error.LayerOutputMissing;
         const margin: i32 = @intCast(spec.margin);
-        const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer = .{
-            .output = output,
-            .namespace = "wayspot-shell",
-            .level = .top,
-            .anchor = .{
-                .top = spec.edge == .top or spec.fill_height,
-                .bottom = spec.edge == .bottom or spec.fill_height,
-                .left = spec.edge == .left or spec.fill_width,
-                .right = spec.edge == .right or spec.fill_width,
+        const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
+            .layer = .{
+                .output = output,
+                .namespace = "wayspot-shell",
+                .level = .top,
+                .anchor = .{
+                    .top = spec.edge == .top or spec.fill_height,
+                    .bottom = spec.edge == .bottom or spec.fill_height,
+                    .left = spec.edge == .left or spec.fill_width,
+                    .right = spec.edge == .right or spec.fill_width,
+                },
+                // Layer-shell adds the anchored outer margin to the zone itself.
+                .exclusive_zone = if (!spec.reserve) 0 else @intCast(spec.reserve_gap + switch (spec.edge) {
+                    .top, .bottom => spec.height,
+                    .left, .right => spec.width,
+                }),
+                .alpha = spec.radius != 0,
+                .keyboard = .none,
+                .keyboard_mutable = spec.on_key != null or spec.popup != null,
+                .margin = .{
+                    if (spec.edge == .top or spec.fill_height) margin else 0,
+                    if (spec.edge == .right or spec.fill_width) margin else 0,
+                    if (spec.edge == .bottom or spec.fill_height) margin else 0,
+                    if (spec.edge == .left or spec.fill_width) margin else 0,
+                },
+                .fill_width = spec.fill_width,
+                .fill_height = spec.fill_height,
             },
-            .exclusive_zone = if (!spec.reserve) 0 else @intCast(switch (spec.edge) {
-                .top, .bottom => spec.height,
-                .left, .right => spec.width,
-            }),
-            .keyboard = .none,
-            .keyboard_mutable = spec.on_key != null or spec.popup != null,
-            .margin = .{
-                if (spec.edge == .top or spec.fill_height) margin else 0,
-                if (spec.edge == .right or spec.fill_width) margin else 0,
-                if (spec.edge == .bottom or spec.fill_height) margin else 0,
-                if (spec.edge == .left or spec.fill_width) margin else 0,
-            },
-            .fill_width = spec.fill_width,
-            .fill_height = spec.fill_height,
-        } });
+        });
         var panel: Panel = .{
             .allocator = self.allocator,
             .config = spec,
@@ -2598,9 +2602,16 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     }
     const pixels = std.mem.sliceAsBytes(frame.pixels);
     const target = try render.Target.init(pixels, .{ .width_px = frame.layout.extent.width, .height_px = frame.layout.extent.height, .stride_bytes = frame.layout.stride, .max_bytes = pixels.len });
-    const viewport = try render.Viewport.fit(target, .{ .width = frame.logical.width, .height = frame.logical.height });
+    const logical: render.Extent = .{ .width = frame.logical.width, .height = frame.logical.height };
+    // Rounded layers use the full configured viewport, including any last
+    // fractional-scale pixel; no opaque letterbox may surround the shape.
+    const viewport: render.Viewport = if (self.config.radius != 0) .{
+        .logical = logical,
+        .physical = .{ .x = 0, .y = 0, .width = target.width_px, .height = target.height_px },
+    } else try render.Viewport.fit(target, logical);
     const pass = try self.renderer.begin(target, viewport);
-    errdefer pass.abort() catch |err| std.log.warn("layer paint retirement: {t}", .{err});
+    var painting = true;
+    errdefer if (painting) pass.abort() catch |err| std.log.warn("layer paint retirement: {t}", .{err});
     try pass.clear(rgb(0x10131e));
     const canvas = try pass.canvas();
     self.staged.count = 0;
@@ -2712,6 +2723,9 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
         if (node.action) |intent| self.staged.append(.{ .bounds = rect, .target = intent, .secondary_menu = node.secondary_menu });
     }
     try pass.end();
+    painting = false;
+    if (self.config.radius != 0)
+        try target.finishRounded(viewport, @floatFromInt(self.config.radius), self.config.corner_style);
 }
 
 test "painted task targets include only their actual logical geometry" {

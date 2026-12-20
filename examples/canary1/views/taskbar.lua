@@ -26,7 +26,9 @@ local function taskbar(output)
 
     return layer.new {
         output = output.name,
-        edge = "bottom", width = "fill", height = bar_height, margin = 8, reserve = true,
+        edge = "bottom", width = "fill", height = bar_height, reserve = true,
+        margin = space.bar_gap, reserve_gap = space.bar_gap,
+        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         key_repeat = "navigation",
         popup = tray_menu(),
         on_key = function(key)

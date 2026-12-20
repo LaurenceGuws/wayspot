@@ -9,7 +9,7 @@ local palette = {
     shell_accent = 0x81e5c4, shell_active = 0x31537a, shell_action = 0x273151,
 }
 local space = {
-    inset = 12, pane_gap = 12, gap = 8, rows = 4, compact_inset = 8,
+    inset = 12, pane_gap = 12, gap = 8, rows = 4, compact_inset = 8, bar_gap = 6,
     horizontal = { left = 10, right = 10 }, compact_horizontal = { left = 8, right = 8 },
 }
 

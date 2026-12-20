@@ -159,6 +159,9 @@ pub const Layer = struct {
     fill_height: bool = false,
     margin: u32 = 0,
     reserve: bool = true,
+    reserve_gap: u32 = 0,
+    radius: u32 = 0,
+    corner_style: Render.CornerStyle = .circular,
     view: Lua.Callback,
     on_key: ?Lua.Callback = null,
     on_scroll: ?Lua.Callback = null,
@@ -221,6 +224,12 @@ pub const Layer = struct {
                 config.alignment = std.meta.stringToEnum(@FieldType(Layer, "alignment"), entry.value.string() orelse return error.ExpectedString) orelse return error.NotificationBannerConfig;
             } else if (eq(key, "reserve")) {
                 config.reserve = entry.value.boolean() orelse return error.ExpectedBoolean;
+            } else if (eq(key, "reserve_gap")) {
+                config.reserve_gap = try number(entry.value, 64);
+            } else if (eq(key, "radius")) {
+                config.radius = try number(entry.value, 64);
+            } else if (eq(key, "corner_style")) {
+                config.corner_style = std.meta.stringToEnum(Render.CornerStyle, entry.value.string() orelse return error.ExpectedString) orelse return error.CornerStyle;
             } else if (eq(key, "width") or eq(key, "height")) {
                 const fill = if (entry.value.string()) |text| eq(text, "fill") else false;
                 if (eq(key, "width")) {
@@ -236,7 +245,7 @@ pub const Layer = struct {
         }
         const horizontal = config.edge == .top or config.edge == .bottom;
         if (role == .banner and (!horizontal or config.fill_width or config.fill_height)) return error.NotificationBannerConfig;
-        if (!has_render or (config.key_repeat != .off and config.on_key == null) or config.width == 0 or config.height == 0 or
+        if (!has_render or (!config.reserve and config.reserve_gap != 0) or (config.key_repeat != .off and config.on_key == null) or config.width == 0 or config.height == 0 or
             @as(u64, config.width) * config.height > 4 * 1024 * 1024 or
             (config.fill_width and !horizontal) or (config.fill_height and horizontal))
             return error.LayerConfig;
