@@ -22,12 +22,14 @@ local previous_key, next_key = "Left", "Right"
 local function taskbar(output)
     -- Each output owns its own keyboard selection. Never derive logical size from mode pixels.
     local selected, visible_workspaces = nil, {}
-    local bar_height = output.logical and math.max(32, math.min(56, output.logical.height // 16)) or 44
+    local output_height = output.logical and output.logical.height
+    local bar_height = output_height and math.max(32, math.min(56, output_height // 16)) or 44
+    local bar_gap = space.bar_gap(output_height)
 
     return layer.new {
         output = output.name,
         edge = "bottom", width = "fill", height = bar_height, reserve = true,
-        margin = space.bar_gap, reserve_gap = space.bar_gap,
+        margin = bar_gap, reserve_gap = bar_gap,
         radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         key_repeat = "navigation",
         popup = tray_menu(),
