@@ -36,6 +36,7 @@ const PollSet = std.enums.EnumArray(enum {
     reload_display,
     layer_desktop,
     layer_focus,
+    layer_placement,
     layer_clipboard,
     search_paste,
 }, posix.pollfd);
@@ -712,6 +713,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .reload_display = reload_display,
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
             .layer_focus = pollFd(if (layer) |panel| panel.receipt else -1),
+            .layer_placement = pollFd(if (layer) |panel| panel.placementFd() else -1),
             .layer_clipboard = pollFd(if (layer) |panel| panel.clipboard_fd else -1),
             .search_paste = pollFd(if (layer) |panel| panel.searchPasteFd() else -1),
         });
@@ -744,6 +746,8 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             panel.receiveClipboard(init.io, now(init.io)) catch |err| retireLayer(&layer, err);
         if (layer) |panel| if (fds.get(.layer_focus).revents != 0)
             panel.receiveFocus() catch |err| std.log.warn("layer focus: {t}", .{err});
+        if (layer) |panel| if (fds.get(.layer_placement).revents != 0)
+            panel.receivePlacement(now(init.io));
         if (layer) |panel| panel.advanceRepeat(init.io) catch |err| retireLayer(&layer, err);
     }
 }

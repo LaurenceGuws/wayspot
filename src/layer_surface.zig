@@ -464,7 +464,10 @@ const Launcher = struct {
 const Invocation = struct {
     name: SurfaceName,
     launcher: ?Launcher = null,
+    follow_keyboard: bool = false,
 };
+
+const Placement = struct { fd: i32, name: SurfaceName, deadline: u64 };
 
 const Overlay = struct {
     name: SurfaceName,
@@ -479,6 +482,8 @@ plan: ?Shell.Plan,
 surfaces: []const Shell.NamedSurface,
 overlay: ?Overlay = null,
 next_surface: ?Invocation = null,
+placement: ?Placement = null,
+environment: *const std.process.Environ.Map,
 vm: *Shell.Runtime,
 domain: wattle.Domain,
 display: *Window.Display = undefined,
@@ -531,7 +536,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
         .max_total_texture_bytes = 32 * 1024 * 1024,
     } });
     errdefer renderer.deinit();
-    self.* = .{ .allocator = init.gpa, .arena = arena, .plan = plan, .surfaces = surfaces, .banner_spec = banner, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
+    self.* = .{ .allocator = init.gpa, .arena = arena, .environment = init.environ_map, .plan = plan, .surfaces = surfaces, .banner_spec = banner, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
         .surfaces = surface_limit,
         .buffers_per_surface = 3,
@@ -549,6 +554,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
 pub fn close(self: *Self) void {
     Snowman.close(self.watch);
     Snowman.close(self.receipt);
+    self.cancelPlacement();
     self.closeClipboardRequest();
     self.closeBanner();
     if (self.paste) |*paste| paste.close();
@@ -572,7 +578,7 @@ pub fn hasPresented(self: *const Self) bool {
 
 /// Refuse a swap while it would interrupt keyboard ownership or a clipboard draft.
 pub fn canReload(self: *const Self) bool {
-    if (self.receipt >= 0 or self.overlay != null or self.popup != null or self.next_surface != null or self.next_tray_popup != null) return false;
+    if (self.receipt >= 0 or self.overlay != null or self.popup != null or self.next_surface != null or self.placement != null or self.next_tray_popup != null) return false;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.keyboard != .idle or panel.after_leave != null or panel.after_paint != null) return false;
     };
@@ -774,13 +780,17 @@ fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, s
 
 /// Open or close one Lua-authored overlay without a launcher reference.
 pub fn toggleSurface(self: *Self, name: SurfaceName, now: u64) !void {
-    try self.toggleInvocation(.{ .name = name }, now);
+    try self.toggleInvocation(.{ .name = name, .follow_keyboard = true }, now);
 }
 
 fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
     const spec = self.namedLayer(invocation.name) orelse return error.SurfaceUnavailable;
     if (!self.mounted) return error.LayerNotReady;
     if (self.popup != null or self.receipt >= 0) return error.SurfaceKeyboardBusy;
+    if (self.placement) |pending| {
+        self.cancelPlacement();
+        if (std.meta.eql(pending.name, invocation.name)) return;
+    }
     if (self.overlay) |*live| {
         if (clipboardBusy(&live.panel)) return error.ClipboardActionPending;
         try self.leaveKeyboard(&live.panel, null, now);
@@ -788,7 +798,65 @@ fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
         self.next_surface = if (std.meta.eql(live.name, invocation.name)) null else invocation;
         return;
     }
+    try self.beginOverlay(invocation, spec, now);
+}
+
+fn beginOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64) !void {
+    if (invocation.follow_keyboard and invocation.launcher == null and spec.output == null) {
+        if (self.requestPlacement(invocation.name, now)) |_| return else |err| {
+            // On other compositors the command endpoint is not present.
+            if (err != error.CommandSocketUnavailable) std.log.info("keyboard output unavailable: {t}", .{err});
+        }
+    }
     try self.openOverlay(invocation, spec, now);
+}
+
+fn requestPlacement(self: *Self, name: SurfaceName, now: u64) !void {
+    const endpoint = self.endpoint orelse try Snowman.Endpoint.init(self.environment, (try self.displayPoll()).fd);
+    const fd = try endpoint.currentDesktop(self.allocator);
+    self.placement = .{ .fd = fd, .name = name, .deadline = now +| 300 };
+}
+
+fn cancelPlacement(self: *Self) void {
+    if (self.placement) |pending| Snowman.close(pending.fd);
+    self.placement = null;
+}
+
+/// Only an admitted standalone shortcut owns this one-shot observation.
+pub fn placementFd(self: *const Self) i32 {
+    return if (self.placement) |pending| pending.fd else -1;
+}
+
+/// Resolve the monitor before allocating a surface or asking for keyboard focus.
+pub fn receivePlacement(self: *Self, now: u64) void {
+    const pending = self.placement orelse return;
+    var buffer: [Snowman.max_reply]u8 = undefined;
+    var launcher: ?Launcher = null;
+    if (now < pending.deadline) {
+        const bytes = Snowman.receive(pending.fd, &buffer) catch |err| blk: {
+            std.log.info("keyboard output observation failed: {t}", .{err});
+            break :blk buffer[0..0];
+        };
+        const frame = bytes orelse return;
+        if (frame.len != 0) {
+            if (Snowman.Report.init(self.allocator, frame)) |report| {
+                defer report.deinit();
+                if (report.keyboardMonitor()) |name| {
+                    for (self.display.outputSnapshot()) |slot| {
+                        const output = slot orelse continue;
+                        if (!same(output.name, name)) continue;
+                        launcher = .{ .output = output.id };
+                        break;
+                    }
+                }
+            } else |err| std.log.info("keyboard output observation rejected: {t}", .{err});
+        }
+    }
+    self.cancelPlacement();
+    if (self.overlay != null or self.popup != null or self.receipt >= 0) return;
+    const spec = self.namedLayer(pending.name) orelse return;
+    self.openOverlay(.{ .name = pending.name, .launcher = launcher }, spec, now) catch |err|
+        std.log.warn("surface could not open on keyboard output: {t}", .{err});
 }
 
 fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64) !void {
@@ -875,7 +943,7 @@ fn turnOverlay(self: *Self, now: u64) !void {
     }
     if (self.overlay == null) if (self.next_surface) |pending| {
         self.next_surface = null;
-        if (self.namedLayer(pending.name)) |spec| self.openOverlay(pending, spec, now) catch |err|
+        if (self.namedLayer(pending.name)) |spec| self.beginOverlay(pending, spec, now) catch |err|
             std.log.warn("surface switch refused: {t}", .{err});
     };
 }
@@ -1653,6 +1721,7 @@ fn armRepeat(self: *Self, event: wattle.input.Event, now: u64) !void {
 pub fn wait(self: *const Self, now: u64) ?u64 {
     var timeout: ?u64 = self.startup_deadline orelse self.deadline;
     if (self.clipboard_deadline) |end| timeout = @min(timeout orelse end, end);
+    if (self.placement) |pending| timeout = @min(timeout orelse pending.deadline, pending.deadline);
     if (self.paste) |*paste| if (paste.interest()) |interest| {
         const end = (interest.deadline_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms;
         timeout = @min(timeout orelse end, end);
@@ -1771,6 +1840,7 @@ fn mount(self: *Self) !bool {
 
 /// Reconcile configured dimensions, route input, and publish each layer.
 pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
+    if (self.placement) |pending| if (now >= pending.deadline) self.receivePlacement(now);
     if (self.deadline) |end| if (now >= end) {
         Snowman.close(self.receipt);
         self.receipt = -1;

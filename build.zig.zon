@@ -4,7 +4,7 @@
     .fingerprint = 0x1bbfcaf57fa6a14e, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .snowman_client = .{ .url = "https://github.com/LaurenceGuws/artifacts/releases/download/snowman-client-v0.1.1/snowman-client-0.1.1.tar.gz", .hash = "snowman_client-0.1.1-8VrPimtbAQATOV2qlolKftPUjU28YnJMeXN0WzB6Yc0L" },
+        .snowman_client = .{ .url = "https://github.com/LaurenceGuws/artifacts/releases/download/snowman-client-v0.1.2/snowman-client-0.1.2.tar.gz", .hash = "snowman_client-0.1.2-8VrPisdcAQCxxgDpARZFRWek1l5xw3QEIZxROifQsqUq" },
         .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#b05f261816653ef7267036bd0a972b3ee7e0c07e", .hash = "lua_mod-0.1.0-dev-Y3AD4YqgAACvTBufiMV3P6gE0UsT80UhV7qwAUwLHenB" },
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
         .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#48038a087c1d6c45ce5ce74695ebb18665684442", .hash = "wattle-0.1.0-LJ0dhGWiuwEF-hfyMiR1FkymrECqTuw6G575u28oge2u" },

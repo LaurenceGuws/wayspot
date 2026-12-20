@@ -156,6 +156,11 @@ pub const Endpoint = struct {
         return self.send(allocator, .{ .schema = wire.schema, .operation = .desktop_get, .mapped = true, .follow = true });
     }
 
+    /// Obtain current local seat context before a shortcut can take focus.
+    pub fn currentDesktop(self: *const Endpoint, allocator: std.mem.Allocator) !i32 {
+        return self.send(allocator, .{ .schema = wire.schema, .operation = .desktop_get, .mapped = true });
+    }
+
     /// Send one sticky focus request for the exact incarnation.
     pub fn focus(self: *const Endpoint, allocator: std.mem.Allocator, incarnation: [32]u8, target: Target) !i32 {
         return self.send(allocator, .{
@@ -213,6 +218,32 @@ pub const Report = struct {
         self.parsed.deinit();
     }
 
+    /// Pick a monitor from this receipt alone; a stale remembered focused
+    /// window must not override the selected output on an empty workspace.
+    pub fn keyboardMonitor(self: Report) ?[]const u8 {
+        const data = self.parsed.value.data;
+        const human = data.human orelse return null;
+        if (human.interaction) |interaction| if (interaction.keyboard_focus) |focus| {
+            if (focus.mapped) if (focus.window_id) |id| {
+                for (data.windows) |window| {
+                    if (window.id != id or !window.mapped) continue;
+                    if (monitorName(data, window.output_id)) |name| return name;
+                    break;
+                }
+            };
+        };
+        return monitorName(data, human.target_output_id);
+    }
+
+    fn monitorName(data: desktop.Snapshot, output: ?u64) ?[]const u8 {
+        const id = output orelse return null;
+        for (data.monitors orelse &.{}) |monitor| {
+            if (monitor.enabled and monitor.logical_output_id == id and monitor.name.len != 0)
+                return monitor.name;
+        }
+        return null;
+    }
+
     /// Copy this output's workspace and windows for its view.
     pub fn project(self: Report, output: []const u8) Snapshot {
         const report = self.parsed.value;
@@ -260,6 +291,28 @@ fn parse(allocator: std.mem.Allocator, bytes: []const u8, output: []const u8) !S
     const report = try Report.init(allocator, bytes);
     defer report.deinit();
     return report.project(output);
+}
+
+test "keyboard output precedes the selected output, but remembered focus does not" {
+    const start =
+        \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","serial":1,"data":{
+        \\"incarnation_id":"0123456789abcdef0123456789abcdef","windows_mapped_filter":true,
+        \\"monitors":[{"name":"DP-1","enabled":true,"logical_output_id":1},
+        \\{"name":"HDMI-A-1","enabled":true,"logical_output_id":2}],
+        \\"workspaces":[],"windows":[{"id":7,"workspace_id":2,"mapped":true,"output_id":2,"title":"Editor","app_id":"edit"}],
+    ;
+    const inputs = [_]struct { human: []const u8, want: []const u8 }{
+        .{ .human = "\"human\":{\"target_output_id\":1,\"interaction\":{\"keyboard_focus\":{\"window_id\":7,\"mapped\":true}}}}}\n", .want = "HDMI-A-1" },
+        .{ .human = "\"human\":{\"target_output_id\":1,\"focused_window\":7,\"interaction\":{\"keyboard_focus\":null}}}}\n", .want = "DP-1" },
+        .{ .human = "\"human\":{\"target_output_id\":2,\"interaction\":{\"keyboard_focus\":{\"window_id\":999,\"mapped\":true}}}}}\n", .want = "HDMI-A-1" },
+    };
+    for (inputs) |case| {
+        const bytes = try std.mem.concat(std.testing.allocator, u8, &.{ start, case.human });
+        defer std.testing.allocator.free(bytes);
+        const report = try Report.init(std.testing.allocator, bytes);
+        defer report.deinit();
+        try std.testing.expectEqualStrings(case.want, report.keyboardMonitor().?);
+    }
 }
 
 test "desktop task projection uses exact output and human-owned workspaces" {
