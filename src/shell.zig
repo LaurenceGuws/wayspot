@@ -338,6 +338,7 @@ pub const Action = union(enum) {
     tray_navigate: MenuNavigation,
     notification_dismiss: u64,
     portal_approve: struct { ticket: Portal.Ticket, window: u64 },
+    portal_screen: struct { ticket: Portal.Ticket, output: u64 },
     portal_cancel: Portal.Ticket,
     app_launch: AppId,
     keyboard_capture: Capture,
@@ -753,6 +754,7 @@ pub const ViewState = struct {
     transient: bool = false,
     notification_count: ?u8 = null,
     portal_request: ?*const Portal.View = null,
+    portal_screens: []const Snowman.CaptureScreens.Entry = &.{},
     active_notification: ?*const Notice = null,
     notification_icon: ?u32 = null,
     tray: ?*const Tray.Snapshot = null,
@@ -824,6 +826,16 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     if (state.portal_request) |request| {
         try out.print(",portal_request={{ticket={d},target='{t}',phase='{t}',app_id=", .{ request.ticket, request.target, request.phase });
         try literal(&out, request.appId());
+        var app_label: [80]u8 = undefined;
+        try out.writeAll(",app_label=");
+        try literal(&out, trimmedLabel(&app_label, request.appId()));
+        try out.writeByte('}');
+        try out.writeAll(",portal_screens={");
+        for (state.portal_screens) |*screen| {
+            try out.print("{{id={d},name=", .{screen.id});
+            try literal(&out, screen.name());
+            try out.writeAll("},");
+        }
         try out.writeByte('}');
     }
     if (state.notification_count) |count| try out.print(",notification_count={d}", .{count});
@@ -1073,7 +1085,7 @@ fn menuRow(value: ?i32) !i32 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, portal_approve, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, portal_approve, portal_screen, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -1134,6 +1146,7 @@ fn action(value: Lua.Value) !Action {
         } },
         .notification_dismiss => .{ .notification_dismiss = target },
         .portal_approve => .{ .portal_approve = .{ .ticket = generation orelse return error.ViewAction, .window = target } },
+        .portal_screen => .{ .portal_screen = .{ .ticket = generation orelse return error.ViewAction, .output = target } },
         .portal_cancel => .{ .portal_cancel = generation orelse return error.ViewAction },
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },

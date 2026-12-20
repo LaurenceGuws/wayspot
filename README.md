@@ -26,6 +26,7 @@ wayspot apps terminal           # Search installed applications
 wayspot org.gnome.Nautilus.desktop  # Launch an exact desktop ID, if installed
 wayspot resident                # Start the configured services in the foreground
 wayspot resident status         # Inspect the resident for this Wayland session
+wayspot screenshot              # Choose a window or screen through the desktop portal
 wayspot surface toggle apps     # Toggle a named surface from the Lua profile
 wayspot popup toggle            # Toggle an authored bar-anchored popup
 wayspot notifications history   # Print retained notifications
@@ -112,9 +113,9 @@ From the checkout, use one resident in the current Wayland session:
 ./zig-out/bin/wayspot resident examples/canary1/wayspot.lua
 ```
 
-The [canary](examples/canary1/wayspot.lua) has three authored views: the
-bottom bar and two independent overlay surfaces, Apps and Clipboard. The
-bar's buttons do not own either overlay. Toggle them without clicking a bar:
+The [canary](examples/canary1/wayspot.lua) composes the bottom bar and
+independent Apps, Clipboard, and Screenshot views. The bar's buttons do not
+own the overlays. Apps and Clipboard can be toggled without clicking a bar:
 
 ```sh
 ./zig-out/bin/wayspot surface toggle apps
@@ -145,6 +146,9 @@ Apps, Clipboard, and the root tray menu. The tray gap is transparent and
 outside its input region, so the XDG popup itself can stay attached.
 Nested tray menus keep their row anchor. Apps and Clipboard use the same
 continuous outer corners as the taskbar.
+Screenshot opens only for a portal request, including `wayspot screenshot`.
+It shares the canary's floating surface theme and does not require the bar.
+
 Shortcuts and the CLI keep normal centered placement. The canary assumes
 its bar is the only panel on that output edge; where logical output geometry
 is missing or the bar is inset, placement falls back to centering.
@@ -386,23 +390,28 @@ Nushell, and PowerShell.
 
 ### Experimental screenshot portal
 
-`examples/portal/wayspot.lua` is a standalone, opt-in consent profile. It
-uses `require("wayspot.portal")` to display a pending request and author
+Set `screenshot_portal = true` in `examples/canary1/wayspot.lua` to opt in.
+Its screenshot view uses `require("wayspot.portal")` to display a pending request and author
 the approve and cancel buttons. Only input on the dedicated consent
 surface can approve a capture. The native service owns the request,
 timeout, source selection check, and export; Lua never gets a file path
 or a D-Bus address.
 
 The profile opts in with `portal = "screenshot"`, naming one entry in
-`surfaces`. The current backend offers **window screenshots only**, from
-the consent surface's workspace on Snowman. It uses Snowman's existing
-capture command and returns a PNG from the user's runtime directory.
+`surfaces`. The backend offers **Window** and **Screen**. With no requested target, the
+picker shows both. An application asking for one receives only that choice.
+Window selects a mapped window on the consent surface's workspace. Screen
+selects a currently enabled logical output and waits for the compositor
+to acknowledge that the picker was removed before starting a new frame
+capture. Both use the existing Snowman capture command and return a PNG
+from the user's runtime directory. `wayspot screenshot` drives the same
+public portal and prints the returned file URI.
 Exports are session-scoped, with at most 32 successful exports per
-resident run. It does not capture audio, record, or provide ScreenCast,
+resident run. It does not select regions, capture audio, record, or provide ScreenCast,
 PickColor or remote desktop.
 
-The example `wayspot.portal` descriptor is not installed or selected by
-default. In a private portal session, route only
+The `examples/canary1/wayspot.portal` descriptor is not installed or selected
+by default. In a private portal session, route only
 `org.freedesktop.impl.portal.Screenshot=wayspot` and keep the existing
 Access, permissions and documents services. Do not replace the public
 `xdg-desktop-portal` service or change the ScreenCast route.

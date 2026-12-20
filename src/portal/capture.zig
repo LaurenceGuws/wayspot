@@ -1,4 +1,4 @@
-//! Produce one private PNG from a user-selected, exact Snowman window.
+//! Produce one private PNG from a user-selected, exact Snowman source.
 const std = @import("std");
 const endpoint = @import("../snowman.zig").Endpoint;
 const Ticket = @import("request.zig").Ticket;
@@ -10,10 +10,13 @@ const max_path = 511;
 pub const uri_capacity = max_path * 3 + 8;
 const hex = "0123456789ABCDEF";
 
-/// The exact window in the compositor incarnation shown by the consent surface.
+/// Exact Window or Screen capture ID, resolved only from the receipt.
+pub const Source = union(enum) { window: u64, output: u64 };
+
+/// The exact source in the compositor incarnation shown by the consent surface.
 pub const Selection = struct {
     ticket: Ticket,
-    window: u64,
+    source: Source,
     incarnation: [32]u8,
 };
 
@@ -23,6 +26,7 @@ pub const Capture = struct {
     fd: std.posix.fd_t,
     ticket: Ticket,
     deadline: u64,
+    retiring: bool = false,
     path: [max_path]u8,
     len: usize,
 
@@ -47,27 +51,44 @@ pub const Capture = struct {
         result.len = path.len;
         result.ticket = selected.ticket;
         result.deadline = now +| lifetime_ms;
+        result.retiring = false;
         var id: [20]u8 = undefined;
-        const window = try std.fmt.bufPrint(&id, "{d}", .{selected.window});
+        const source_id = try std.fmt.bufPrint(&id, "{d}", .{switch (selected.source) {
+            .window, .output => |value| value,
+        }});
         // The command implements exclusive 0600 file creation and verifies the
         // compositor incarnation. Lua cannot provide argv, file paths or PIDs.
         const command = init.environ_map.get("WAYSPOT_SNOWMAN") orelse "/usr/local/bin/snowman";
         if (!std.fs.path.isAbsolute(command)) return error.InvalidSnowmanPath;
         result.child = try std.process.spawn(init.io, .{
-            .argv = &.{ command, "--socket", peer.path[0..peer.path_len], "--expect-incarnation", &selected.incarnation, "capture", "window", window, "--file", path },
+            .argv = &.{ command, "--socket", peer.path[0..peer.path_len], "--expect-incarnation", &selected.incarnation, "capture", @tagName(selected.source), source_id, "--file", path },
             .environ_map = init.environ_map,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
         });
         errdefer {
-            result.child.kill(init.io);
+            terminateOwnedChild(&result.child, init.io);
             result.remove(init.io);
         }
         const fd = linux.pidfd_open(result.child.id orelse return error.CaptureChildMissing, 0);
         if (linux.errno(fd) != .SUCCESS) return error.CaptureWaitUnavailable;
         result.fd = @intCast(fd);
         return result;
+    }
+
+    /// Signal the exact process without waiting inside the resident. The
+    /// child inherits the resident's blocked SIGTERM, so use unmaskable KILL.
+    pub fn cancel(self: *Capture) !void {
+        if (self.retiring) return;
+        while (true) switch (linux.errno(linux.pidfd_send_signal(self.fd, .KILL, null, 0))) {
+            .SUCCESS, .SRCH => {
+                self.retiring = true;
+                return;
+            },
+            .INTR => continue,
+            else => return error.CaptureCancelUnavailable,
+        };
     }
 
     /// Called only after pidfd readiness. The PNG remains available for export.
@@ -81,7 +102,7 @@ pub const Capture = struct {
     /// Reap unfinished work and delete anything not returned to the app.
     pub fn finish(self: *Capture, io: std.Io, retain: bool) void {
         defer @import("../snowman.zig").close(self.fd);
-        if (self.child.id != null) self.child.kill(io);
+        terminateOwnedChild(&self.child, io);
         if (!retain) self.remove(io);
     }
 
@@ -97,6 +118,21 @@ pub const Capture = struct {
         };
     }
 };
+
+fn terminateOwnedChild(child: *std.process.Child, io: std.Io) void {
+    const pid = child.id orelse return;
+    // A direct child that we have not reaped cannot have a recycled PID.
+    // Also covers spawn failure before a pidfd was acquired and shutdown.
+    while (true) switch (linux.errno(linux.kill(pid, .KILL))) {
+        .INTR => continue,
+        .SUCCESS, .SRCH => break,
+        else => |err| {
+            std.log.warn("capture termination: {t}", .{err});
+            break;
+        },
+    };
+    child.kill(io);
+}
 
 fn fileUri(path: []const u8, out: []u8) ![:0]const u8 {
     var writer: std.Io.Writer = .fixed(out);

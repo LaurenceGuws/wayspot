@@ -73,6 +73,35 @@ fn workspacePlan(data: desktop.Snapshot, workspace: desktop.Workspace) ?Plan {
     return .{ .width = width, .height = height, .retained = retained, .tiles = tiles };
 }
 
+/// Exact active logical screens for the consent picker; not Wayland registry IDs.
+pub const CaptureScreens = struct {
+    /// One advertised connector label and its exact capture ID.
+    pub const Entry = struct {
+        id: u64,
+        label: [64]u8 = @splat(0),
+        len: u8 = 0,
+
+        /// Borrow the admitted connector name.
+        pub fn name(self: *const Entry) []const u8 {
+            return self.label[0..self.len];
+        }
+    };
+
+    entries: [16]Entry = undefined,
+    count: usize = 0,
+
+    /// Borrow the current selectable screens.
+    pub fn rows(self: *const CaptureScreens) []const Entry {
+        return self.entries[0..self.count];
+    }
+
+    /// Reject a stale ID, including a disconnected or disabled monitor.
+    pub fn contains(self: *const CaptureScreens, id: u64) bool {
+        for (self.rows()) |entry| if (entry.id == id) return true;
+        return false;
+    }
+};
+
 /// One bounded projection of the current output's desktop state.
 pub const Snapshot = struct {
     incarnation: [32]u8 = undefined,
@@ -242,6 +271,27 @@ pub const Report = struct {
                 return monitor.name;
         }
         return null;
+    }
+
+    /// Copy the exact enabled logical outputs from the captured desktop receipt.
+    pub fn captureScreens(self: Report) CaptureScreens {
+        var result: CaptureScreens = .{};
+        const data = self.parsed.value.data;
+        for (data.monitors orelse &.{}) |monitor| {
+            if (!monitor.enabled or monitor.name.len == 0 or monitor.name.len > 64 or
+                !std.unicode.utf8ValidateSlice(monitor.name) or
+                std.mem.indexOfAny(u8, monitor.name, "\x00\r\n") != null) continue;
+            const id = monitor.logical_output_id orelse continue;
+            if (id == 0 or result.contains(id) or result.count == result.entries.len) continue;
+            if (!for (data.outputs) |output| {
+                if (output.id == id) break true;
+            } else false) continue;
+            var row: CaptureScreens.Entry = .{ .id = id, .len = @intCast(monitor.name.len) };
+            @memcpy(row.label[0..monitor.name.len], monitor.name);
+            result.entries[result.count] = row;
+            result.count += 1;
+        }
+        return result;
     }
 
     /// Copy this output's workspace and windows for its view.

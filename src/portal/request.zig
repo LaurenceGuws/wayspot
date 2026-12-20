@@ -8,11 +8,29 @@ pub const timeout_ms: u64 = 60_000;
 
 /// Screenshot v3 target values; the backend may select only one.
 pub const Target = enum(u32) {
+    choose = 0,
     screen = 1,
     window = 2,
     area = 4,
     active_window = 8,
 };
+
+/// Only the two complete, exact-source screenshot modes are advertised.
+pub const available_targets: u32 = @backingInt(Target.screen) | @backingInt(Target.window);
+
+/// Unknown or unimplemented wire flags aren't usable as individual targets.
+pub fn explicitTarget(value: u32) ?Target {
+    return switch (value) {
+        @backingInt(Target.screen) => .screen,
+        @backingInt(Target.window) => .window,
+        else => null,
+    };
+}
+
+/// An explicit app request cannot be widened by an authored picker.
+pub fn permits(requested: Target, selected: Target) bool {
+    return explicitTarget(@backingInt(selected)) != null and (requested == .choose or requested == selected);
+}
 
 /// Consent is single-use and precedes any pixel acquisition.
 pub const Phase = enum { choosing, capturing };
@@ -124,4 +142,13 @@ test "malformed app metadata never occupies the portal slot" {
     try std.testing.expectError(error.InvalidAppId, request.begin("\xff", .window, 0));
     try std.testing.expectError(error.InvalidAppId, request.begin(&(@as([161]u8, @splat('x'))), .window, 0));
     try std.testing.expect(request.view() == null);
+}
+
+test "a strict window request cannot turn into a screen" {
+    try std.testing.expect(!permits(.window, .screen));
+    try std.testing.expect(!permits(.screen, .window));
+    try std.testing.expect(permits(.choose, .window));
+    try std.testing.expect(permits(.choose, .screen));
+    try std.testing.expect(explicitTarget(available_targets) == null);
+    try std.testing.expect(explicitTarget(@backingInt(Target.area)) == null);
 }

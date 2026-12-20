@@ -200,6 +200,7 @@ const Panel = struct {
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
     portal_request: ?Portal.View = null,
+    portal_screens: Snowman.CaptureScreens = .{},
     standalone: bool = false,
     keyboard: enum { idle, requesting, focused, releasing } = .idle,
     keyboard_deadline: ?u64 = null,
@@ -240,6 +241,7 @@ const Panel = struct {
                 .popup_visible = panel.popup_visible,
                 .active_surface = panel.active_surface,
                 .portal_request = if (panel.portal_request) |*request| request else null,
+                .portal_screens = panel.portal_screens.rows(),
                 .transient = panel.standalone or panel.popup_visible and panel.clipboard != null,
                 .keyboard_mode = if (focused) if (panel.keyboard_mode) |*mode| mode.text() else null else null,
                 .notification_count = if (panel.notifications) |service| service.activeCount() else null,
@@ -814,6 +816,20 @@ pub fn closePortalPrompt(self: *Self) void {
     }
 }
 
+/// Fence overlay destruction before a separate screenshot connection can submit Capture.
+pub fn screenCaptureBarrier(self: *Self) !?u64 {
+    if (self.overlay != null) return null;
+    const next = self.display.syncs + 1;
+    try self.display.barrier();
+    try self.flush();
+    return next;
+}
+
+/// The compositor has processed the capture picker's queued destruction.
+pub fn screenCaptureReady(self: *const Self, barrier: u64) bool {
+    return self.display.syncs >= barrier and self.overlay == null;
+}
+
 /// Open or close one Lua-authored overlay without a launcher reference.
 pub fn toggleSurface(self: *Self, name: SurfaceName, now: u64) !void {
     try self.toggleInvocation(.{ .name = name, .follow_keyboard = true }, now);
@@ -1025,6 +1041,7 @@ pub fn observe(self: *Self) !void {
             if (!same(&prior.incarnation, &current.incarnation)) return error.DesktopIncarnationChanged;
         }
         panel.snapshot = current;
+        panel.portal_screens = report.captureScreens();
         self.refreshTransient(panel);
     };
     if (self.popup) |*live| if (live.active().view.snowman) self.refreshPopup();
@@ -2036,10 +2053,17 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         },
         .portal_approve => |choice| {
             const request = panel.portal_request orelse return;
-            if (request.ticket != choice.ticket or self.portal_intent != null) return;
+            if (request.ticket != choice.ticket or !Portal.permits(request.target, .window) or self.portal_intent != null) return;
             const snapshot = if (panel.snapshot) |*value| value else return;
             if (!snapshot.contains(.{ .kind = .window, .id = choice.window })) return;
-            self.portal_intent = .{ .approve = .{ .ticket = choice.ticket, .window = choice.window, .incarnation = snapshot.incarnation } };
+            self.portal_intent = .{ .approve = .{ .ticket = choice.ticket, .source = .{ .window = choice.window }, .incarnation = snapshot.incarnation } };
+        },
+        .portal_screen => |choice| {
+            const request = panel.portal_request orelse return;
+            if (request.ticket != choice.ticket or !Portal.permits(request.target, .screen) or self.portal_intent != null) return;
+            const snapshot = if (panel.snapshot) |*value| value else return;
+            if (!panel.portal_screens.contains(choice.output)) return;
+            self.portal_intent = .{ .approve = .{ .ticket = choice.ticket, .source = .{ .output = choice.output }, .incarnation = snapshot.incarnation } };
         },
         .portal_cancel => |ticket| {
             const request = panel.portal_request orelse return;

@@ -12,6 +12,7 @@ pub const Service = struct {
     bus: Bus,
     surface: Name,
     capture: ?Capture = null,
+    screen: ?struct { selection: Screenshot.Selection, deadline: u64, barrier: ?u64 = null } = null,
     prompt: ?Ticket = null,
     bus_ready: bool = true,
     child_ready: bool = false,
@@ -21,7 +22,7 @@ pub const Service = struct {
 
     /// Bind the Screenshot interface to one authored consent surface.
     pub fn open(surface: Name) !Service {
-        return .{ .bus = try Bus.open(.window), .surface = surface };
+        return .{ .bus = try Bus.open(), .surface = surface };
     }
 
     /// Cancel the prompt and in-flight still before closing D-Bus.
@@ -39,14 +40,22 @@ pub const Service = struct {
     /// Earliest prompt or capture deadline in resident monotonic time.
     pub fn wake(self: *const Service) ?u64 {
         var deadline: ?u64 = if (self.bus.request.view() != null) self.bus.request.deadline else null;
-        if (self.capture) |capture| deadline = @min(deadline orelse capture.deadline, capture.deadline);
+        if (self.capture) |capture| if (!capture.retiring) {
+            deadline = @min(deadline orelse capture.deadline, capture.deadline);
+        };
+        if (self.screen) |screen| {
+            if (screen.barrier == null) return 0;
+            deadline = @min(deadline orelse screen.deadline, screen.deadline);
+        }
         return deadline;
     }
 
     /// Process one nonblocking transport and consent turn.
     pub fn advance(self: *Service, init: std.process.Init, panel: ?*LayerSurface, now: u64) !void {
-        if (self.bus_ready) {
-            self.bus_ready = try self.bus.advance(now, panel != null and self.exported < 32 and self.capture == null);
+        const decision_ready = if (panel) |layer| layer.portal_intent != null else false;
+        if (self.bus_ready or decision_ready or self.screen != null or self.child_ready) {
+            self.bus_ready = try self.bus.advance(now, panel != null and self.exported < 32 and
+                self.capture == null and self.screen == null);
         }
         if (self.bus.request.expired(now)) |ticket| {
             if (!try self.bus.deny(ticket, true)) return error.PortalRequestMissing;
@@ -57,14 +66,20 @@ pub const Service = struct {
             if (panel) |layer| layer.closePortalPrompt();
         }
         if (self.capture) |*capture| {
-            if (ticket != capture.ticket or now >= capture.deadline) {
+            if (!capture.retiring and (ticket != capture.ticket or now >= capture.deadline)) {
                 if (ticket == capture.ticket and !try self.bus.deny(capture.ticket, true)) return error.PortalRequestMissing;
+                try capture.cancel();
+            }
+            if (capture.retiring) {
+                if (!self.child_ready) return;
                 capture.finish(init.io, false);
                 self.capture = null;
                 self.child_ready = false;
                 return;
             }
-            if (!self.child_ready) return;
+            // A bounded bus turn may leave a Close waiting behind other messages.
+            // Drain it before exporting even if the worker already has pixels.
+            if (self.bus_ready or !self.child_ready) return;
             self.child_ready = false;
             var retain = false;
             defer {
@@ -79,6 +94,35 @@ pub const Service = struct {
             return;
         }
 
+        if (self.screen) |*screen| {
+            if (ticket != screen.selection.ticket) {
+                self.screen = null;
+                return;
+            }
+            if (now >= screen.deadline or panel == null) {
+                if (!try self.bus.deny(screen.selection.ticket, true)) return error.PortalRequestMissing;
+                self.screen = null;
+                return;
+            }
+            if (self.bus_ready) return;
+            const layer = panel.?;
+            if (screen.barrier == null) {
+                screen.barrier = layer.screenCaptureBarrier() catch |err| {
+                    std.log.warn("portal screen barrier refused: {t}", .{err});
+                    if (!try self.bus.deny(screen.selection.ticket, true)) return error.PortalRequestMissing;
+                    self.screen = null;
+                    return;
+                };
+                return;
+            }
+            if (!layer.screenCaptureReady(screen.barrier.?)) return;
+            const selection = screen.selection;
+            self.screen = null;
+            try self.startCapture(init, layer, selection, now);
+            return;
+        }
+
+        if (self.bus_ready) return;
         const layer = panel orelse {
             if (ticket) |id| if (!try self.bus.deny(id, true)) return error.PortalRequestMissing;
             return;
@@ -100,12 +144,10 @@ pub const Service = struct {
                 },
                 .approve => |selection| {
                     if (!self.bus.approve(selection.ticket, now)) return;
-                    const peer = layer.endpoint orelse return error.PortalSourceUnavailable;
-                    self.capture = Capture.start(init, peer, selection, now) catch |err| blk: {
-                        std.log.warn("portal screenshot refused: {t}", .{err});
-                        if (!try self.bus.deny(selection.ticket, true)) return error.PortalRequestMissing;
-                        break :blk null;
-                    };
+                    switch (selection.source) {
+                        .window => try self.startCapture(init, layer, selection, now),
+                        .output => self.screen = .{ .selection = selection, .deadline = now +| 1500 },
+                    }
                 },
             }
             self.prompt = null;
@@ -116,5 +158,16 @@ pub const Service = struct {
             self.prompt = null;
             if (!try self.bus.deny(pending.ticket, false)) return error.PortalRequestMissing;
         }
+    }
+    fn startCapture(self: *Service, init: std.process.Init, layer: *LayerSurface, selection: Screenshot.Selection, now: u64) !void {
+        const peer = layer.endpoint orelse {
+            if (!try self.bus.deny(selection.ticket, true)) return error.PortalRequestMissing;
+            return;
+        };
+        self.capture = Capture.start(init, peer, selection, now) catch |err| blk: {
+            std.log.warn("portal screenshot refused: {t}", .{err});
+            if (!try self.bus.deny(selection.ticket, true)) return error.PortalRequestMissing;
+            break :blk null;
+        };
     }
 };

@@ -121,7 +121,7 @@ local modules = {
             local context = portal_context
             assert(context, "portal consent context missing")
             if not context.request then
-                context.request = { app_id = view.app_id, target = view.target }
+                context.request = { app_id = view.app_id, app_label = view.app_label, target = view.target, generation = view.ticket }
                 context.ticket = view.ticket
             end
             return context.request
@@ -130,6 +130,16 @@ local modules = {
             assert(type(window_id) == "number" and window_id > 0 and math.type(window_id) == "integer",
                    "expected a selected window ID")
             return portal_action(request, "portal_approve", window_id)
+        end,
+        screens = function()
+            assert(extent and extent.transient and extent.portal_request, "portal.screens() requires a consent request")
+            needs_snowman = true
+            return extent.portal_screens
+        end,
+        screen = function(request, output_id)
+            assert(type(output_id) == "number" and output_id > 0 and math.type(output_id) == "integer",
+                   "expected a selected screen ID")
+            return portal_action(request, "portal_screen", output_id)
         end,
         cancel = function(request) return portal_action(request, "portal_cancel") end,
     },
@@ -446,7 +456,7 @@ end
 local function action_available(action)
     if not action then return true end
     if tray_action(action) or private_portal_action(action) then return true end
-    if action.kind == "portal_approve" or action.kind == "portal_cancel" then return false end
+    if action.kind == "portal_approve" or action.kind == "portal_screen" or action.kind == "portal_cancel" then return false end
     if action.kind == "tray_activate" or action.kind == "tray_menu" then return tray_allowed end
     if action.kind == "tray_invoke" or action.kind == "tray_navigate" or action.kind == "tray_back" then return false end
     if action.kind == "notification_dismiss" then return notification_allowed end
