@@ -88,6 +88,52 @@ const Hits = struct {
 const PaintedAction = struct { action: Shell.Action, at: u64 };
 const PreviewImage = struct { handle: u64, raster: ImagePreview.Raster };
 
+// XDG popups must touch their parent. Keep that relation on the
+// surface and exclude the transparent visual gutter from the input region.
+const PopupGutter = struct {
+    edge: @FieldType(Shell.Layer, "edge"),
+    size: u8,
+
+    fn surface(self: PopupGutter, width: u32, height: u32) Window.Extent {
+        return switch (self.edge) {
+            .top, .bottom => .{ .width = width, .height = height + self.size },
+            .left, .right => .{ .width = width + self.size, .height = height },
+        };
+    }
+
+    fn content(self: PopupGutter, extent: Window.Extent) render.Rect {
+        return switch (self.edge) {
+            .top => .{ .x = 0, .y = self.size, .width = extent.width, .height = extent.height -| self.size },
+            .bottom => .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height -| self.size },
+            .left => .{ .x = self.size, .y = 0, .width = extent.width -| self.size, .height = extent.height },
+            .right => .{ .x = 0, .y = 0, .width = extent.width -| self.size, .height = extent.height },
+        };
+    }
+
+    fn finish(self: PopupGutter, frame: Window.Frame) void {
+        const width = frame.layout.extent.width;
+        const height = frame.layout.extent.height;
+        const bounds = self.content(frame.logical);
+        const x: u64 = @intCast(bounds.x);
+        const y: u64 = @intCast(bounds.y);
+        const left = (x * width + frame.logical.width / 2) / frame.logical.width;
+        const right = ((x + bounds.width) * width + frame.logical.width / 2) / frame.logical.width;
+        const top = (y * height + frame.logical.height / 2) / frame.logical.height;
+        const bottom = ((y + bounds.height) * height + frame.logical.height / 2) / frame.logical.height;
+        for (0..height) |row| {
+            const stride = frame.layout.stride / @sizeOf(u32);
+            const pixels = frame.pixels[row * stride ..][0..width];
+            if (row < top or row >= bottom) {
+                @memset(pixels, 0);
+            } else {
+                @memset(pixels[0..left], 0);
+                for (pixels[left..right]) |*pixel| pixel.* |= 0xff000000;
+                @memset(pixels[right..], 0);
+            }
+        }
+    }
+};
+
 const Panel = struct {
     allocator: std.mem.Allocator,
     config: Shell.Layer,
@@ -121,6 +167,7 @@ const Panel = struct {
     tray_level: i32 = 0,
     tray_placement: ?Window.PopupPlacement = null,
     tray_rows: ?usize = null,
+    popup_gutter: ?PopupGutter = null,
     tray_snapshot: ?*const Tray.Snapshot = null,
     staged: Hits = .{},
     painted: Hits = .{},
@@ -162,7 +209,15 @@ const Panel = struct {
     pointer: ?[2]f64 = null,
 
     fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
-        const extent = panel.extent orelse return;
+        const outer = panel.extent orelse return;
+        const body = if (panel.popup_gutter) |gutter| gutter.content(outer) else render.Rect{
+            .x = 0,
+            .y = 0,
+            .width = outer.width,
+            .height = outer.height,
+        };
+        if (body.width == 0 or body.height == 0) return;
+        const extent: Window.Extent = .{ .width = body.width, .height = body.height };
         const snapshot = if (panel.snapshot) |*value| value else null;
         for (0..2) |_| {
             const focused = panel.keyboard == .focused;
@@ -594,13 +649,13 @@ fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, s
     const x = x0 + button.x;
     const y = y0 + button.y;
     const along_x = switch (bar.edge) {
-        .left => x + button.width + gap,
-        .right => x - spec.width - gap,
+        .left => x0 + bw + gap,
+        .right => x0 - spec.width - gap,
         .top, .bottom => x,
     };
     const along_y = switch (bar.edge) {
-        .top => y + button.height + gap,
-        .bottom => y - spec.height - gap,
+        .top => y0 + bh + gap,
+        .bottom => y0 - spec.height - gap,
         .left, .right => y,
     };
     return .{
@@ -1803,24 +1858,40 @@ pub fn togglePopup(self: *Self, now: u64) !void {
     if (self.popup == null) return error.PopupKeyboardBusy;
 }
 
-fn popupPlacement(edge: @FieldType(Shell.Layer, "edge"), anchor: render.Rect, tray: bool) Window.PopupPlacement {
+fn popupPlacement(edge: @FieldType(Shell.Layer, "edge"), panel: Window.Extent, anchor: render.Rect, tray: bool, at_edge: bool) Window.PopupPlacement {
     var placement: Window.PopupPlacement = .{ .x = anchor.x, .y = anchor.y, .width = anchor.width, .height = anchor.height };
+    // Keep the perpendicular edge adjacent to the bar. The anchor stays
+    // along the button; the visible gap belongs inside the popup buffer.
     switch (edge) {
         .bottom => {
             placement.anchor = if (tray) .top_right else .top_left;
             placement.gravity = if (tray) .top_left else .top_right;
+            if (at_edge) {
+                placement.height += @intCast(placement.y);
+                placement.y = 0;
+            }
         },
         .top => {
             placement.anchor = if (tray) .bottom_right else .bottom_left;
             placement.gravity = if (tray) .bottom_left else .bottom_right;
+            if (at_edge) {
+                placement.height = panel.height - @as(u32, @intCast(placement.y));
+            }
         },
         .left => {
             placement.anchor = .top_right;
             placement.gravity = .bottom_right;
+            if (at_edge) {
+                placement.width = panel.width - @as(u32, @intCast(placement.x));
+            }
         },
         .right => {
             placement.anchor = .top_left;
             placement.gravity = .bottom_left;
+            if (at_edge) {
+                placement.width += @intCast(placement.x);
+                placement.x = 0;
+            }
         },
     }
     return placement;
@@ -1833,12 +1904,15 @@ fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
 fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item: ?u32, now: u64) !void {
     if (self.popup != null or self.overlay != null or parent.keyboard != .idle) return;
     const spec = parent.config.popup orelse return;
-    const placement = popupPlacement(parent.config.edge, anchor, tray_item != null);
+    const extent = parent.extent orelse return error.LayerNotReady;
+    const gutter: PopupGutter = .{ .edge = parent.config.edge, .size = spec.gap orelse 0 };
+    const placement = popupPlacement(parent.config.edge, extent, anchor, tray_item != null, spec.gap != null);
     const height = if (tray_item != null) self.trayPopupHeight(parent, spec, 0) else spec.height;
-    const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = height }, .{ .layer_popup = .{
+    const surface = try Window.Surface.create(self.display, gutter.surface(spec.width, height), .{ .layer_popup = .{
         .parent = parent.surface,
         .placement = placement,
         .keyboard = .parent,
+        .alpha = gutter.size != 0,
     } });
     self.requestKeyboard(parent, null, now) catch |err| {
         surface.destroy() catch |close_err| std.log.warn("popup retirement: {t}", .{close_err});
@@ -1853,6 +1927,7 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
         .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .on_scroll = spec.on_scroll, .key_repeat = spec.key_repeat },
         .output_len = parent.output_len,
         .tray_rows = if (tray_item != null) 0 else null,
+        .popup_gutter = if (gutter.size != 0) gutter else null,
         .surface = surface,
         .renderer = self.renderer,
         .popup_visible = true,
@@ -1912,7 +1987,7 @@ fn trayPopupHeight(self: *Self, parent: *const Panel, spec: Shell.Popup, rows: u
         const logical = output.logical orelse break;
         const bar = parent.extent orelse break;
         const available = switch (parent.config.edge) {
-            .top, .bottom => logical.height -| bar.height -| parent.config.margin,
+            .top, .bottom => logical.height -| bar.height -| parent.config.margin -| (spec.gap orelse 0),
             .left, .right => logical.height,
         };
         return @max(1, @min(requested, available));
@@ -1991,10 +2066,11 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
             (height != panel.config.height or !std.meta.eql(anchor, live.anchor)))
         {
             const placement = if (live.depth == 0)
-                popupPlacement(parent.config.edge, anchor, true)
+                popupPlacement(parent.config.edge, parent.extent orelse return error.LayerNotReady, anchor, true, spec.gap != null)
             else
                 panel.tray_placement.?;
-            try panel.surface.repositionPopup(.{ .width = panel.config.width, .height = height }, placement);
+            const extent = if (panel.popup_gutter) |gutter| gutter.surface(panel.config.width, height) else Window.Extent{ .width = panel.config.width, .height = height };
+            try panel.surface.repositionPopup(extent, placement);
             live.anchor = anchor;
             panel.config.height = height;
             panel.tray_rows = menu.layout.count;
@@ -2049,6 +2125,10 @@ fn turnPopup(self: *Self, now: u64) !void {
     if (surface.logical == null and surface.presents != 0) return;
     if (surface.logical) |extent| {
         if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
+            if (panel.popup_gutter) |gutter| {
+                const body = gutter.content(extent);
+                try surface.setInputRect(@intCast(body.x), @intCast(body.y), .{ .width = body.width, .height = body.height });
+            }
             panel.extent = extent;
             self.refreshPopup();
         }
@@ -2603,7 +2683,7 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     const logical: render.Extent = .{ .width = frame.logical.width, .height = frame.logical.height };
     // Rounded layers use the full configured viewport, including any last
     // fractional-scale pixel; no opaque letterbox may surround the shape.
-    const viewport: render.Viewport = if (self.config.radius != 0) .{
+    const viewport: render.Viewport = if (self.config.radius != 0 or self.popup_gutter != null) .{
         .logical = logical,
         .physical = .{ .x = 0, .y = 0, .width = target.width_px, .height = target.height_px },
     } else try render.Viewport.fit(target, logical);
@@ -2615,9 +2695,20 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     self.staged.count = 0;
     const draft = if (self.clipboard) |clip| clip.draft else null;
     const projected = if (draft) |editor| editor.view(frame.logical.width, frame.logical.height) else null;
+    const content_rect = if (self.popup_gutter) |gutter| gutter.content(frame.logical) else render.Rect{
+        .x = 0,
+        .y = 0,
+        .width = frame.logical.width,
+        .height = frame.logical.height,
+    };
     for (self.view.nodes[0..self.view.count]) |node| {
-        if (node.x + node.width > frame.logical.width or node.y + node.height > frame.logical.height) continue;
-        const rect: render.Rect = .{ .x = @intCast(node.x), .y = @intCast(node.y), .width = node.width, .height = node.height };
+        if (node.x + node.width > content_rect.width or node.y + node.height > content_rect.height) continue;
+        const rect: render.Rect = .{
+            .x = content_rect.x + @as(i32, @intCast(node.x)),
+            .y = content_rect.y + @as(i32, @intCast(node.y)),
+            .width = node.width,
+            .height = node.height,
+        };
         const child = try canvas.child(rect);
         const hovered = node.action != null and if (self.pointer) |at| hitContains(rect, at[0], at[1]) else false;
         if ((if (hovered) node.hover orelse node.fill else node.fill)) |fill| try child.roundedRect(
@@ -2741,6 +2832,7 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     }
     try pass.end();
     painting = false;
+    if (self.popup_gutter) |gutter| gutter.finish(frame);
     if (self.config.radius != 0)
         try target.finishRounded(viewport, @floatFromInt(self.config.radius), self.config.corner_style);
 }
@@ -2774,11 +2866,30 @@ test "launcher placement uses logical geometry and clamps at the output edges" {
     const button: render.Rect = .{ .x = 8, .y = 8, .width = 104, .height = 28 };
     const left = launcherOffset(bar, panel, button, overlay, output, 8).?;
     try t.expectEqual(16, left.x);
-    try t.expectEqual(365, left.y);
+    try t.expectEqual(357, left.y);
     var right_button = button;
     right_button.x = 1150;
     try t.expectEqual(920, launcherOffset(bar, panel, right_button, overlay, output, 8).?.x);
     try t.expect(launcherOffset(bar, .{ .width = 1000, .height = 45 }, button, overlay, output, 8) == null);
+}
+
+test "root popup touches the bar while its interactive content leaves a gap" {
+    const t = std.testing;
+    const panel: Window.Extent = .{ .width = 120, .height = 40 };
+    const button: render.Rect = .{ .x = 12, .y = 8, .width = 24, .height = 22 };
+    const bottom = popupPlacement(.bottom, panel, button, true, true);
+    try t.expectEqual(@as(i32, 12), bottom.x);
+    try t.expectEqual(@as(i32, 0), bottom.y);
+    try t.expectEqual(@as(u32, 24), bottom.width);
+    try t.expectEqual(@as(i32, 0), bottom.offset.y);
+
+    const gutter: PopupGutter = .{ .edge = .bottom, .size = 4 };
+    const surface = gutter.surface(260, 71);
+    try t.expectEqual(Window.Extent{ .width = 260, .height = 75 }, surface);
+    try t.expectEqual(render.Rect{ .x = 0, .y = 0, .width = 260, .height = 71 }, gutter.content(surface));
+
+    const legacy = popupPlacement(.bottom, panel, button, true, false);
+    try t.expectEqual(button.y, legacy.y);
 }
 
 test "the preview face advances one cell for letters, whitespace and punctuation" {

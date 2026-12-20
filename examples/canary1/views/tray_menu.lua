@@ -16,7 +16,7 @@ local function menu_height(rows)
     return 2 * inset + header + math.max(1, math.min(rows, max_rows)) * (row_height + gap)
 end
 
-return function()
+return function(bar_gap)
     local menu, selected
     local first, slots, wheel_remainder = 1, 0, 0
 
@@ -49,7 +49,7 @@ return function()
     end
 
     return popup.new {
-        width = 260, height = menu_height(max_rows), height_for_rows = menu_height,
+        width = 260, height = menu_height(max_rows), height_for_rows = menu_height, gap = bar_gap,
         key_repeat = "navigation",
         view = function()
             local previous = menu

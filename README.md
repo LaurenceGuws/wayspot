@@ -139,7 +139,11 @@ To run without a bar, remove `layers = taskbar.layers` from that profile.
 Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action and the command target the
 same authored name. `surface.toggle("apps", { gap = 8 })` uses the painted
 button as a launch hint: inward from the bar edge, aligned to the button's
-start, with a logical-pixel gap. It does not give the surface a parent.
+start, with a logical-pixel gap measured from the bar itself. It does not
+give the surface a parent. The canary uses its per-output bar margin for
+Apps, Clipboard, and the root tray menu. The tray gap is transparent and
+outside its input region, so the XDG popup itself can stay attached.
+Nested tray menus keep their row anchor.
 Shortcuts and the CLI keep normal centered placement. The canary assumes
 its bar is the only panel on that output edge; where logical output geometry
 is missing or the bar is inset, placement falls back to centering.

@@ -78,6 +78,7 @@ pub const Repeat = enum {
 pub const Popup = struct {
     width: u32,
     height: u32,
+    gap: ?u8 = null,
     height_for_rows: ?Lua.Callback,
     view: Lua.Callback,
     on_key: Lua.Callback,
@@ -87,6 +88,7 @@ pub const Popup = struct {
     fn parse(vm: *Lua, value: Lua.Value) !Popup {
         var width: ?u32 = null;
         var height: ?u32 = null;
+        var gap: ?u8 = null;
         var height_for_rows: ?Lua.Callback = null;
         var view: ?Lua.Callback = null;
         var on_key: ?Lua.Callback = null;
@@ -100,6 +102,8 @@ pub const Popup = struct {
                 width = try number(entry.value, 2048);
             } else if (eq(key, "height")) {
                 height = try number(entry.value, 2048);
+            } else if (eq(key, "gap")) {
+                gap = @intCast(try number(entry.value, 64));
             } else if (eq(key, "height_for_rows")) {
                 height_for_rows = try vm.retain(entry.value);
             } else if (eq(key, "view")) {
@@ -115,7 +119,7 @@ pub const Popup = struct {
         const w = width orelse return error.PopupConfig;
         const h = height orelse return error.PopupConfig;
         if (w == 0 or h == 0 or @as(u64, w) * h > 512 * 1024) return error.PopupConfig;
-        return .{ .width = w, .height = h, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .on_scroll = on_scroll, .key_repeat = key_repeat };
+        return .{ .width = w, .height = h, .gap = gap, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .on_scroll = on_scroll, .key_repeat = key_repeat };
     }
 
     /// Measure a ready menu from its visible row count; the authored height is the maximum.

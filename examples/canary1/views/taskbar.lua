@@ -34,7 +34,7 @@ local function taskbar(output)
         margin = bar_gap, reserve_gap = bar_gap,
         radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         key_repeat = "navigation",
-        popup = tray_menu(),
+        popup = tray_menu(bar_gap),
         on_key = function(key)
             if key.control or key.alt or key.logo then return end
             if not key.pressed then
@@ -103,7 +103,7 @@ local function taskbar(output)
                     fill = open and palette.shell_active or palette.shell_action,
                     hover = open and palette.shell_active_hover or palette.shell_hover,
                     child = icon.new { name = icon_name, width = side, height = side },
-                    action = surface.toggle(surface_name, { gap = space.gap }),
+                    action = surface.toggle(surface_name, { gap = bar_gap }),
                 }
             end
             add(launcher("apps", "lucide_layout_grid"))
