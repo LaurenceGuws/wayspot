@@ -1,5 +1,6 @@
 -- Built-in capabilities and the profile module loader are the authored shell boundary.
 local declarations, declaration_count
+local in_window_view = false
 local max_declarations = 32
 
 local function copy(from)
@@ -361,7 +362,14 @@ local modules = {
         end,
     },
     ["wattle.surface"] = {
-        visible = function(name) return extent ~= nil and extent.active_surface == name end,
+        size = function()
+            assert(extent, "surface.size() is only available while rendering a view")
+            return extent.width, extent.height
+        end,
+        visible = function(name)
+            return extent ~= nil and (extent.active_surface == name or
+                (extent.visible_windows ~= nil and extent.visible_windows[name] == true))
+        end,
         toggle = function(name, placement)
             if placement ~= nil then
                 assert(type(placement) == "table", "expected launcher placement options")
@@ -372,6 +380,12 @@ local modules = {
             return { kind = "surface_toggle", surface_name = assert(name, "expected surface name"),
                      launcher_gap = placement and placement.gap, launcher_align = placement and placement.align }
         end,
+    },
+    ["wattle.window"] = {
+        new = function(spec) return declare("window", spec) end,
+        close = function() return { kind = "window_close" } end,
+        move = function() return { kind = "window_move" } end,
+        resize = function(edge) return { kind = "window_resize", resize_edge = edge } end,
     },
     ["wattle.popup"] = {
         new = function(spec) return declare("popup", spec) end,
@@ -482,6 +496,9 @@ local function action_available(action)
        or action.kind == "clipboard_save" or action.kind == "clipboard_cancel" or action.kind == "clipboard_caret" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
+    if action.kind == "window_close" or action.kind == "window_move" or action.kind == "window_resize" then
+        return in_window_view
+    end
     if action.kind == "surface_toggle" then return surface_allowed end
     return focus_allowed
 end
@@ -618,7 +635,7 @@ local function environment()
     }
 end
 
-local function wrap(spec)
+local function wrap(spec, window_view)
     spec = copy(spec)
     assert(type(spec.view) == "function", "surface.view must be a function")
     local context, consent = {}, {}
@@ -634,7 +651,9 @@ local function wrap(spec)
             if result == true then return { redraw = true } end
             if not result then return {} end
             tray_context, portal_context = context, consent
+            in_window_view = window_view == true
             local valid = type(result) == "table" and action_available(result)
+            in_window_view = false
             local packed = valid and (tray_action(result) or private_portal_action(result) or result)
             tray_context, portal_context = nil, nil
             assert(valid, "invalid keyboard action")
@@ -653,7 +672,9 @@ local function wrap(spec)
         local tree = view()
         input, extent = nil, nil
         local nodes = {}
+        in_window_view = window_view == true
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
+        in_window_view = false
         tray_context, portal_context = nil, nil
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, notification_icon_requested = frame.needs_notification_icon or false,
@@ -709,7 +730,14 @@ return function(config)
     if config.surfaces ~= nil then
         assert(type(config.surfaces) == "table", "surfaces must be a table")
         local surfaces = {}
-        for name, handle in pairs(config.surfaces) do surfaces[name] = layer_spec(handle) end
+        for name, handle in pairs(config.surfaces) do
+            local entry = assert(declarations[handle], "expected a layer or window declaration")
+            if entry.role == "window" then
+                surfaces[name] = { window = wrap(entry.options, true) }
+            else
+                surfaces[name] = { layer = layer_spec(handle) }
+            end
+        end
         config.surfaces = surfaces
     end
     if type(config.layers) == "function" then

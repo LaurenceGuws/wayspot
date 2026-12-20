@@ -3,6 +3,7 @@ local apps = require("views.apps")
 local clipboard = require("views.clipboard")
 local notification = require("views.notification")
 local screenshot = require("views.screenshot")
+local workbench = require("views.workbench")
 
 -- Set an absolute path to an existing owner-only directory to opt in.
 local history_directory = nil
@@ -21,5 +22,6 @@ return {
         apps = apps(),
         clipboard = clipboard(),
         screenshot = screenshot(),
+        workbench = workbench(),
     },
 }

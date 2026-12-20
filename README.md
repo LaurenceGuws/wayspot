@@ -244,7 +244,16 @@ It imports built-in modules by the capability they expose:
   Attach it to an edge layer with `popup = ...`. Unlike a named layer, an
   anchored popup needs a live parent. Both constructors return handles, not
   option tables to mutate.
-- Both roles accept `border = { width = 1, color = 0x394961 }`. The width is
+- `wattle.window.new { title, app_id, width, height, view }` declares an
+  ordinary window. Put it in the named `surfaces` table and open it with
+  `wayspot surface toggle NAME`. The compositor places and focuses it; it
+  stays open when focus moves elsewhere. A view can return `window.close()`
+  from a painted button, or attach `window.move()` and
+  `window.resize("bottom_right")` to painted drag targets. Wattle supplies
+  the actual pointer press to the compositor for those grabs. Use
+  `wattle.surface.size()` for the current logical size, not the starting size.
+  Try `wayspot surface toggle workbench` with Canary1.
+- Layers and popups accept `border = { width = 1, color = 0x394961 }`. The width is
   in logical pixels and the rim follows the surface's corner shape.
 - `wattle.layout` supplies rows and columns.
   `layout.rows { height, row_height, gap, children = function(capacity) ... end }`

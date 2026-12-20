@@ -27,6 +27,7 @@ const Self = @This();
 const Shell = @import("runtime.zig");
 const Portal = @import("../portal/request.zig");
 const PortalCapture = @import("../portal/capture.zig");
+const Toplevel = @import("toplevel.zig");
 const Presentation = @import("presentation.zig");
 const Hit = Presentation.Hit;
 const Hits = Presentation.Hits;
@@ -97,6 +98,7 @@ const Panel = struct {
     visible_image: ?PreviewImage = null,
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
+    windows: WindowNames = .{},
     portal_request: ?Portal.View = null,
     portal_screens: Snowman.CaptureScreens = .{},
     standalone: bool = false,
@@ -138,6 +140,7 @@ const Panel = struct {
                 .keyboard_focused = focused,
                 .popup_visible = panel.popup_visible,
                 .active_surface = panel.active_surface,
+                .visible_windows = panel.windows.items[0..panel.windows.len],
                 .portal_request = if (panel.portal_request) |*request| request else null,
                 .portal_screens = panel.portal_screens.rows(),
                 .transient = panel.standalone or panel.popup_visible and panel.clipboard != null,
@@ -352,10 +355,25 @@ const Overlay = struct {
     retire: bool = false,
 };
 
+const max_windows = 4;
+const WindowNames = struct {
+    items: [max_windows]SurfaceName = undefined,
+    len: usize = 0,
+
+    fn eql(a: *const WindowNames, b: *const WindowNames) bool {
+        if (a.len != b.len) return false;
+        for (a.items[0..a.len], b.items[0..b.len]) |*left, *right|
+            if (!same(left.slice(), right.slice())) return false;
+        return true;
+    }
+};
+
 allocator: std.mem.Allocator,
 arena: std.mem.Allocator,
 plan: ?Shell.Plan,
 surfaces: []const Shell.NamedSurface,
+windows: [max_windows]?Toplevel = @splat(null),
+window_names: WindowNames = .{},
 overlay: ?Overlay = null,
 portal_prompt: ?struct { name: SurfaceName, request: Portal.View } = null,
 portal_intent: ?union(enum) { approve: PortalCapture.Selection, cancel: Portal.Ticket } = null,
@@ -407,7 +425,7 @@ startup_deadline: ?u64,
 pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer, now: u64) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
-    const surface_limit: u32 = Shell.max_layers + TrayFeedModule.menu_levels + @as(u32, @intFromBool(banner != null));
+    const surface_limit: u32 = Shell.max_layers + max_windows + TrayFeedModule.menu_levels + @as(u32, @intFromBool(banner != null));
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
         .max_textures = ui.glyph_cache_capacity * surface_limit,
         .max_texture_bytes = 16 * 1024 * 1024,
@@ -438,6 +456,7 @@ pub fn close(self: *Self) void {
     if (self.paste) |*paste| paste.close();
     if (self.popup) |*live| live.close(self.allocator);
     if (self.overlay) |*live| live.panel.close();
+    for (&self.windows) |*slot| if (slot.*) |*window| window.close();
     for (&self.panels) |*slot| if (slot.*) |*panel| panel.close();
     self.display.destroy() catch |err| std.log.warn("layer display retirement: {t}", .{err});
     self.domain.deinit() catch |err| std.log.warn("layer domain retirement: {t}", .{err});
@@ -456,6 +475,8 @@ pub fn hasPresented(self: *const Self) bool {
 
 /// Refuse a swap while it would interrupt keyboard ownership or a clipboard draft.
 pub fn canReload(self: *const Self) bool {
+    if (self.window_names.len != 0) return false;
+    for (&self.windows) |*slot| if (slot.* != null) return false;
     if (self.receipt >= 0 or self.overlay != null or self.popup != null or self.next_surface != null or self.placement != null or self.next_tray_popup != null) return false;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.keyboard != .idle or panel.after_leave != null or panel.after_paint != null) return false;
@@ -583,7 +604,10 @@ fn selectOutput(self: *Self, spec: Shell.Layer) ?[]const u8 {
 }
 
 fn namedLayer(self: *const Self, name: SurfaceName) ?Shell.Layer {
-    for (self.surfaces) |spec| if (std.meta.eql(spec.name, name)) return spec.layer;
+    for (self.surfaces) |spec| if (std.meta.eql(spec.name, name)) return switch (spec.role) {
+        .layer => |layer| layer,
+        .window => null,
+    };
     return null;
 }
 
@@ -710,12 +734,59 @@ pub fn screenCaptureReady(self: *const Self, barrier: u64) bool {
     return self.display.syncs >= barrier and self.overlay == null;
 }
 
-/// Open or close one Lua-authored overlay without a launcher reference.
+/// Toggle a named declaration without assigning its role from the call site.
 pub fn toggleSurface(self: *Self, name: SurfaceName, now: u64) !void {
     try self.toggleInvocation(.{ .name = name, .follow_keyboard = true }, now);
 }
 
+fn toggleWindow(self: *Self, name: SurfaceName, spec: Shell.Toplevel, now: u64) !void {
+    if (!self.mounted) return error.LayerNotReady;
+    var empty: ?*?Toplevel = null;
+    for (&self.windows) |*slot| {
+        if (slot.*) |*window| {
+            if (!same(window.name.slice(), name.slice())) continue;
+            window.close();
+            slot.* = null;
+            return;
+        }
+        if (empty == null) empty = slot;
+    }
+    const slot = empty orelse return error.WindowLimit;
+    slot.* = try Toplevel.open(self.allocator, self.display, self.renderer, name, spec, now);
+}
+
+fn turnWindows(self: *Self, now: u64) void {
+    const previous = self.window_names;
+    var observed: WindowNames = .{};
+    for (&self.windows) |*slot| if (slot.*) |*window| {
+        if (window.surface.presents != 0 and !window.surface.closed) {
+            observed.items[observed.len] = window.name;
+            observed.len += 1;
+        }
+    };
+    const changed = !previous.eql(&observed);
+    self.window_names = observed;
+    for (&self.windows) |*slot| if (slot.*) |*window| {
+        const alive = window.turn(self.display, self.vm, self.window_names.items[0..self.window_names.len], changed, now) catch |err| failed: {
+            std.log.warn("authored window {s} retired: {t}", .{ window.name.slice(), err });
+            break :failed false;
+        };
+        if (!alive) {
+            window.close();
+            slot.* = null;
+        }
+    };
+    if (changed) for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.windows = self.window_names;
+        panel.refresh(self.vm);
+    };
+}
+
 fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
+    for (self.surfaces) |spec| {
+        if (spec.role == .window and same(spec.name.slice(), invocation.name.slice()))
+            return self.toggleWindow(spec.name, spec.role.window, now);
+    }
     const spec = self.namedLayer(invocation.name) orelse return error.SurfaceUnavailable;
     if (!self.mounted) return error.LayerNotReady;
     if (self.popup != null or self.receipt >= 0) return error.SurfaceKeyboardBusy;
@@ -1662,6 +1733,12 @@ pub fn wait(self: *const Self, now: u64) ?u64 {
     if (!self.staging and self.mounted and self.banner_spec != null and self.banner_generation != self.notification_generation) return 0;
     if (self.banner_deadline) |end| timeout = @min(timeout orelse end, end);
     if (self.banner) |panel| if (self.display.input.hasFor(panel.surface.surface)) return 0;
+    var visible_count: usize = 0;
+    for (&self.windows) |*slot| if (slot.*) |*window| {
+        if (window.surface.closed or self.display.input.hasFor(window.surface.surface)) return 0;
+        if (window.surface.presents == 0) timeout = @min(timeout orelse window.ready_by, window.ready_by) else visible_count += 1;
+    };
+    if (visible_count != self.window_names.len) return 0;
     if (self.overlay) |*live| {
         if (live.retire or self.display.input.hasFor(live.panel.surface.surface)) return 0;
         if (live.panel.surface.presents == 0) timeout = @min(timeout orelse live.ready_by, live.ready_by);
@@ -1848,6 +1925,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     try self.turnPopup(now);
     self.openNextTrayPopup(now);
     try self.turnOverlay(now);
+    self.turnWindows(now);
     if (self.activeTransient() == null) if (self.paste) |*paste| paste.cancel();
     // Input may change the query without invalidating the surface. Launch
     // that request in this turn, before the event loop can sleep.
@@ -1945,7 +2023,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             const request = panel.portal_request orelse return;
             if (request.ticket == ticket and self.portal_intent == null) self.portal_intent = .{ .cancel = ticket };
         },
-        .keyboard_capture, .popup_toggle, .surface_toggle, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
+        .keyboard_capture, .popup_toggle, .surface_toggle, .window_move, .window_resize, .window_close, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -2701,7 +2779,12 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
 
 fn paint(panel: *Panel, frame: Window.Frame) !void {
     try panel.presentation.paint(.{
-        .config = &panel.config,
+        .frame_style = if (panel.config.hasFrameFinish()) .{
+            .radius = panel.config.radius,
+            .corner_style = panel.config.corner_style,
+            .border = panel.config.border,
+        } else null,
+        .monospace_font = panel.config.monospace_font,
         .view = &panel.view,
         .search = &panel.search_frame,
         .search_focused = panel.search_focused,

@@ -187,10 +187,18 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             while (surface_fields.next()) |item| {
                 if (surfaces.items.len == Shell.max_surfaces) return error.LayerLimit;
                 const name = try @import("surface_name.zig").parse(item.key.string() orelse return error.ExpectedString);
-                const spec = try Shell.Layer.parse(allocator, &vm.vm, item.value);
-                // Named layers currently share one transient lifecycle and keyboard lease.
-                if (spec.popup != null or spec.reserve) return error.SurfaceConfig;
-                try surfaces.append(allocator, .{ .name = name, .layer = spec });
+                var role = try item.value.table();
+                defer role.deinit();
+                const declaration = role.next() orelse return error.SurfaceConfig;
+                const kind = declaration.key.string() orelse return error.SurfaceConfig;
+                if (std.mem.eql(u8, kind, "window")) {
+                    try surfaces.append(allocator, .{ .name = name, .role = .{ .window = try Shell.Toplevel.parse(allocator, &vm.vm, declaration.value) } });
+                } else if (std.mem.eql(u8, kind, "layer")) {
+                    const spec = try Shell.Layer.parse(allocator, &vm.vm, declaration.value);
+                    if (spec.popup != null or spec.reserve) return error.SurfaceConfig;
+                    try surfaces.append(allocator, .{ .name = name, .role = .{ .layer = spec } });
+                } else return error.SurfaceConfig;
+                if (role.next() != null) return error.SurfaceConfig;
             }
             config.surfaces = try surfaces.toOwnedSlice(allocator);
         } else return error.UnknownField;
@@ -204,7 +212,7 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
     }
     if (config.portal) |target| {
         for (config.surfaces) |surface| {
-            if (std.meta.eql(target, surface.name)) break;
+            if (std.meta.eql(target, surface.name) and surface.role == .layer) break;
         } else return error.PortalRequiresNamedSurface;
     }
     return config;
@@ -1409,7 +1417,7 @@ test "authored role handles are opaque and lifecycle fields do not select layer 
         \\return { layer = authored, surfaces = { panel = authored }, notification_banner = authored }
     );
     const mounted = config.layer.?;
-    const named = config.surfaces[0].layer;
+    const named = config.surfaces[0].role.layer;
     const banner = config.notification_banner.?;
     try t.expectEqual(.overlay, mounted.level);
     try t.expectEqual(.right, mounted.edge.?);
@@ -1448,6 +1456,47 @@ test "authored role handles are opaque and lifecycle fields do not select layer 
         arena.allocator(),
         &vm,
         "return { layer = require('wattle.layer').new { edge = 'center', reserve = true, view = function() end } }",
+    ));
+}
+
+test "named toplevel shares authored view and input without layer fields" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(arena.allocator(), &vm,
+        \\local window = require("wattle.window")
+        \\local button = require("wattle.button")
+        \\return { surfaces = { workbench = window.new {
+        \\    title = "Workbench", app_id = "wayspot.workbench", width = 480, height = 280,
+        \\    view = function() return button.new { width = 60, text = "Close", action = window.close() } end,
+        \\    on_key = function(key) if key.name == "Escape" and not key.pressed then return window.close() end end,
+        \\} } }
+    );
+    const spec = config.surfaces[0].role.window;
+    try t.expectEqualStrings("Workbench", spec.title);
+    try t.expectEqualStrings("wayspot.workbench", spec.app_id);
+    try t.expectEqual(@as(u32, 480), spec.width);
+    const frame = try Shell.renderView(&vm, spec.view, .{ .width = 80, .height = 24, .keyboard_focused = true });
+    try t.expectEqual(Shell.Action.window_close, frame.nodes[0].action.?);
+    const effect = try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Escape", .pressed = false });
+    try t.expectEqual(Shell.Action.window_close, effect.activate);
+    try t.expectError(error.UnknownField, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "return { surfaces = { w = require('wattle.window').new { title='W', app_id='w', edge='top', view=function() end } } }",
+    ));
+    try t.expectError(error.PortalRequiresNamedSurface, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "return { portal='w', surfaces={w=require('wattle.window').new{title='W', app_id='w', view=function() end}} }",
+    ));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "return { layer = require('wattle.window').new { title='W', app_id='w', view=function() end } }",
     ));
 }
 
@@ -1618,7 +1667,7 @@ test "a profile can define independent surfaces without a bar" {
     const apps = for (config.surfaces) |entry| {
         if (std.mem.eql(u8, entry.name.slice(), "apps")) break entry;
     } else return error.MissingSurface;
-    const frame = try Shell.render(&vm, apps.layer, .{ .width = 320, .height = 200, .active_surface = apps.name });
+    const frame = try Shell.render(&vm, apps.role.layer, .{ .width = 320, .height = 200, .active_surface = apps.name });
     try t.expectEqualStrings("Open", frame.nodes[0].bytes[0..frame.nodes[0].len]);
     try t.expectError(error.SurfaceNameInvalid, parseLuaConfig(arena.allocator(), &vm, "return {surfaces={['../apps']=require('wattle.layer').new{view=function() end,on_key=function() end}}}"));
 }

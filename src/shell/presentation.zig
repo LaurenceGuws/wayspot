@@ -29,9 +29,17 @@ painted: Hits = .{},
 /// Preview pixels stay owned by the surface's clipboard state.
 pub const PreviewImage = struct { handle: u64, raster: ImagePreview.Raster };
 
+/// Optional alpha-buffer finish, shared by layers and popups.
+pub const FrameStyle = struct {
+    radius: u32,
+    corner_style: render.CornerStyle,
+    border: ?Shell.Layer.Border,
+};
+
 /// Borrowed inputs for one paint; the caller retains all view and service state.
 pub const Scene = struct {
-    config: *const Shell.Layer,
+    frame_style: ?FrameStyle = null,
+    monospace_font: ?[]const u8 = null,
     view: *const Shell.Frame,
     search: *const SearchField,
     search_focused: bool,
@@ -331,7 +339,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
     const logical: render.Extent = .{ .width = frame.logical.width, .height = frame.logical.height };
     // An alpha surface owns the whole configured viewport, including the
     // last fractional-scale pixel. This also covers square bordered layers.
-    const finish_frame = scene.config.hasFrameFinish();
+    const finish_frame = scene.frame_style != null;
     const viewport: render.Viewport = if (finish_frame or scene.popup_gutter != null) .{
         .logical = logical,
         .physical = .{ .x = 0, .y = 0, .width = target.width_px, .height = target.height_px },
@@ -422,7 +430,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
             if (slot.* == null) {
                 const scale = @as(f32, @floatFromInt(frame.scale)) / 120;
                 const monospace = node.font == .monospace;
-                const path = if (monospace) scene.config.monospace_font else null;
+                const path = if (monospace) scene.monospace_font else null;
                 if (path) |file| {
                     slot.* = ui.Painter.initPath(self.allocator, self.renderer, .{
                         .font_size = 14,
@@ -491,7 +499,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
         PopupGutter.finish(frame, body, !finish_frame);
         break :blk .{ .logical = .{ .width = content_rect.width, .height = content_rect.height }, .physical = body };
     } else viewport;
-    if (finish_frame) try target.finishRoundedRegion(body_viewport, @floatFromInt(scene.config.radius), scene.config.corner_style, if (scene.config.border) |border|
+    if (scene.frame_style) |style| try target.finishRoundedRegion(body_viewport, @floatFromInt(style.radius), style.corner_style, if (style.border) |border|
         .{ .width = @floatFromInt(border.width), .color = rgb(border.color) }
     else
         null);
@@ -565,7 +573,6 @@ test "fractional popup paint stages hits without changing the presented frame" {
         .pixels = &pixels,
     };
     const scene: Scene = .{
-        .config = &.{ .view = undefined },
         .view = &view,
         .search = &.{},
         .search_focused = false,

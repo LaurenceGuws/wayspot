@@ -178,7 +178,7 @@ pub fn onScroll(runtime: *Runtime, callback: Lua.Callback, delta: f64) !bool {
 /// A profile-owned surface that may be opened without a parent window.
 pub const NamedSurface = struct {
     name: SurfaceName,
-    layer: Layer,
+    role: union(enum) { layer: Layer, window: Toplevel },
 };
 
 /// Maximum authored standalone surfaces per resident.
@@ -306,6 +306,62 @@ pub const Layer = struct {
     }
 };
 
+/// A normal compositor-managed window, without layer placement or a keyboard lease.
+pub const Toplevel = struct {
+    title: [:0]const u8,
+    app_id: [:0]const u8,
+    width: u32,
+    height: u32,
+    view: Lua.Callback,
+    on_key: ?Lua.Callback,
+    on_scroll: ?Lua.Callback,
+
+    /// Decode one declaration without accepting layer-only fields.
+    pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Toplevel {
+        var title: ?[:0]const u8 = null;
+        var app_id: ?[:0]const u8 = null;
+        var width: u32 = 640;
+        var height: u32 = 480;
+        var view: ?Lua.Callback = null;
+        var on_key: ?Lua.Callback = null;
+        var on_scroll: ?Lua.Callback = null;
+        var fields = try value.table();
+        defer fields.deinit();
+        while (fields.next()) |entry| {
+            const key = entry.key.string() orelse return error.ExpectedConfigKey;
+            if (eq(key, "title") or eq(key, "app_id")) {
+                const label = try checkedText(entry.value, 128);
+                if (label.len == 0 or std.mem.indexOfScalar(u8, label, 0) != null) return error.WindowConfig;
+                const text = try allocator.dupeSentinel(u8, label, 0);
+                if (eq(key, "title")) title = text else app_id = text;
+            } else if (eq(key, "width")) {
+                width = try number(entry.value, 4096);
+            } else if (eq(key, "height")) {
+                height = try number(entry.value, 4096);
+            } else if (eq(key, "view")) {
+                view = try vm.retain(entry.value);
+            } else if (eq(key, "on_key")) {
+                on_key = try vm.retain(entry.value);
+            } else if (eq(key, "on_scroll")) {
+                on_scroll = try vm.retain(entry.value);
+            } else return error.UnknownField;
+        }
+        if (width == 0 or height == 0 or @as(u64, width) * height > 4 * 1024 * 1024) return error.WindowConfig;
+        return .{
+            .title = title orelse return error.WindowConfig,
+            .app_id = app_id orelse return error.WindowConfig,
+            .width = width,
+            .height = height,
+            .view = view orelse return error.WindowConfig,
+            .on_key = on_key,
+            .on_scroll = on_scroll,
+        };
+    }
+};
+
+/// A shared typed resize direction, independent of transport input.
+pub const Resize = enum { top, bottom, left, right, top_left, top_right, bottom_left, bottom_right };
+
 /// A named surface and optional launcher placement relative to its bar.
 pub const SurfaceAction = struct {
     name: SurfaceName,
@@ -327,6 +383,9 @@ pub const Action = union(enum) {
     app_launch: AppId,
     keyboard_capture: Capture,
     popup_toggle,
+    window_close,
+    window_move,
+    window_resize: Resize,
     surface_toggle: SurfaceAction,
     clipboard_restore: u64,
     clipboard_pin: u64,
@@ -735,6 +794,7 @@ pub const ViewState = struct {
     keyboard_mode: ?[]const u8 = null,
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
+    visible_windows: []const SurfaceName = &.{},
     transient: bool = false,
     notification_count: ?u8 = null,
     portal_request: ?*const Portal.View = null,
@@ -793,6 +853,11 @@ pub const ClipboardView = struct {
 
 /// Render from the current Wayland and resident-owned facts.
 pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
+    return renderView(runtime, layer.view, state);
+}
+
+/// Compose the same view tree for a layer, popup, or normal window.
+pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Frame {
     const vm = &runtime.vm;
     var storage: [snapshot_bytes]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
@@ -802,6 +867,15 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     if (state.active_surface) |*name| {
         try out.writeAll(",active_surface=");
         try literal(&out, name.slice());
+    }
+    if (state.visible_windows.len != 0) {
+        try out.writeAll(",visible_windows={");
+        for (state.visible_windows) |*name| {
+            try out.writeByte('[');
+            try literal(&out, name.slice());
+            try out.writeAll("]=true,");
+        }
+        try out.writeByte('}');
     }
     if (state.keyboard_mode) |mode| {
         try out.writeAll(",keyboard_mode=");
@@ -961,7 +1035,7 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     // reason: The retained callback consumes this protected chunk's result slot.
     _ = try vm.run(out.buffered());
     defer vm.discardResult();
-    const value = try vm.callWithResult(layer.view, 100_000);
+    const value = try vm.callWithResult(view, 100_000);
     return Frame.read(value, state.width, state.height);
 }
 
@@ -1069,7 +1143,7 @@ fn menuRow(value: ?i32) !i32 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, portal_approve, portal_screen, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, portal_approve, portal_screen, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -1077,6 +1151,7 @@ fn action(value: Lua.Value) !Action {
     var desktop_id: ?AppId = null;
     var mode: ?Capture = null;
     var surface_name: ?SurfaceName = null;
+    var resize: ?Resize = null;
     var launcher_gap: ?u8 = null;
     var launcher_align: ?@FieldType(SurfaceAction, "launcher_align") = null;
     while (fields.next()) |entry| {
@@ -1097,6 +1172,8 @@ fn action(value: Lua.Value) !Action {
             desktop_id = try appId(entry.value);
         } else if (eq(key, "surface_name")) {
             surface_name = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
+        } else if (eq(key, "resize_edge")) {
+            resize = std.meta.stringToEnum(Resize, entry.value.string() orelse return error.ExpectedString) orelse return error.ViewAction;
         } else if (eq(key, "launcher_gap")) {
             launcher_gap = @intCast(try number(entry.value, 64));
         } else if (eq(key, "launcher_align")) {
@@ -1110,8 +1187,9 @@ fn action(value: Lua.Value) !Action {
         } else return error.UnknownField;
     }
     const tag = kind orelse return error.ViewAction;
-    if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and tag != .surface_toggle and id == null) return error.ViewAction;
+    if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and tag != .surface_toggle and tag != .window_close and tag != .window_move and tag != .window_resize and id == null) return error.ViewAction;
     if (launcher_gap != null and tag != .surface_toggle or launcher_align != null and launcher_gap == null) return error.ViewAction;
+    if ((resize != null) != (tag == .window_resize)) return error.ViewAction;
     const target = id orelse 0;
     return switch (tag) {
         .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
@@ -1135,6 +1213,9 @@ fn action(value: Lua.Value) !Action {
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
         .popup_toggle => .popup_toggle,
+        .window_close => .window_close,
+        .window_move => .window_move,
+        .window_resize => .{ .window_resize = resize orelse return error.ViewAction },
         .surface_toggle => .{ .surface_toggle = .{ .name = surface_name orelse return error.ViewAction, .launcher_gap = launcher_gap, .launcher_align = launcher_align orelse .button } },
         .clipboard_restore => .{ .clipboard_restore = target },
         .clipboard_pin => .{ .clipboard_pin = target },
