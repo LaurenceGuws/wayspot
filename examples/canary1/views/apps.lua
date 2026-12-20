@@ -61,7 +61,7 @@ return function()
 
     return layer.new {
         width = 360, height = 302,
-        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style, border = theme.list_border,
+        radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
         on_key = launcher_key, on_scroll = launcher_scroll, key_repeat = "text",
         view = function()
             local width, height = layer.size()
@@ -69,17 +69,7 @@ return function()
             visible_apps, slots, total = {}, 0, 0
             if width <= 2 * inset or height <= 2 * inset + 44 then return text.new { fill = palette.shell_surface } end
             local content_width = width - 2 * inset
-            local search = field.new {
-                width = content_width, height = 40, style = style.rounded, radius = 10, fill = palette.search_face,
-                placeholder = "Search apps · Esc closes", padding = space.horizontal,
-                color = 0xf4eeff, selection_fill = 0x567bb1,
-            }
-            if content_width > 20 then
-                search = layout.overlay {
-                    width = content_width, height = 40, x = 10, y = 1, base = search,
-                    decoration = text.new { width = content_width - 20, height = 1, fill = palette.search_lip },
-                }
-            end
+            local search = theme.search_box(content_width, 40, "Search apps · Esc closes")
             local rows = { layout.row { height = inset - gap, children = {} }, search }
             local query = field.text()
             if query ~= previous_query then
@@ -126,15 +116,7 @@ return function()
                     layout.column { width = content_width, gap = gap, children = rows },
                 },
             }
-            -- Let the top rim catch light and fade into the matte panel before
-            -- the search field. Change channels by one step, not hard stripes.
-            local wash = {}
-            for i, shade in ipairs({ 0x171f2e, 0x161e2d, 0x151d2c, 0x141c2b, 0x131b2a, 0x121a29 }) do
-                wash[i] = text.new { height = i <= 3 and 1 or 2, fill = shade }
-            end
-            return layout.overlay {
-                base = body, y = 1, decoration = layout.column { height = inset - 1, children = wash },
-            }
+            return theme.satin(body, inset)
         end,
     }
 end

@@ -79,6 +79,9 @@ pub const Popup = struct {
     width: u32,
     height: u32,
     gap: ?u8 = null,
+    radius: u32 = 0,
+    corner_style: Render.CornerStyle = .circular,
+    border: ?Layer.Border = null,
     height_for_rows: ?Lua.Callback,
     view: Lua.Callback,
     on_key: Lua.Callback,
@@ -89,6 +92,9 @@ pub const Popup = struct {
         var width: ?u32 = null;
         var height: ?u32 = null;
         var gap: ?u8 = null;
+        var radius: u32 = 0;
+        var corner_style: Render.CornerStyle = .circular;
+        var border: ?Layer.Border = null;
         var height_for_rows: ?Lua.Callback = null;
         var view: ?Lua.Callback = null;
         var on_key: ?Lua.Callback = null;
@@ -104,6 +110,12 @@ pub const Popup = struct {
                 height = try number(entry.value, 2048);
             } else if (eq(key, "gap")) {
                 gap = @intCast(try number(entry.value, 64));
+            } else if (eq(key, "radius")) {
+                radius = try number(entry.value, 64);
+            } else if (eq(key, "corner_style")) {
+                corner_style = std.meta.stringToEnum(Render.CornerStyle, entry.value.string() orelse return error.ExpectedString) orelse return error.CornerStyle;
+            } else if (eq(key, "border")) {
+                border = try Layer.Border.parse(entry.value);
             } else if (eq(key, "height_for_rows")) {
                 height_for_rows = try vm.retain(entry.value);
             } else if (eq(key, "view")) {
@@ -119,7 +131,22 @@ pub const Popup = struct {
         const w = width orelse return error.PopupConfig;
         const h = height orelse return error.PopupConfig;
         if (w == 0 or h == 0 or @as(u64, w) * h > 512 * 1024) return error.PopupConfig;
-        return .{ .width = w, .height = h, .gap = gap, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .on_scroll = on_scroll, .key_repeat = key_repeat };
+        return .{ .width = w, .height = h, .gap = gap, .radius = radius, .corner_style = corner_style, .border = border, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .on_scroll = on_scroll, .key_repeat = key_repeat };
+    }
+
+    /// Root and nested menus keep the same paint options on every resize.
+    pub fn layer(self: Popup, height: u32) Layer {
+        return .{
+            .width = self.width,
+            .height = height,
+            .radius = self.radius,
+            .corner_style = self.corner_style,
+            .border = self.border,
+            .view = self.view,
+            .on_key = self.on_key,
+            .on_scroll = self.on_scroll,
+            .key_repeat = self.key_repeat,
+        };
     }
 
     /// Measure a ready menu from its visible row count; the authored height is the maximum.
@@ -178,7 +205,8 @@ pub const Layer = struct {
     key_repeat: Repeat = .off,
     popup: ?Popup = null,
 
-    const Border = struct {
+    /// Caller-authored inset border shared by layer and popup roles.
+    pub const Border = struct {
         width: u32,
         color: u32,
 
@@ -200,6 +228,11 @@ pub const Layer = struct {
             return .{ .width = thickness, .color = color orelse return error.LayerBorder };
         }
     };
+
+    /// Whether the role needs alpha buffers and a whole-viewport finish.
+    pub fn hasFrameFinish(self: Layer) bool {
+        return self.radius != 0 or self.border != null;
+    }
 
     /// Copy the layer options while the startup result is borrowed.
     pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
@@ -232,7 +265,7 @@ pub const Layer = struct {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
             if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "on_scroll") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat") or eq(key, "radius") or eq(key, "corner_style") or eq(key, "border")))
                 return error.SurfaceConfig;
-            if (role == .banner and !(eq(key, "view") or eq(key, "output") or eq(key, "edge") or eq(key, "align") or eq(key, "width") or eq(key, "height") or eq(key, "margin")))
+            if (role == .banner and !(eq(key, "view") or eq(key, "output") or eq(key, "edge") or eq(key, "align") or eq(key, "width") or eq(key, "height") or eq(key, "margin") or eq(key, "radius") or eq(key, "corner_style") or eq(key, "border")))
                 return error.NotificationBannerConfig;
             if (eq(key, "view")) {
                 config.view = try vm.retain(entry.value);

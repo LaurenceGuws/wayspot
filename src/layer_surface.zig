@@ -110,24 +110,23 @@ const PopupGutter = struct {
         };
     }
 
-    fn finish(self: PopupGutter, frame: Window.Frame) void {
+    fn finish(frame: Window.Frame, body: render.Rect, mark_opaque: bool) void {
         const width = frame.layout.extent.width;
         const height = frame.layout.extent.height;
-        const bounds = self.content(frame.logical);
-        const x: u64 = @intCast(bounds.x);
-        const y: u64 = @intCast(bounds.y);
-        const left = (x * width + frame.logical.width / 2) / frame.logical.width;
-        const right = ((x + bounds.width) * width + frame.logical.width / 2) / frame.logical.width;
-        const top = (y * height + frame.logical.height / 2) / frame.logical.height;
-        const bottom = ((y + bounds.height) * height + frame.logical.height / 2) / frame.logical.height;
+        const left: usize = @intCast(body.x);
+        const top: usize = @intCast(body.y);
+        const right = left + body.width;
+        const bottom = top + body.height;
+        const stride = frame.layout.stride / @sizeOf(u32);
         for (0..height) |row| {
-            const stride = frame.layout.stride / @sizeOf(u32);
             const pixels = frame.pixels[row * stride ..][0..width];
             if (row < top or row >= bottom) {
                 @memset(pixels, 0);
             } else {
                 @memset(pixels[0..left], 0);
-                for (pixels[left..right]) |*pixel| pixel.* |= 0xff000000;
+                if (mark_opaque) for (pixels[left..right]) |*pixel| {
+                    pixel.* |= 0xff000000;
+                };
                 @memset(pixels[right..], 0);
             }
         }
@@ -722,7 +721,7 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
             .anchor = if (placed != null) .{ .top = true, .left = true } else .{},
             // A positioned overlay uses full-output coordinates and does not reserve any space.
             .exclusive_zone = if (placed != null) -1 else 0,
-            .alpha = spec.radius != 0 or spec.border != null,
+            .alpha = spec.hasFrameFinish(),
             .margin = if (placed) |at| .{ at.y, 0, 0, at.x } else @splat(0),
             .keyboard = .none,
             .keyboard_mutable = true,
@@ -910,6 +909,7 @@ fn turnBanner(self: *Self, now: u64) !void {
                     .exclusive_zone = 0,
                     .margin = .{ if (top) margin else 0, if (spec.alignment == .end) margin else 0, if (!top) margin else 0, if (spec.alignment == .start) margin else 0 },
                     .keyboard = .none,
+                    .alpha = spec.hasFrameFinish(),
                 },
             });
             panel.* = .{
@@ -1625,7 +1625,7 @@ fn mount(self: *Self) !bool {
                     .top, .bottom => spec.height,
                     .left, .right => spec.width,
                 }),
-                .alpha = spec.radius != 0 or spec.border != null,
+                .alpha = spec.hasFrameFinish(),
                 .keyboard = .none,
                 .keyboard_mutable = spec.on_key != null or spec.popup != null,
                 .margin = .{
@@ -1919,11 +1919,12 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
     const gutter: PopupGutter = .{ .edge = parent.config.edge, .size = spec.gap orelse 0 };
     const placement = popupPlacement(parent.config.edge, extent, anchor, tray_item != null, spec.gap != null);
     const height = if (tray_item != null) self.trayPopupHeight(parent, spec, 0) else spec.height;
+    const config = spec.layer(height);
     const surface = try Window.Surface.create(self.display, gutter.surface(spec.width, height), .{ .layer_popup = .{
         .parent = parent.surface,
         .placement = placement,
         .keyboard = .parent,
-        .alpha = gutter.size != 0,
+        .alpha = gutter.size != 0 or config.hasFrameFinish(),
     } });
     self.requestKeyboard(parent, null, now) catch |err| {
         surface.destroy() catch |close_err| std.log.warn("popup retirement: {t}", .{close_err});
@@ -1935,7 +1936,7 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
     }
     self.popup = .{ .parent = parent, .tray_item = tray_item, .anchor = anchor, .panel = .{
         .allocator = self.allocator,
-        .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .on_scroll = spec.on_scroll, .key_repeat = spec.key_repeat },
+        .config = config,
         .output_len = parent.output_len,
         .tray_rows = if (tray_item != null) 0 else null,
         .popup_gutter = if (gutter.size != 0) gutter else null,
@@ -2037,14 +2038,15 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
                     .constraints = .{ .flip_x = true, .slide_x = true, .slide_y = true },
                 };
                 const height = self.trayPopupHeight(parent, spec, menu.layout.count);
+                const config = spec.layer(height);
                 const child = try self.allocator.create(Panel);
                 errdefer self.allocator.destroy(child);
                 child.* = .{
                     .allocator = self.allocator,
-                    .config = .{ .width = spec.width, .height = height, .view = spec.view, .on_key = spec.on_key, .on_scroll = spec.on_scroll, .key_repeat = spec.key_repeat },
+                    .config = config,
                     .output_len = parent.output_len,
                     .surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = height }, .{
-                        .nested_popup = .{ .parent = panel.surface, .placement = placement },
+                        .nested_popup = .{ .parent = panel.surface, .placement = placement, .alpha = config.hasFrameFinish() },
                     }),
                     .renderer = self.renderer,
                     .popup_visible = true,
@@ -2692,9 +2694,10 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     const pixels = std.mem.sliceAsBytes(frame.pixels);
     const target = try render.Target.init(pixels, .{ .width_px = frame.layout.extent.width, .height_px = frame.layout.extent.height, .stride_bytes = frame.layout.stride, .max_bytes = pixels.len });
     const logical: render.Extent = .{ .width = frame.logical.width, .height = frame.logical.height };
-    // Rounded layers use the full configured viewport, including any last
-    // fractional-scale pixel; no opaque letterbox may surround the shape.
-    const viewport: render.Viewport = if (self.config.radius != 0 or self.popup_gutter != null) .{
+    // An alpha surface owns the whole configured viewport, including the
+    // last fractional-scale pixel. This also covers square bordered layers.
+    const finish_frame = self.config.hasFrameFinish();
+    const viewport: render.Viewport = if (finish_frame or self.popup_gutter != null) .{
         .logical = logical,
         .physical = .{ .x = 0, .y = 0, .width = target.width_px, .height = target.height_px },
     } else try render.Viewport.fit(target, logical);
@@ -2843,12 +2846,17 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     }
     try pass.end();
     painting = false;
-    if (self.popup_gutter) |gutter| gutter.finish(frame);
-    if (self.config.border) |border| {
-        try target.finishRoundedBorder(viewport, @floatFromInt(self.config.radius), self.config.corner_style, @floatFromInt(border.width), rgb(border.color));
-    } else if (self.config.radius != 0) {
-        try target.finishRounded(viewport, @floatFromInt(self.config.radius), self.config.corner_style);
-    }
+    const body_viewport: render.Viewport = if (self.popup_gutter != null) blk: {
+        const extent: render.Extent = .{ .width = target.width_px, .height = target.height_px };
+        const geometry = try render.Geometry.root(extent, viewport);
+        const body = (try geometry.project(extent, render.FractionalRect.fromRect(content_rect))) orelse return error.InvalidGeometry;
+        PopupGutter.finish(frame, body, !finish_frame);
+        break :blk .{ .logical = .{ .width = content_rect.width, .height = content_rect.height }, .physical = body };
+    } else viewport;
+    if (finish_frame) try target.finishRoundedRegion(body_viewport, @floatFromInt(self.config.radius), self.config.corner_style, if (self.config.border) |border|
+        .{ .width = @floatFromInt(border.width), .color = rgb(border.color) }
+    else
+        null);
 }
 
 test "painted task targets include only their actual logical geometry" {

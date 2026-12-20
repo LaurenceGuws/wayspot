@@ -50,6 +50,7 @@ return function(bar_gap)
 
     return popup.new {
         width = 260, height = menu_height(max_rows), height_for_rows = menu_height, gap = bar_gap,
+        radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
         key_repeat = "navigation",
         view = function()
             local previous = menu
@@ -113,9 +114,9 @@ return function(bar_gap)
                 }
                 rows = scroll_thumb(rows, list_width, body_height, #menu.rows, slots, first)
             end
-            return layout.column { width = width, height = height, padding = inset, gap = gap,
+            return theme.satin(layout.column { width = width, height = height, padding = inset, gap = gap,
                 fill = palette.surface, children = { heading, rows },
-            }
+            }, inset)
         end,
         on_scroll = function(delta)
             if not menu or slots < 1 or last_start() == 1 then return false end

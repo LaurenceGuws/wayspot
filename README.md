@@ -227,7 +227,7 @@ Wayspot does not embed the bar, app picker, or clipboard layout.
 The canary includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:
 
-- `wattle.layer` declares the surface. Bars and named overlays can use
+- `wattle.layer` declares the surface. Bars, named overlays, tray menus and notification banners can use
   `border = { width = 1, color = 0x394961 }` for an inset rim. Its width
   is in logical pixels and it follows the same radius and corner style
   as the surface.

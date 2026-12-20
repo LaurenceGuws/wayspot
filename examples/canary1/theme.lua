@@ -1,4 +1,8 @@
 -- This is ordinary profile Lua: shared values, not selectors or hidden defaults.
+local layout = require("wattle.layout")
+local text = require("wattle.text")
+local field = require("wattle.field")
+
 local palette = {
     surface = 0x121a29, pane = 0x111822, pane_heading = 0x1c2433,
     title = 0x25334c, row = 0x1c273b, selected = 0x344d72,
@@ -35,10 +39,42 @@ local function with_corners(style)
     return style
 end
 
+local floating = {
+    radius = 14, corner_style = rounded.corner_style,
+    border = { width = 1, color = 0x394961 },
+}
+
+-- A soft wash on the top padding only. It cannot reach controls or hit targets.
+local function satin(body, top_padding)
+    if top_padding <= 1 then return body end
+    local wash, room = {}, top_padding - 1
+    for i, shade in ipairs({ 0x171f2e, 0x161e2d, 0x151d2c, 0x141c2b, 0x131b2a, palette.surface }) do
+        if room == 0 then break end
+        local height = math.min(room, i <= 3 and 1 or 2)
+        wash[i] = text.new { height = height, fill = shade }
+        room = room - height
+    end
+    return layout.overlay { base = body, y = 1, decoration = layout.column { children = wash } }
+end
+
+local function search_box(width, height, placeholder)
+    local search = field.new {
+        width = width, height = height, style = rounded, radius = 10, fill = palette.search_face,
+        placeholder = placeholder, padding = space.horizontal, color = 0xf4eeff, selection_fill = 0x567bb1,
+    }
+    if width <= 20 then return search end
+    return layout.overlay {
+        width = width, height = height, x = 10, y = 1, base = search,
+        decoration = text.new { width = width - 20, height = 1, fill = palette.search_lip },
+    }
+end
+
 return {
     palette = palette,
     space = space,
-    list_border = { width = 1, color = 0x394961 },
+    floating = floating,
+    satin = satin,
+    search_box = search_box,
     -- Optional absolute path to the profile's monospace face (for example Iosevka).
     -- With no override, the packaged no-ligature face keeps this example portable.
     monospace_font = nil,
