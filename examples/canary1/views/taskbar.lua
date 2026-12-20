@@ -95,7 +95,7 @@ local function taskbar(output)
             end
 
             local focused = keyboard.focused() and not popup.visible()
-            local function launcher(surface_name, icon_name)
+            local function launcher(surface_name, icon_name, align)
                 local side = math.min(18, content_height)
                 local open = surface.visible(surface_name)
                 return button.new {
@@ -103,11 +103,11 @@ local function taskbar(output)
                     fill = open and palette.shell_active or palette.shell_action,
                     hover = open and palette.shell_active_hover or palette.shell_hover,
                     child = icon.new { name = icon_name, width = side, height = side },
-                    action = surface.toggle(surface_name, { gap = bar_gap }),
+                    action = surface.toggle(surface_name, { gap = bar_gap, align = align }),
                 }
             end
-            add(launcher("apps", "lucide_layout_grid"))
-            if show_clipboard then right[#right + 1] = launcher("clipboard", "lucide_clipboard") end
+            add(launcher("apps", "lucide_layout_grid", "start"))
+            if show_clipboard then right[#right + 1] = launcher("clipboard", "lucide_clipboard", "end") end
             if show_alerts then
                 local count, status = notifications.active_count()
                 local side = math.min(18, content_height)

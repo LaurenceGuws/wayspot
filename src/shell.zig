@@ -262,10 +262,11 @@ pub const Layer = struct {
     }
 };
 
-/// A named surface and an optional logical gap from its painted launcher.
+/// A named surface and optional launcher placement relative to its bar.
 pub const SurfaceAction = struct {
     name: SurfaceName,
     launcher_gap: ?u8 = null,
+    launcher_align: enum { button, start, end } = .button,
 };
 
 /// An action from a built-in module, never a raw destination or method.
@@ -1012,6 +1013,7 @@ fn action(value: Lua.Value) !Action {
     var mode: ?Capture = null;
     var surface_name: ?SurfaceName = null;
     var launcher_gap: ?u8 = null;
+    var launcher_align: ?@FieldType(SurfaceAction, "launcher_align") = null;
     while (fields.next()) |entry| {
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
         if (eq(key, "kind")) {
@@ -1032,6 +1034,8 @@ fn action(value: Lua.Value) !Action {
             surface_name = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (eq(key, "launcher_gap")) {
             launcher_gap = @intCast(try number(entry.value, 64));
+        } else if (eq(key, "launcher_align")) {
+            launcher_align = std.meta.stringToEnum(@FieldType(SurfaceAction, "launcher_align"), entry.value.string() orelse return error.ExpectedString) orelse return error.ViewAction;
         } else if (eq(key, "mode")) {
             var capture: Capture = .{};
             const bytes = try checkedText(entry.value, capture.bytes.len);
@@ -1042,7 +1046,7 @@ fn action(value: Lua.Value) !Action {
     }
     const tag = kind orelse return error.ViewAction;
     if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and tag != .surface_toggle and id == null) return error.ViewAction;
-    if (launcher_gap != null and tag != .surface_toggle) return error.ViewAction;
+    if (launcher_gap != null and tag != .surface_toggle or launcher_align != null and launcher_gap == null) return error.ViewAction;
     const target = id orelse 0;
     return switch (tag) {
         .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
@@ -1063,7 +1067,7 @@ fn action(value: Lua.Value) !Action {
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
         .popup_toggle => .popup_toggle,
-        .surface_toggle => .{ .surface_toggle = .{ .name = surface_name orelse return error.ViewAction, .launcher_gap = launcher_gap } },
+        .surface_toggle => .{ .surface_toggle = .{ .name = surface_name orelse return error.ViewAction, .launcher_gap = launcher_gap, .launcher_align = launcher_align orelse .button } },
         .clipboard_restore => .{ .clipboard_restore = target },
         .clipboard_pin => .{ .clipboard_pin = target },
         .clipboard_unpin => .{ .clipboard_unpin = target },

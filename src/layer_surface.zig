@@ -619,13 +619,13 @@ fn fromLauncher(self: *Self, panel: *const Panel, hit: Hit) ?Launcher {
         const logical = output.logical orelse return launcher;
         const extent: Window.Extent = .{ .width = logical.width, .height = logical.height };
         launcher.expected_extent = extent;
-        launcher.offset = launcherOffset(panel.config, panel.extent orelse return launcher, hit.bounds, spec, extent, gap);
+        launcher.offset = launcherOffset(panel.config, panel.extent orelse return launcher, hit.bounds, spec, extent, gap, action.launcher_align);
         return launcher;
     }
     return null;
 }
 
-fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, spec: Shell.Layer, extent: Window.Extent, gap: u8) @FieldType(Launcher, "offset") {
+fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, spec: Shell.Layer, extent: Window.Extent, gap: u8, alignment: @FieldType(Shell.SurfaceAction, "launcher_align")) @FieldType(Launcher, "offset") {
     const w: i64 = extent.width;
     const h: i64 = extent.height;
     const bw: i64 = panel.width;
@@ -646,8 +646,18 @@ fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, s
         .left, .right => if (bar.fill_height) m else @divTrunc(h, 2) - @divTrunc(bh, 2),
     };
     if (x0 < 0 or y0 < 0 or x0 + bw > w or y0 + bh > h) return null;
-    const x = x0 + button.x;
-    const y = y0 + button.y;
+    // On the parallel axis, an authored edge follows the bar's outer
+    // bounds, not the launcher inset or the unclipped output rectangle.
+    const x = switch (alignment) {
+        .button => x0 + button.x,
+        .start => x0,
+        .end => x0 + bw - spec.width,
+    };
+    const y = switch (alignment) {
+        .button => y0 + button.y,
+        .start => y0,
+        .end => y0 + bh - spec.height,
+    };
     const along_x = switch (bar.edge) {
         .left => x0 + bw + gap,
         .right => x0 - spec.width - gap,
@@ -2864,13 +2874,25 @@ test "launcher placement uses logical geometry and clamps at the output edges" {
     const panel: Window.Extent = .{ .width = 1264, .height = 45 };
     const output: Window.Extent = .{ .width = 1280, .height = 720 };
     const button: render.Rect = .{ .x = 8, .y = 8, .width = 104, .height = 28 };
-    const left = launcherOffset(bar, panel, button, overlay, output, 8).?;
+    const left = launcherOffset(bar, panel, button, overlay, output, 8, .button).?;
     try t.expectEqual(16, left.x);
     try t.expectEqual(357, left.y);
     var right_button = button;
     right_button.x = 1150;
-    try t.expectEqual(920, launcherOffset(bar, panel, right_button, overlay, output, 8).?.x);
-    try t.expect(launcherOffset(bar, .{ .width = 1000, .height = 45 }, button, overlay, output, 8) == null);
+    try t.expectEqual(920, launcherOffset(bar, panel, right_button, overlay, output, 8, .button).?.x);
+    const start = launcherOffset(bar, panel, button, overlay, output, 8, .start).?;
+    const end = launcherOffset(bar, panel, right_button, overlay, output, 8, .end).?;
+    try t.expectEqual(@as(i32, 8), start.x);
+    try t.expectEqual(@as(i32, 912), end.x);
+    try t.expectEqual(left.y, start.y);
+    try t.expectEqual(left.y, end.y);
+    try t.expect(launcherOffset(bar, .{ .width = 1000, .height = 45 }, button, overlay, output, 8, .start) == null);
+
+    const side: Shell.Layer = .{ .edge = .left, .fill_height = true, .margin = 8, .view = undefined };
+    const side_panel: Window.Extent = .{ .width = 45, .height = 704 };
+    const bottom = launcherOffset(side, side_panel, .{ .x = 4, .y = 600, .width = 28, .height = 28 }, overlay, output, 8, .end).?;
+    try t.expectEqual(@as(i32, 61), bottom.x);
+    try t.expectEqual(@as(i32, 410), bottom.y);
 }
 
 test "root popup touches the bar while its interactive content leaves a gap" {

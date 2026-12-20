@@ -303,12 +303,12 @@ local modules = {
         toggle = function(name, placement)
             if placement ~= nil then
                 assert(type(placement) == "table", "expected launcher placement options")
-                for key in pairs(placement) do assert(key == "gap", "unknown launcher placement option") end
+                for key in pairs(placement) do assert(key == "gap" or key == "align", "unknown launcher placement option") end
                 assert(placement.gap ~= nil, "launcher placement requires a gap")
             end
             surface_allowed = true
             return { kind = "surface_toggle", surface_name = assert(name, "expected surface name"),
-                     launcher_gap = placement and placement.gap }
+                     launcher_gap = placement and placement.gap, launcher_align = placement and placement.align }
         end,
     },
     ["wattle.popup"] = {
