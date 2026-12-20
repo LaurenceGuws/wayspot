@@ -167,11 +167,11 @@ local function taskbar(output)
                 local count = workspace.window_count or 0
                 local preview, cost
                 if workspace.plan then
-                    cost = #workspace.plan.tiles + 2
+                    cost = #workspace.plan.tiles + 1
                     if cost <= preview_nodes then
-                        preview = workspace_plan(workspace.plan, content_height, number, {
-                            background = 0x202b40, tile = highlighted and 0x82e4be or 0x8a9ebd,
-                        })
+                        local tile = workspace_id == selected and 0x9befd7
+                            or workspace.active and 0xffd09b or 0x526784
+                        preview = workspace_plan(workspace.plan, workspace_width, content_height, number, tile)
                         if preview then preview_nodes = preview_nodes - cost end
                     end
                 end
