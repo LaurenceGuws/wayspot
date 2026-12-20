@@ -61,7 +61,7 @@ return function()
 
     return layer.new {
         width = 360, height = 302,
-        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
+        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style, border = theme.list_border,
         on_key = launcher_key, on_scroll = launcher_scroll, key_repeat = "text",
         view = function()
             local width, height = layer.size()
@@ -132,9 +132,9 @@ return function()
             for i, shade in ipairs({ 0x171f2e, 0x161e2d, 0x151d2c, 0x141c2b, 0x131b2a, 0x121a29 }) do
                 wash[i] = text.new { height = i <= 3 and 1 or 2, fill = shade }
             end
-            return theme.list_frame(layout.overlay {
+            return layout.overlay {
                 base = body, y = 1, decoration = layout.column { height = inset - 1, children = wash },
-            }, width, height)
+            }
         end,
     }
 end

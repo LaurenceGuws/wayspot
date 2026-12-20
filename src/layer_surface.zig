@@ -722,7 +722,7 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
             .anchor = if (placed != null) .{ .top = true, .left = true } else .{},
             // A positioned overlay uses full-output coordinates and does not reserve any space.
             .exclusive_zone = if (placed != null) -1 else 0,
-            .alpha = spec.radius != 0,
+            .alpha = spec.radius != 0 or spec.border != null,
             .margin = if (placed) |at| .{ at.y, 0, 0, at.x } else @splat(0),
             .keyboard = .none,
             .keyboard_mutable = true,
@@ -1625,7 +1625,7 @@ fn mount(self: *Self) !bool {
                     .top, .bottom => spec.height,
                     .left, .right => spec.width,
                 }),
-                .alpha = spec.radius != 0,
+                .alpha = spec.radius != 0 or spec.border != null,
                 .keyboard = .none,
                 .keyboard_mutable = spec.on_key != null or spec.popup != null,
                 .margin = .{
@@ -2844,8 +2844,11 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
     try pass.end();
     painting = false;
     if (self.popup_gutter) |gutter| gutter.finish(frame);
-    if (self.config.radius != 0)
+    if (self.config.border) |border| {
+        try target.finishRoundedBorder(viewport, @floatFromInt(self.config.radius), self.config.corner_style, @floatFromInt(border.width), rgb(border.color));
+    } else if (self.config.radius != 0) {
         try target.finishRounded(viewport, @floatFromInt(self.config.radius), self.config.corner_style);
+    }
 }
 
 test "painted task targets include only their actual logical geometry" {

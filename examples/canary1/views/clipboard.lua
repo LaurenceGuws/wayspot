@@ -221,7 +221,7 @@ return function()
 
     return layer.new {
         width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "text",
-        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
+        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style, border = theme.list_border,
         on_scroll = history_scroll,
         view = function()
             local width, height = layer.size()
@@ -256,7 +256,7 @@ return function()
             entries = rows_in_window or {}
             if status == "draft_loading" or status == "draft_ready" or status == "draft_saving" or status == "draft_unconfirmed" then
                 slots = 0
-                return theme.list_frame(draft_pane(width, height, status), width, height)
+                return draft_pane(width, height, status)
             end
             local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
             local header = ({
@@ -303,12 +303,12 @@ return function()
             local actions = entry and interactive and inner_h >= 154 and right_width >= 150
             local right = { preview_pane(entry, actions and inner_h - 36 - space.gap or inner_h) }
             if actions then right[2] = history_actions(entry, right_width) end
-            return theme.list_frame(layout.row {
+            return layout.row {
                 width = width, height = height, style = style.surface, gap = space.pane_gap, children = {
                     layout.column { width = list_width, gap = space.rows, children = search_field and { search_field, heading, rows } or { heading, rows } },
                     layout.column { grow = 1, gap = space.gap, children = right },
                 },
-            }, width, height)
+            }
         end,
         on_key = function(key)
             if key.alt or key.logo then return end

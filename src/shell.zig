@@ -171,11 +171,35 @@ pub const Layer = struct {
     reserve_gap: u32 = 0,
     radius: u32 = 0,
     corner_style: Render.CornerStyle = .circular,
+    border: ?Border = null,
     view: Lua.Callback,
     on_key: ?Lua.Callback = null,
     on_scroll: ?Lua.Callback = null,
     key_repeat: Repeat = .off,
     popup: ?Popup = null,
+
+    const Border = struct {
+        width: u32,
+        color: u32,
+
+        fn parse(value: Lua.Value) !Border {
+            var width: ?u32 = null;
+            var color: ?u32 = null;
+            var fields = try value.table();
+            defer fields.deinit();
+            while (fields.next()) |entry| {
+                const key = entry.key.string() orelse return error.LayerBorder;
+                if (eq(key, "width")) {
+                    width = try number(entry.value, 64);
+                } else if (eq(key, "color")) {
+                    color = try number(entry.value, 0xffffff);
+                } else return error.LayerBorder;
+            }
+            const thickness = width orelse return error.LayerBorder;
+            if (thickness == 0) return error.LayerBorder;
+            return .{ .width = thickness, .color = color orelse return error.LayerBorder };
+        }
+    };
 
     /// Copy the layer options while the startup result is borrowed.
     pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
@@ -206,7 +230,7 @@ pub const Layer = struct {
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "on_scroll") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat") or eq(key, "radius") or eq(key, "corner_style")))
+            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "on_scroll") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat") or eq(key, "radius") or eq(key, "corner_style") or eq(key, "border")))
                 return error.SurfaceConfig;
             if (role == .banner and !(eq(key, "view") or eq(key, "output") or eq(key, "edge") or eq(key, "align") or eq(key, "width") or eq(key, "height") or eq(key, "margin")))
                 return error.NotificationBannerConfig;
@@ -237,6 +261,8 @@ pub const Layer = struct {
                 config.reserve_gap = try number(entry.value, 64);
             } else if (eq(key, "radius")) {
                 config.radius = try number(entry.value, 64);
+            } else if (eq(key, "border")) {
+                config.border = try Border.parse(entry.value);
             } else if (eq(key, "corner_style")) {
                 config.corner_style = std.meta.stringToEnum(Render.CornerStyle, entry.value.string() orelse return error.ExpectedString) orelse return error.CornerStyle;
             } else if (eq(key, "width") or eq(key, "height")) {
