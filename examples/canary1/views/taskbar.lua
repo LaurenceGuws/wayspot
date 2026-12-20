@@ -129,14 +129,27 @@ local function taskbar(output)
 
             local workspace_list, workspace_status = workspaces.list()
             local workspace_room = left_width - used + (#children == 0 and gap or 0)
-            local slots = math.min(workspace_nodes, workspace_room // (workspace_width + gap))
             visible_workspaces = {}
             local selected_present, initial
             if not focused then selected = nil end
-            local shown = {}
+            local shown, has_empty = {}, false
             for _, workspace in ipairs(workspace_list or {}) do
-                shown[#shown + 1] = workspace
+                if workspace.active or workspace.occupied or focused then
+                    shown[#shown + 1] = workspace
+                else
+                    has_empty = true
+                end
             end
+            -- Reserve the reveal button only if it will not crowd out the
+            -- current workspace. It uses the bar's existing keyboard mode.
+            local reveal_cost = button_width + gap
+            local show_empty_button = has_empty and workspace_nodes > 1
+                and workspace_room >= workspace_width + gap + reveal_cost
+            if show_empty_button then
+                workspace_room = workspace_room - reveal_cost
+                workspace_nodes = workspace_nodes - 1
+            end
+            local slots = math.max(0, math.min(workspace_nodes, workspace_room // (workspace_width + gap)))
             if #shown > slots then
                 -- Keep the local active workspace, keyboard target and busy
                 -- workspaces before spending the remaining slots on empty ones.
@@ -184,6 +197,13 @@ local function taskbar(output)
                         or workspace.active and 0xf0bd8b or workspace.occupied and 0x333d57 or 0x1e2639,
                     color = highlighted and 0x251a16 or palette.shell_text,
                     action = focus.workspace(workspace_id),
+                })
+            end
+            if show_empty_button then
+                add(button.new {
+                    width = button_width, style = style.shell_chip, text = "…",
+                    color = palette.shell_text, fill = palette.shell_action, hover = 0x40516a,
+                    action = keyboard.capture("workspaces"),
                 })
             end
             if workspace_status == "unavailable" then

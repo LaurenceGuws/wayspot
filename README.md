@@ -125,9 +125,10 @@ The bar uses the theme's continuous corner shape. Its `margin` sets the
 gap at the output edges, and `reserve_gap` adds space between the bar and
 windows that respect the workspace's usable area.
 
-The workspace island shows all workspaces that fit. When it gets crowded,
-the active and occupied workspaces take precedence over empty ones;
-the visible buttons remain in numeric order.
+The workspace island shows the current workspace on that output and occupied
+workspaces, in numeric order. Click `…` (or right-click the bar) to reveal empty
+workspaces that fit. Selecting a workspace or pressing Escape closes that view.
+Snowman's workspace shortcuts are unchanged.
 A workspace with up to three readable panes gets a passive floor plan.
 Presented plans use the output's work area. Hidden plans are dimmer and fit
 the last reported window rectangles to their own bounds, not to a monitor.
