@@ -220,6 +220,7 @@ return function()
     end
 
     return layer.new {
+        edge = "center", level = "overlay",
         width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "text",
         radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
         on_scroll = history_scroll,

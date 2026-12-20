@@ -60,6 +60,7 @@ return function()
     end
 
     return layer.new {
+        edge = "center", level = "overlay",
         width = 360, height = 302,
         radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
         on_key = launcher_key, on_scroll = launcher_scroll, key_repeat = "text",

@@ -1,8 +1,24 @@
 -- Built-in capabilities and the profile module loader are the authored shell boundary.
+local declarations, declaration_count
+local max_declarations = 32
+
 local function copy(from)
     local to = {}
     for k, v in pairs(from) do to[k] = v end
     return to
+end
+
+local function declare(role, options)
+    assert(declarations ~= nil, "declare surfaces in the profile or its output factory")
+    assert(declaration_count < max_declarations, "too many surface declarations")
+    assert(type(options) == "table", "expected surface options")
+    local spec = copy(options)
+    if type(spec.border) == "table" then spec.border = copy(spec.border) end
+    -- The closure is identity only; calling it cannot read or modify the spec.
+    local function handle() error(spec and "surface declarations are not callable") end
+    declarations[handle] = { role = role, options = spec }
+    declaration_count = declaration_count + 1
+    return handle
 end
 
 -- Styles are just reusable values. Geometry and actions are authored on the box.
@@ -358,7 +374,7 @@ local modules = {
         end,
     },
     ["wattle.popup"] = {
-        new = function(spec) return spec end,
+        new = function(spec) return declare("popup", spec) end,
         visible = function() return extent ~= nil and extent.popup_visible end,
         toggle = function()
             popup_allowed = true
@@ -380,7 +396,7 @@ local modules = {
         end,
     },
     ["wattle.layer"] = {
-        new = function(spec) return spec end,
+        new = function(spec) return declare("layer", spec) end,
         size = function()
             assert(extent, "layer.size() is only available while rendering a layer")
             return extent.width, extent.height
@@ -603,11 +619,8 @@ local function environment()
 end
 
 local function wrap(spec)
-    if spec.popup ~= nil then
-        assert(type(spec.popup) == "table" and spec.popup.popup == nil, "expected a single layer popup")
-        wrap(spec.popup)
-    end
-    assert(type(spec.view) == "function", "layer.view must be a function")
+    spec = copy(spec)
+    assert(type(spec.view) == "function", "surface.view must be a function")
     local context, consent = {}, {}
     if spec.on_key ~= nil then
         local on_key = spec.on_key
@@ -652,9 +665,28 @@ local function wrap(spec)
     return spec
 end
 
+local function options_for(handle, role, startup)
+    local entry = declarations and declarations[handle] or startup and startup[handle]
+    assert(entry and entry.role == role, "expected a wattle." .. role .. " declaration")
+    return entry.options
+end
+
+local function layer_spec(handle, startup)
+    local spec = wrap(options_for(handle, "layer", startup))
+    if spec.popup ~= nil then
+        local popup = options_for(spec.popup, "popup", startup)
+        assert(popup.popup == nil, "a popup cannot declare its own popup factory")
+        spec.popup = wrap(popup)
+    end
+    return spec
+end
+
 -- Retained by the host, never installed in either global environment.
 return function(config)
-    if config == 0 then return environment() end
+    if config == 0 then
+        declarations, declaration_count = {}, 0
+        return environment()
+    end
     if type(config) == "function" then geometry = config; return end
     if config == 1 then
         return function(compile, provider)
@@ -672,24 +704,27 @@ return function(config)
             end
         end
     end
-    if type(config.layer) == "table" then wrap(config.layer) end
-    if type(config.notification_banner) == "table" then wrap(config.notification_banner) end
+    if config.layer ~= nil then config.layer = layer_spec(config.layer) end
+    if config.notification_banner ~= nil then config.notification_banner = layer_spec(config.notification_banner) end
     if config.surfaces ~= nil then
         assert(type(config.surfaces) == "table", "surfaces must be a table")
-        for _, spec in pairs(config.surfaces) do
-            assert(type(spec) == "table" and spec.popup == nil, "standalone surfaces cannot host a popup")
-            wrap(spec)
-        end
+        local surfaces = {}
+        for name, handle in pairs(config.surfaces) do surfaces[name] = layer_spec(handle) end
+        config.surfaces = surfaces
     end
     if type(config.layers) == "function" then
-        local factory = config.layers
+        local factory, startup = config.layers, declarations
         config.layers = function(outputs)
+            declarations, declaration_count = {}, 0
             output_list = outputs
             local layers = factory()
             output_list = nil
-            for _, spec in ipairs(layers) do wrap(spec) end
-            return layers
+            local specs = {}
+            for key, handle in pairs(layers) do specs[key] = layer_spec(handle, startup) end
+            declarations = nil
+            return specs
         end
     end
+    declarations = nil
     return config
 end

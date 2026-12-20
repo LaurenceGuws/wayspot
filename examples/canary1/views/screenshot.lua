@@ -31,6 +31,7 @@ end
 return function()
     local offset, maximum, latest = 0, 0, nil
     return layer.new {
+        edge = "center", level = "overlay",
         width = 552, height = 300,
         radius = chrome.radius, corner_style = chrome.corner_style, border = chrome.border,
         on_key = function(key)

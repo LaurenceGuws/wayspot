@@ -118,7 +118,7 @@ pub const Hits = struct {
 /// XDG popups must touch their parent. Keep that relation on the
 /// surface and exclude the transparent visual gutter from the input region.
 pub const PopupGutter = struct {
-    edge: @FieldType(Shell.Layer, "edge"),
+    edge: Shell.Layer.Edge,
     size: u8,
 
     /// Extend the role size to include the transparent gutter.

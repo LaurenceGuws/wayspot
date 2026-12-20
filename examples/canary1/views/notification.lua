@@ -8,6 +8,7 @@ local theme = require("theme")
 local palette, style = theme.palette, theme.styles
 
 return layer.new {
+    level = "overlay",
     edge = "top", align = "end", margin = 14,
     width = 362, height = 104,
     radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,

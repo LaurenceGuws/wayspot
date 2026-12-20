@@ -233,10 +233,19 @@ Wayspot does not embed the bar, app picker, or clipboard layout.
 The canary includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:
 
-- `wattle.layer` declares the surface. Bars, named overlays, tray menus and notification banners can use
-  `border = { width = 1, color = 0x394961 }` for an inset rim. Its width
-  is in logical pixels and it follows the same radius and corner style
-  as the surface.
+- `wattle.layer.new { ... }` declares a layer-shell surface, regardless of
+  which config field hosts it. Choose its `edge` (`top`, `right`, `bottom`,
+  `left`, or `center`), `level` (`background`, `bottom`, `top`, or `overlay`),
+  and whether it reserves space. For example, the bar reserves space on the
+  bottom edge; the Apps picker is a centered overlay; the notification view is
+  a top-edge overlay aligned to the end. Only set `reserve = true` for a
+  reserving edge layer. A centered layer takes a fixed size.
+- `wattle.popup.new { ... }` declares a separate view for an anchored child.
+  Attach it to an edge layer with `popup = ...`. Unlike a named layer, an
+  anchored popup needs a live parent. Both constructors return handles, not
+  option tables to mutate.
+- Both roles accept `border = { width = 1, color = 0x394961 }`. The width is
+  in logical pixels and the rim follows the surface's corner shape.
 - `wattle.layout` supplies rows and columns.
   `layout.rows { height, row_height, gap, children = function(capacity) ... end }`
   places a bounded list of equal-height rows. The callback returns up to
@@ -332,11 +341,9 @@ The bar uses three resident modules:
   Tab select and reveal one row at a time. The wheel scrolls the viewport,
   keeping the selected app until it leaves view. Enter or a click launches,
   and Escape or clicking Apps again
-  closes the picker. The Lua config describes the bar and its popup together:
-  `wattle.popup.new` takes a size, a view and its key handler, and a button
-  returns `wattle.popup.toggle()` to anchor it at the painted button.
-  The bar owns keyboard focus until dismissal; pointer clicks target the
-  popup itself. There is no compositor grab or automatic outside-click close.
+  closes the picker. It is a named `wattle.layer`, not a child of the bar.
+  `wattle.surface.toggle("apps", { gap = ... })` lets its button suggest a
+  position, but the picker can also open without a bar.
   `wayspot.apps.search(query, first, slots)` reads a bounded window of the full
   ranked catalogue; `apps.list()` is the unfiltered preview. The launch action passes
   an exact desktop ID, never an executable or argv. Restart the resident to

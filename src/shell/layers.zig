@@ -473,7 +473,7 @@ pub fn reloadReady(self: *const Self) bool {
 }
 
 fn sameRole(before: Shell.Layer, after: Shell.Layer) bool {
-    return before.edge == after.edge and before.alignment == after.alignment and
+    return before.edge == after.edge and before.level == after.level and before.alignment == after.alignment and
         before.width == after.width and before.height == after.height and
         before.fill_width == after.fill_width and before.fill_height == after.fill_height and
         before.margin == after.margin and before.reserve == after.reserve and
@@ -592,6 +592,7 @@ fn fromLauncher(self: *Self, panel: *const Panel, hit: Hit) ?Launcher {
     const action = hit.target.surface_toggle;
     const gap = action.launcher_gap orelse return null;
     const spec = self.namedLayer(action.name) orelse return null;
+    if (spec.edge != null) return null;
     const output_name = panel.output[0..panel.output_len];
     if (spec.output) |requested| if (!same(requested, output_name)) return null;
     for (self.display.outputSnapshot()) |entry| {
@@ -617,15 +618,24 @@ fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, s
     // A filled bar configured smaller than its output indicates an inset we
     // cannot invert from layer-shell's width/height-only configure event.
     if (bar.fill_width and bw + 2 * m != w or bar.fill_height and bh + 2 * m != h) return null;
-    const x0: i64 = switch (bar.edge) {
+    const edge = bar.edge orelse return null;
+    const x0: i64 = switch (edge) {
         .left => m,
         .right => w - bw - m,
-        .top, .bottom => if (bar.fill_width) m else @divTrunc(w, 2) - @divTrunc(bw, 2),
+        .top, .bottom => if (bar.fill_width) m else switch (bar.alignment) {
+            .start => m,
+            .center => @divTrunc(w, 2) - @divTrunc(bw, 2),
+            .end => w - bw - m,
+        },
     };
-    const y0: i64 = switch (bar.edge) {
+    const y0: i64 = switch (edge) {
         .top => m,
         .bottom => h - bh - m,
-        .left, .right => if (bar.fill_height) m else @divTrunc(h, 2) - @divTrunc(bh, 2),
+        .left, .right => if (bar.fill_height) m else switch (bar.alignment) {
+            .start => m,
+            .center => @divTrunc(h, 2) - @divTrunc(bh, 2),
+            .end => h - bh - m,
+        },
     };
     if (x0 < 0 or y0 < 0 or x0 + bw > w or y0 + bh > h) return null;
     // On the parallel axis, an authored edge follows the bar's outer
@@ -640,12 +650,12 @@ fn launcherOffset(bar: Shell.Layer, panel: Window.Extent, button: render.Rect, s
         .start => y0,
         .end => y0 + bh - spec.height,
     };
-    const along_x = switch (bar.edge) {
+    const along_x = switch (edge) {
         .left => x0 + bw + gap,
         .right => x0 - spec.width - gap,
         .top, .bottom => x,
     };
-    const along_y = switch (bar.edge) {
+    const along_y = switch (edge) {
         .top => y0 + bh + gap,
         .bottom => y0 - spec.height - gap,
         .left, .right => y,
@@ -802,20 +812,15 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
     const target = output_name orelse self.selectOutput(spec) orelse return error.LayerOutputMissing;
     const output = self.display.outputNamed(target) orelse return error.LayerOutputMissing;
     const name = invocation.name;
-    const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
-        .layer = .{
-            .output = output,
-            .namespace = "wayspot-surface",
-            .level = .overlay,
-            .anchor = if (placed != null) .{ .top = true, .left = true } else .{},
-            // A positioned overlay uses full-output coordinates and does not reserve any space.
-            .exclusive_zone = if (placed != null) -1 else 0,
-            .alpha = spec.hasFrameFinish(),
-            .margin = if (placed) |at| .{ at.y, 0, 0, at.x } else @splat(0),
-            .keyboard = .none,
-            .keyboard_mutable = true,
-        },
-    });
+    var role = layerRole(spec, "wayspot-surface");
+    role.output = output;
+    if (placed) |at| {
+        // A launcher may position an authored centered layer in full-output coordinates.
+        role.anchor = .{ .top = true, .left = true };
+        role.exclusive_zone = -1;
+        role.margin = .{ at.y, 0, 0, at.x };
+    }
+    const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer = role });
     self.overlay = .{ .name = name, .ready_by = now + 3000, .panel = .{
         .allocator = self.allocator,
         .config = spec,
@@ -853,7 +858,7 @@ fn turnOverlay(self: *Self, now: u64) !void {
                 error.LayerClosed => live.retire = true,
                 else => return err,
             };
-            if (!live.retire and panel.keyboard == .idle and panel.surface.presents != 0) {
+            if (!live.retire and panel.config.on_key != null and panel.keyboard == .idle and panel.surface.presents != 0) {
                 try self.requestKeyboard(panel, null, now);
             }
         }
@@ -999,20 +1004,9 @@ fn turnBanner(self: *Self, now: u64) !void {
             const output = self.display.outputNamed(name) orelse return error.LayerOutputMissing;
             const panel = try self.allocator.create(Panel);
             errdefer self.allocator.destroy(panel);
-            const top = spec.edge == .top;
-            const margin: i32 = @intCast(spec.margin);
-            const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
-                .layer = .{
-                    .output = output,
-                    .namespace = "wayspot-notification",
-                    .level = .overlay,
-                    .anchor = .{ .top = top, .bottom = !top, .left = spec.alignment == .start, .right = spec.alignment == .end },
-                    .exclusive_zone = 0,
-                    .margin = .{ if (top) margin else 0, if (spec.alignment == .end) margin else 0, if (!top) margin else 0, if (spec.alignment == .start) margin else 0 },
-                    .keyboard = .none,
-                    .alpha = spec.hasFrameFinish(),
-                },
-            });
+            var role = layerRole(spec, "wayspot-notification");
+            role.output = output;
+            const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer = role });
             panel.* = .{
                 .allocator = self.allocator,
                 .config = spec,
@@ -1718,42 +1712,54 @@ fn firstOutput(self: *const Self) ?[]const u8 {
     return null;
 }
 
+// Lifecycle does not pick the level, anchors or reservation of an authored layer.
+fn layerRole(spec: Shell.Layer, namespace: [:0]const u8) @FieldType(Window.Role, "layer") {
+    const horizontal = spec.edge == .top or spec.edge == .bottom;
+    const vertical = spec.edge == .left or spec.edge == .right;
+    const anchor: @FieldType(@FieldType(Window.Role, "layer"), "anchor") = .{
+        .top = spec.edge == .top or spec.fill_height or (vertical and spec.alignment == .start),
+        .right = spec.edge == .right or spec.fill_width or (horizontal and spec.alignment == .end),
+        .bottom = spec.edge == .bottom or spec.fill_height or (vertical and spec.alignment == .end),
+        .left = spec.edge == .left or spec.fill_width or (horizontal and spec.alignment == .start),
+    };
+    const margin: i32 = @intCast(spec.margin);
+    return .{
+        .namespace = namespace,
+        .level = switch (spec.level) {
+            .background => .background,
+            .bottom => .bottom,
+            .top => .top,
+            .overlay => .overlay,
+        },
+        .anchor = anchor,
+        // Layer-shell adds the anchored outer margin to the zone itself.
+        .exclusive_zone = if (spec.reserve) if (spec.edge) |edge| @intCast(spec.reserve_gap + switch (edge) {
+            .top, .bottom => spec.height,
+            .left, .right => spec.width,
+        }) else 0 else 0,
+        .alpha = spec.hasFrameFinish(),
+        .keyboard = .none,
+        .keyboard_mutable = spec.on_key != null or spec.popup != null,
+        .margin = .{
+            if (anchor.top) margin else 0,
+            if (anchor.right) margin else 0,
+            if (anchor.bottom) margin else 0,
+            if (anchor.left) margin else 0,
+        },
+        .fill_width = spec.fill_width,
+        .fill_height = spec.fill_height,
+    };
+}
+
 fn mount(self: *Self) !bool {
     const layers = (try self.resolveLayers(self.plan, self.arena, self.vm)) orelse return false;
     const default_output = self.firstOutput() orelse return false;
     for (layers.items[0..layers.count], 0..) |spec, i| {
         const name = spec.output orelse default_output;
         const output = self.display.outputNamed(name) orelse return error.LayerOutputMissing;
-        const margin: i32 = @intCast(spec.margin);
-        const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
-            .layer = .{
-                .output = output,
-                .namespace = "wayspot-shell",
-                .level = .top,
-                .anchor = .{
-                    .top = spec.edge == .top or spec.fill_height,
-                    .bottom = spec.edge == .bottom or spec.fill_height,
-                    .left = spec.edge == .left or spec.fill_width,
-                    .right = spec.edge == .right or spec.fill_width,
-                },
-                // Layer-shell adds the anchored outer margin to the zone itself.
-                .exclusive_zone = if (!spec.reserve) 0 else @intCast(spec.reserve_gap + switch (spec.edge) {
-                    .top, .bottom => spec.height,
-                    .left, .right => spec.width,
-                }),
-                .alpha = spec.hasFrameFinish(),
-                .keyboard = .none,
-                .keyboard_mutable = spec.on_key != null or spec.popup != null,
-                .margin = .{
-                    if (spec.edge == .top or spec.fill_height) margin else 0,
-                    if (spec.edge == .right or spec.fill_width) margin else 0,
-                    if (spec.edge == .bottom or spec.fill_height) margin else 0,
-                    if (spec.edge == .left or spec.fill_width) margin else 0,
-                },
-                .fill_width = spec.fill_width,
-                .fill_height = spec.fill_height,
-            },
-        });
+        var role = layerRole(spec, "wayspot-shell");
+        role.output = output;
+        const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer = role });
         var panel: Panel = .{
             .allocator = self.allocator,
             .config = spec,
@@ -2004,7 +2010,7 @@ pub fn togglePopup(self: *Self, now: u64) !void {
     if (self.popup == null) return error.PopupKeyboardBusy;
 }
 
-fn popupPlacement(edge: @FieldType(Shell.Layer, "edge"), panel: Window.Extent, anchor: render.Rect, tray: bool, at_edge: bool) Window.PopupPlacement {
+fn popupPlacement(edge: Shell.Layer.Edge, panel: Window.Extent, anchor: render.Rect, tray: bool, at_edge: bool) Window.PopupPlacement {
     var placement: Window.PopupPlacement = .{ .x = anchor.x, .y = anchor.y, .width = anchor.width, .height = anchor.height };
     // Keep the perpendicular edge adjacent to the bar. The anchor stays
     // along the button; the visible gap belongs inside the popup buffer.
@@ -2051,8 +2057,9 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
     if (self.popup != null or self.overlay != null or parent.keyboard != .idle) return;
     const spec = parent.config.popup orelse return;
     const extent = parent.extent orelse return error.LayerNotReady;
-    const gutter: PopupGutter = .{ .edge = parent.config.edge, .size = spec.gap orelse 0 };
-    const placement = popupPlacement(parent.config.edge, extent, anchor, tray_item != null, spec.gap != null);
+    const edge = parent.config.edge orelse return error.InvalidPopupParent;
+    const gutter: PopupGutter = .{ .edge = edge, .size = spec.gap orelse 0 };
+    const placement = popupPlacement(edge, extent, anchor, tray_item != null, spec.gap != null);
     const height = if (tray_item != null) self.trayPopupHeight(parent, spec, 0) else spec.height;
     const config = spec.layer(height);
     const surface = try Window.Surface.create(self.display, gutter.surface(spec.width, height), .{ .layer_popup = .{
@@ -2133,7 +2140,7 @@ fn trayPopupHeight(self: *Self, parent: *const Panel, spec: Shell.Popup, rows: u
         if (!same(output.name, parent.output[0..parent.output_len])) continue;
         const logical = output.logical orelse break;
         const bar = parent.extent orelse break;
-        const available = switch (parent.config.edge) {
+        const available = switch (parent.config.edge orelse return requested) {
             .top, .bottom => logical.height -| bar.height -| parent.config.margin -| (spec.gap orelse 0),
             .left, .right => logical.height,
         };
@@ -2216,7 +2223,7 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
             (height != panel.config.height or !std.meta.eql(anchor, live.anchor)))
         {
             const placement = if (live.depth == 0)
-                popupPlacement(parent.config.edge, parent.extent orelse return error.LayerNotReady, anchor, true, spec.gap != null)
+                popupPlacement(parent.config.edge orelse return error.InvalidPopupParent, parent.extent orelse return error.LayerNotReady, anchor, true, spec.gap != null)
             else
                 panel.tray_placement.?;
             const extent = if (panel.popup_gutter) |gutter| gutter.surface(panel.config.width, height) else Window.Extent{ .width = panel.config.width, .height = height };
@@ -2749,8 +2756,30 @@ test "launcher placement uses logical geometry and clamps at the output edges" {
     try t.expectEqual(@as(i32, 410), bottom.y);
 }
 
+test "layer projection honors authored placement and level independently of host" {
+    const t = std.testing;
+    const top_right = layerRole(.{
+        .edge = .top,
+        .alignment = .end,
+        .level = .overlay,
+        .margin = 14,
+        .view = undefined,
+    }, "test");
+    try t.expect(top_right.anchor.top and top_right.anchor.right);
+    try t.expect(!top_right.anchor.left and !top_right.anchor.bottom);
+    try t.expectEqual([4]i32{ 14, 14, 0, 0 }, top_right.margin);
+    try t.expectEqual(.overlay, top_right.level);
+    try t.expectEqual(@as(i32, 0), top_right.exclusive_zone);
+
+    const center = layerRole(.{ .edge = null, .view = undefined }, "test");
+    try t.expect(!center.anchor.top and !center.anchor.right and !center.anchor.bottom and !center.anchor.left);
+    const bar = layerRole(.{ .fill_width = true, .height = 50, .reserve = true, .reserve_gap = 4, .margin = 4, .view = undefined }, "test");
+    try t.expect(bar.anchor.bottom and bar.anchor.left and bar.anchor.right and !bar.anchor.top);
+    try t.expectEqual(@as(i32, 54), bar.exclusive_zone);
+}
+
 test "view reload preserves only identical mounted roles" {
-    const before: Shell.Layer = .{ .view = undefined, .fill_width = true, .margin = 3, .reserve_gap = 3, .radius = 14 };
+    const before: Shell.Layer = .{ .view = undefined, .fill_width = true, .margin = 3, .reserve = true, .reserve_gap = 3, .radius = 14 };
     var after = before;
     after.radius = 12;
     after.corner_style = .continuous;

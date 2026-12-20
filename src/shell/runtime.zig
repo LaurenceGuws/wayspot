@@ -188,14 +188,15 @@ pub const max_surfaces = 8;
 pub const Layer = struct {
     output: ?[]const u8 = null,
     monospace_font: ?[]const u8 = null,
-    edge: enum { top, bottom, left, right } = .bottom,
+    edge: ?Edge = .bottom,
+    level: enum { background, bottom, top, overlay } = .top,
     alignment: enum { start, center, end } = .center,
     width: u32 = 928,
     height: u32 = 52,
     fill_width: bool = false,
     fill_height: bool = false,
     margin: u32 = 0,
-    reserve: bool = true,
+    reserve: bool = false,
     reserve_gap: u32 = 0,
     radius: u32 = 0,
     corner_style: Render.CornerStyle = .circular,
@@ -205,6 +206,9 @@ pub const Layer = struct {
     on_scroll: ?Lua.Callback = null,
     key_repeat: Repeat = .off,
     popup: ?Popup = null,
+
+    /// An anchored layer edge. A null edge centers a fixed-size layer.
+    pub const Edge = enum { top, bottom, left, right };
 
     /// Caller-authored inset border shared by layer and popup roles.
     pub const Border = struct {
@@ -235,39 +239,14 @@ pub const Layer = struct {
         return self.radius != 0 or self.border != null;
     }
 
-    /// Copy the layer options while the startup result is borrowed.
+    /// Decode one explicit layer declaration, independent of its lifecycle host.
     pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
-        return parseRole(allocator, vm, value, .bar);
-    }
-
-    /// Read a fixed-size, independently opened overlay. Bar placement and
-    /// reservation fields are not part of a centered overlay definition.
-    pub fn parseSurface(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
-        const spec = try parseRole(allocator, vm, value, .overlay);
-        if (spec.on_key == null or spec.fill_width or spec.fill_height) return error.SurfaceConfig;
-        return spec;
-    }
-
-    /// A non-reserving, pointer-only layer hosted for the active notification.
-    pub fn parseBanner(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
-        return parseRole(allocator, vm, value, .banner);
-    }
-
-    fn parseRole(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value, role: enum { bar, overlay, banner }) !Layer {
-        var config: Layer = .{
-            .view = undefined,
-            .edge = if (role == .banner) .top else .bottom,
-            .reserve = role != .banner,
-        };
+        var config: Layer = .{ .view = undefined };
         var has_render = false;
         var fields = try value.table();
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (role == .overlay and !(eq(key, "view") or eq(key, "on_key") or eq(key, "on_scroll") or eq(key, "width") or eq(key, "height") or eq(key, "output") or eq(key, "monospace_font") or eq(key, "key_repeat") or eq(key, "radius") or eq(key, "corner_style") or eq(key, "border")))
-                return error.SurfaceConfig;
-            if (role == .banner and !(eq(key, "view") or eq(key, "output") or eq(key, "edge") or eq(key, "align") or eq(key, "width") or eq(key, "height") or eq(key, "margin") or eq(key, "radius") or eq(key, "corner_style") or eq(key, "border")))
-                return error.NotificationBannerConfig;
             if (eq(key, "view")) {
                 config.view = try vm.retain(entry.value);
                 has_render = true;
@@ -286,9 +265,12 @@ pub const Layer = struct {
                 if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.ViewFontPath;
                 config.monospace_font = try allocator.dupe(u8, path);
             } else if (eq(key, "edge")) {
-                config.edge = std.meta.stringToEnum(@FieldType(Layer, "edge"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerEdge;
-            } else if (eq(key, "align") and role == .banner) {
-                config.alignment = std.meta.stringToEnum(@FieldType(Layer, "alignment"), entry.value.string() orelse return error.ExpectedString) orelse return error.NotificationBannerConfig;
+                const edge = entry.value.string() orelse return error.ExpectedString;
+                config.edge = if (eq(edge, "center")) null else std.meta.stringToEnum(Edge, edge) orelse return error.LayerEdge;
+            } else if (eq(key, "level")) {
+                config.level = std.meta.stringToEnum(@FieldType(Layer, "level"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerConfig;
+            } else if (eq(key, "align")) {
+                config.alignment = std.meta.stringToEnum(@FieldType(Layer, "alignment"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerConfig;
             } else if (eq(key, "reserve")) {
                 config.reserve = entry.value.boolean() orelse return error.ExpectedBoolean;
             } else if (eq(key, "reserve_gap")) {
@@ -313,7 +295,9 @@ pub const Layer = struct {
             } else return error.UnknownField;
         }
         const horizontal = config.edge == .top or config.edge == .bottom;
-        if (role == .banner and (!horizontal or config.fill_width or config.fill_height)) return error.NotificationBannerConfig;
+        if (config.edge == null and (config.reserve or config.margin != 0 or config.alignment != .center or
+            config.fill_width or config.fill_height or config.popup != null)) return error.LayerConfig;
+        if ((config.fill_width or config.fill_height or config.reserve) and config.alignment != .center) return error.LayerConfig;
         if (!has_render or (!config.reserve and config.reserve_gap != 0) or (config.key_repeat != .off and config.on_key == null) or config.width == 0 or config.height == 0 or
             @as(u64, config.width) * config.height > 4 * 1024 * 1024 or
             (config.fill_width and !horizontal) or (config.fill_height and horizontal))

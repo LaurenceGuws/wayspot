@@ -171,7 +171,11 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
         } else if (std.mem.eql(u8, key, "clipboard")) {
             config.clipboard = try parseClipboardConfig(allocator, entry.value);
         } else if (std.mem.eql(u8, key, "notification_banner")) {
-            config.notification_banner = try Shell.Layer.parseBanner(allocator, &vm.vm, entry.value);
+            const layer = try Shell.Layer.parse(allocator, &vm.vm, entry.value);
+            // The notification owner only dispatches pointer dismissal.
+            if (layer.reserve or layer.fill_width or layer.fill_height or layer.on_key != null or layer.on_scroll != null or layer.popup != null)
+                return error.NotificationBannerConfig;
+            config.notification_banner = layer;
         } else if (std.mem.eql(u8, key, "layer")) {
             config.layer = try Shell.Layer.parse(allocator, &vm.vm, entry.value);
         } else if (std.mem.eql(u8, key, "layers")) {
@@ -183,7 +187,9 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             while (surface_fields.next()) |item| {
                 if (surfaces.items.len == Shell.max_surfaces) return error.LayerLimit;
                 const name = try @import("surface_name.zig").parse(item.key.string() orelse return error.ExpectedString);
-                const spec = try Shell.Layer.parseSurface(allocator, &vm.vm, item.value);
+                const spec = try Shell.Layer.parse(allocator, &vm.vm, item.value);
+                // Named layers currently share one transient lifecycle and keyboard lease.
+                if (spec.popup != null or spec.reserve) return error.SurfaceConfig;
                 try surfaces.append(allocator, .{ .name = name, .layer = spec });
             }
             config.surfaces = try surfaces.toOwnedSlice(allocator);
@@ -1129,9 +1135,9 @@ test "Lua shell rejects a filesystem import, old taskbar schema and invalid view
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.ui')"));
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.desktop')"));
     try t.expectError(error.UnknownField, parseLuaConfig(t.allocator, &vm, "return { panel = {} }"));
-    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return { layer = { view = true } }"));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return { layer = { view = function() return {} end } }"));
     const bad = try parseLuaConfig(t.allocator, &vm,
-        \\return { layer = { view = function(_) while true do end end } }
+        \\return { layer = require('wattle.layer').new { view = function(_) while true do end end } }
     );
     const Snowman = @import("snowman.zig");
     try t.expectError(error.InstructionLimit, Shell.renderFrame(&vm, bad.layer.?, &@as(Snowman.Snapshot, .{})));
@@ -1268,7 +1274,7 @@ test "Lua tray rows and Back keep private targets across paint and keys" {
         \\local layout = require("wattle.layout")
         \\local selected
         \\local previous
-        \\return { layer = {
+        \\return { layer = require('wattle.layer').new {
         \\    view = function()
         \\        local menu = assert(tray.menu())
         \\        assert(menu.item == nil and menu.parent == nil and menu.generation == nil)
@@ -1374,15 +1380,74 @@ test "notification banner is a non-reserving, fixed-size pointer layer" {
     try vm.init();
     defer vm.deinit();
     const config = try parseLuaConfig(t.allocator, &vm,
-        \\return { notification_banner = { width = 360, height = 96, align = "end", margin = 12, view = function() return {} end } }
+        \\return { notification_banner = require('wattle.layer').new { width = 360, height = 96, edge = "top", level = "overlay", align = "end", margin = 12, view = function() return {} end } }
     );
     const banner = config.notification_banner.?;
     try t.expect(banner.edge == .top and banner.alignment == .end and !banner.reserve and banner.on_key == null);
     try t.expectError(error.NotificationBannerConfig, parseLuaConfig(t.allocator, &vm,
-        \\return { notification_banner = { width = "fill", view = function() return {} end } }
+        \\return { notification_banner = require('wattle.layer').new { width = "fill", view = function() return {} end } }
     ));
     try t.expectError(error.NotificationBannerConfig, parseLuaConfig(t.allocator, &vm,
-        \\return { notification_banner = { view = function() return {} end, on_key = function() end } }
+        \\return { notification_banner = require('wattle.layer').new { view = function() return {} end, on_key = function() end } }
+    ));
+}
+
+test "authored role handles are opaque and lifecycle fields do not select layer placement" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(arena.allocator(), &vm,
+        \\local layer, text = require("wattle.layer"), require("wattle.text")
+        \\local options = { edge = "right", level = "overlay", align = "end", width = 310, height = 45,
+        \\    view = function() return text.new { text = "same view" } end }
+        \\local authored = layer.new(options)
+        \\assert(type(authored) == "function")
+        \\options.edge = "top"
+        \\return { layer = authored, surfaces = { panel = authored }, notification_banner = authored }
+    );
+    const mounted = config.layer.?;
+    const named = config.surfaces[0].layer;
+    const banner = config.notification_banner.?;
+    try t.expectEqual(.overlay, mounted.level);
+    try t.expectEqual(.right, mounted.edge.?);
+    try t.expectEqual(.end, mounted.alignment);
+    try t.expect(!mounted.reserve and !named.reserve and !banner.reserve);
+    try t.expectEqual(mounted.edge, named.edge);
+    try t.expectEqual(mounted.edge, banner.edge);
+    try t.expectEqual(mounted.level, named.level);
+    try t.expectEqual(mounted.level, banner.level);
+    try t.expectEqual(mounted.width, named.width);
+    for ([_]Shell.Layer{ mounted, named, banner }) |spec| {
+        const rendered = try Shell.renderFrame(&vm, spec, null);
+        try t.expectEqualStrings("same view", rendered.nodes[0].bytes[0..rendered.nodes[0].len]);
+    }
+    try t.expectError(error.ScriptRejected, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "return { surfaces = { forged = { edge = 'center', view = function() end } } }",
+    ));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "return { layer = require('wattle.popup').new { view = function() end } }",
+    ));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "local l = require('wattle.layer'); return { layer = l.new { view = function() end, popup = l.new {} } }",
+    ));
+    try t.expectError(error.ScriptRejected, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "local layer = require('wattle.layer').new {}; layer.edge = 'left'; return {}",
+    ));
+    try t.expectError(error.LayerConfig, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "return { layer = require('wattle.layer').new { edge = 'center', reserve = true, view = function() end } }",
     ));
 }
 
@@ -1450,7 +1515,7 @@ test "a Lua keyboard capture requests one exact catalogue query" {
         \\local button = require("wattle.button")
         \\local text = require("wattle.text")
         \\local query = ""
-        \\return {layer = {
+        \\return {layer = require('wattle.layer').new {
         \\    view = function()
         \\        if keyboard.mode() ~= "find" then
         \\            return button.new {text = "Apps", action = keyboard.capture("find")}
@@ -1494,7 +1559,7 @@ test "Lua popup owns a separate view and key handler without changing its bar" {
         \\local keyboard = require("wattle.keyboard")
         \\local button = require("wattle.button")
         \\local text = require("wattle.text")
-        \\return { layer = {
+        \\return { layer = require('wattle.layer').new {
         \\    view = function()
         \\        return button.new { text = popup.visible() and "Open" or "Apps", action = popup.toggle() }
         \\    end,
@@ -1540,12 +1605,12 @@ test "a profile can define independent surfaces without a bar" {
         \\local text = require("wattle.text")
         \\local surface = require("wattle.surface")
         \\return { surfaces = {
-        \\    apps = {
+        \\    apps = require('wattle.layer').new {
         \\        width = 320, height = 200,
         \\        view = function() return text.new { text = surface.visible("apps") and "Open" or "Closed" } end,
         \\        on_key = function() end,
         \\    },
-        \\    clipboard = { width = 350, height = 300, view = function() return text.new { text = "Clipboard" } end, on_key = function() end },
+        \\    clipboard = require('wattle.layer').new { width = 350, height = 300, view = function() return text.new { text = "Clipboard" } end, on_key = function() end },
         \\} }
     );
     try t.expect(config.layer == null and config.layers == null);
@@ -1555,7 +1620,7 @@ test "a profile can define independent surfaces without a bar" {
     } else return error.MissingSurface;
     const frame = try Shell.render(&vm, apps.layer, .{ .width = 320, .height = 200, .active_surface = apps.name });
     try t.expectEqualStrings("Open", frame.nodes[0].bytes[0..frame.nodes[0].len]);
-    try t.expectError(error.SurfaceNameInvalid, parseLuaConfig(arena.allocator(), &vm, "return {surfaces={['../apps']={view=function() end,on_key=function() end}}}"));
+    try t.expectError(error.SurfaceNameInvalid, parseLuaConfig(arena.allocator(), &vm, "return {surfaces={['../apps']=require('wattle.layer').new{view=function() end,on_key=function() end}}}"));
 }
 
 test "clipboard excerpts are available before the exact selected preview arrives" {
@@ -1568,7 +1633,7 @@ test "clipboard excerpts are available before the exact selected preview arrives
     const config = try parseLuaConfig(t.allocator, &vm,
         \\local clipboard = require("wayspot.clipboard")
         \\local text = require("wattle.text")
-        \\return { layer = { view = function()
+        \\return { layer = require('wattle.layer').new { view = function()
         \\    local copies = clipboard.list()
         \\    local value, status, lines = clipboard.preview(copies[2])
         \\    if value then assert(value == "selected\nÅ" and #lines == 2 and lines[2].text == "Å") end
@@ -1607,7 +1672,7 @@ test "nested Lua padding insets contents without shrinking the painted button" {
         \\local button = require("wattle.button")
         \\local text = require("wattle.text")
         \\local clipboard = require("wayspot.clipboard")
-        \\return { layer = { view = function()
+        \\return { layer = require('wattle.layer').new { view = function()
         \\    return layout.column { padding = 5, gap = 3, children = {
         \\        button.new {
         \\            height = 32, padding = {left=10,right=2,top=3,bottom=1},
@@ -1637,9 +1702,9 @@ test "nested Lua padding insets contents without shrinking the painted button" {
 test "Lua padding rejects invalid units and unknown sides at render time" {
     const t = std.testing;
     for ([_][:0]const u8{
-        "return {layer={view=function() return require('wattle.text').new{text='a',padding=-1} end}}",
-        "return {layer={view=function() return require('wattle.text').new{text='a',padding=2.5} end}}",
-        "return {layer={view=function() return require('wattle.text').new{text='a',padding={inside=1}} end}}",
+        "return {layer=require('wattle.layer').new {view=function() return require('wattle.text').new{text='a',padding=-1} end}}",
+        "return {layer=require('wattle.layer').new {view=function() return require('wattle.text').new{text='a',padding=2.5} end}}",
+        "return {layer=require('wattle.layer').new {view=function() return require('wattle.text').new{text='a',padding={inside=1}} end}}",
     }) |source| {
         var vm: Shell.Runtime = undefined;
         try vm.init();
@@ -1659,7 +1724,7 @@ test "explicit Lua fields beat styles and only typography passes to descendants"
         \\local text = require("wattle.text")
         \\local pane = {font="monospace", color=0xabcdef, fill=0x101820, padding=4}
         \\local label = {color=0x405060}
-        \\return { layer = { view = function()
+        \\return { layer = require('wattle.layer').new { view = function()
         \\    return layout.column {style=pane, children={
         \\        text.new {height=21, text="inherited"},
         \\        layout.row {height=21, children={
@@ -1688,7 +1753,7 @@ test "Lua style tables cannot smuggle layout or actions" {
     try vm.init();
     defer vm.deinit();
     const config = try parseLuaConfig(t.allocator, &vm,
-        \\return {layer={view=function()
+        \\return {layer=require('wattle.layer').new {view=function()
         \\    return require("wattle.text").new {text="x",style={width=20}}
         \\end}}
     );
@@ -1704,7 +1769,7 @@ test "growing siblings divide leftover pixels and preserve exact paired hit geom
         \\local layout = require("wattle.layout")
         \\local button = require("wattle.button")
         \\local clipboard = require("wayspot.clipboard")
-        \\return {layer={view=function() return layout.row {padding=2,gap=3,children={
+        \\return {layer=require('wattle.layer').new {view=function() return layout.row {padding=2,gap=3,children={
         \\    button.new {width=20,text="fixed",action=clipboard.restore({handle=1})},
         \\    button.new {grow=1,text="a",overflow="ellipsis",action=clipboard.restore({handle=2})},
         \\    button.new {grow=2,text="b",action=clipboard.restore({handle=3})},
