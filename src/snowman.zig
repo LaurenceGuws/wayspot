@@ -12,12 +12,24 @@ pub const Target = struct {
     id: u64,
 };
 
+const Rect = struct { x: i32, y: i32, width: u32, height: u32 };
+const Workspace = struct {
+    id: u64,
+    owner: ?struct {},
+    mapped_window_count: usize,
+    presented_output_id: ?u64,
+};
+const Output = struct { id: u64, work_area: Rect };
+
 const Window = struct {
     id: u64,
     workspace_id: u64,
     mapped: bool,
     title: []const u8,
     app_id: []const u8,
+    output_id: ?u64 = null,
+    geometry: ?Rect = null,
+    scene: ?struct { layout_shown: ?bool = null } = null,
 };
 
 const Joined = struct {
@@ -28,7 +40,8 @@ const Joined = struct {
         incarnation_id: []const u8,
         windows_mapped_filter: bool,
         windows: []Window,
-        workspaces: []const struct { id: u64, owner: ?struct {}, mapped_window_count: usize, presented_output_id: ?u64 },
+        workspaces: []const Workspace,
+        outputs: []const Output = &.{},
         monitors: []const struct { name: []const u8, enabled: bool, logical_output_id: ?u64 },
         human: ?struct { focused_window: ?u64 },
     },
@@ -39,12 +52,20 @@ pub const Snapshot = struct {
     incarnation: [32]u8 = undefined,
     workspace: ?u64 = null,
     focused: ?u64 = null,
-    workspaces: [max_records]Workspace = undefined,
+    workspaces: [max_records]WorkspaceEntry = undefined,
     workspace_count: usize = 0,
     windows: [max_records]Caption = undefined,
     window_count: usize = 0,
 
-    const Workspace = struct { id: u64, occupied: bool };
+    const WorkspaceEntry = struct {
+        id: u64,
+        occupied: bool,
+        window_count: usize = 0,
+        origin: ?Rect = null,
+        regions: [3]Rect = undefined,
+        region_count: usize = 0,
+        output_id: ?u64 = null,
+    };
     const Caption = struct {
         id: u64,
         bytes: [128]u8 = @splat(0),
@@ -192,11 +213,44 @@ pub const Report = struct {
             if (item.owner != null or item.id == 0) continue;
             if (output_id != null and item.presented_output_id == output_id) result.workspace = item.id;
             if (result.workspace_count == max_records) continue;
-            result.workspaces[result.workspace_count] = .{ .id = item.id, .occupied = item.mapped_window_count != 0 };
+            const work_area: ?Rect = if (item.presented_output_id) |presented| for (report.data.outputs) |entry| {
+                if (entry.id == presented) break entry.work_area;
+            } else null else null;
+            result.workspaces[result.workspace_count] = .{
+                .id = item.id,
+                .occupied = item.mapped_window_count != 0,
+                .window_count = item.mapped_window_count,
+                .origin = work_area,
+                .output_id = item.presented_output_id,
+            };
             result.workspace_count += 1;
         }
         for (report.data.windows) |item| {
-            if (!item.mapped or item.id == 0 or result.workspace != item.workspace_id) continue;
+            if (!item.mapped or item.id == 0) continue;
+            // Never reconstruct an unpresented workspace from stale window positions.
+            if (item.output_id != null and item.geometry != null and
+                (item.scene == null or item.scene.?.layout_shown != false))
+            {
+                for (result.workspaces[0..result.workspace_count]) |*workspace| {
+                    if (workspace.id != item.workspace_id or workspace.output_id != item.output_id) continue;
+                    const area = workspace.origin orelse break;
+                    if (workspace.window_count > workspace.regions.len or workspace.region_count >= workspace.window_count) break;
+                    const rect = item.geometry.?;
+                    const x = @as(i64, rect.x) - area.x;
+                    const y = @as(i64, rect.y) - area.y;
+                    if (x < 0 or y < 0 or x > std.math.maxInt(i32) or y > std.math.maxInt(i32) or rect.width == 0 or rect.height == 0 or
+                        x + rect.width > area.width or y + rect.height > area.height) break;
+                    workspace.regions[workspace.region_count] = .{
+                        .x = @intCast(x),
+                        .y = @intCast(y),
+                        .width = rect.width,
+                        .height = rect.height,
+                    };
+                    workspace.region_count += 1;
+                    break;
+                }
+            }
+            if (result.workspace != item.workspace_id or result.window_count == max_records) continue;
             var record: Snapshot.Caption = .{ .id = item.id };
             if (item.app_id.len <= record.app_id.len and std.unicode.utf8ValidateSlice(item.app_id) and
                 std.mem.indexOfScalar(u8, item.app_id, 0) == null)
@@ -212,7 +266,6 @@ pub const Report = struct {
             record.len = len;
             result.windows[result.window_count] = record;
             result.window_count += 1;
-            if (result.window_count == max_records) break;
         }
         return result;
     }
@@ -242,4 +295,24 @@ test "desktop task projection uses exact output and human-owned workspaces" {
     try std.testing.expect(!snapshot.contains(.{ .kind = .workspace, .id = 2 }));
     try std.testing.expect(!snapshot.contains(.{ .kind = .window, .id = 8 }));
     try std.testing.expectEqualStrings("Editor", snapshot.windows[0].text());
+}
+
+test "floor plans project only current output geometry and preserve exact dense counts" {
+    const bytes =
+        \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","data":{
+        \\"incarnation_id":"0123456789abcdef0123456789abcdef","windows_mapped_filter":true,
+        \\"human":null,"monitors":[{"name":"right","enabled":true,"logical_output_id":4}],
+        \\"outputs":[{"id":4,"work_area":{"x":-800,"y":16,"width":800,"height":500}}],
+        \\"workspaces":[{"id":1,"owner":null,"mapped_window_count":2,"presented_output_id":4},
+        \\{"id":9,"owner":null,"mapped_window_count":1,"presented_output_id":null},
+        \\{"id":10,"owner":null,"mapped_window_count":20,"presented_output_id":5}],
+        \\"windows":[{"id":1,"workspace_id":1,"mapped":true,"title":"One","app_id":"a","output_id":4,"geometry":{"x":-800,"y":16,"width":400,"height":500}},
+        \\{"id":2,"workspace_id":1,"mapped":true,"title":"Two","app_id":"b","output_id":4,"geometry":{"x":-400,"y":16,"width":400,"height":500}},
+        \\{"id":3,"workspace_id":9,"mapped":true,"title":"Hidden","app_id":"c","output_id":4,"geometry":{"x":-800,"y":16,"width":800,"height":500}}]}}
+    ;
+    const snapshot = try parse(std.testing.allocator, bytes, "right");
+    try std.testing.expectEqual(@as(usize, 2), snapshot.workspaces[0].region_count);
+    try std.testing.expectEqual(Rect{ .x = 400, .y = 0, .width = 400, .height = 500 }, snapshot.workspaces[0].regions[1]);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.workspaces[1].region_count);
+    try std.testing.expectEqual(@as(usize, 20), snapshot.workspaces[2].window_count);
 }

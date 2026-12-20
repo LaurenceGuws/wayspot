@@ -128,6 +128,10 @@ windows that respect the workspace's usable area.
 The workspace island shows all workspaces that fit. When it gets crowded,
 the active and occupied workspaces take precedence over empty ones;
 the visible buttons remain in numeric order.
+Presented workspaces with up to three readable panes get a passive floor
+plan from Snowman's window rectangles. Busy, hidden or overlapping layouts
+show the exact window count instead. The chip is always one workspace
+switch; the preview never accepts input.
 
 To run without a bar, remove `layers = taskbar.layers` from that profile.
 Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action and the command target the

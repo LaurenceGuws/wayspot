@@ -858,10 +858,20 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     };
     if (state.desktop) |data| {
         try out.writeAll(",desktop={ workspaces = {");
-        for (data.workspaces[0..data.workspace_count]) |workspace| try out.print(
-            "{{id={d},active={},occupied={}}},",
-            .{ workspace.id, workspace.id == data.workspace, workspace.occupied },
-        );
+        for (data.workspaces[0..data.workspace_count]) |workspace| {
+            try out.print("{{id={d},active={},occupied={},window_count={d}", .{
+                workspace.id, workspace.id == data.workspace, workspace.occupied, workspace.window_count,
+            });
+            if (workspace.origin) |area| if (workspace.region_count != 0 and workspace.region_count == workspace.window_count) {
+                try out.print(",plan={{width={d},height={d},tiles={{", .{ area.width, area.height });
+                for (workspace.regions[0..workspace.region_count]) |rect| try out.print(
+                    "{{x={d},y={d},width={d},height={d}}},",
+                    .{ rect.x, rect.y, rect.width, rect.height },
+                );
+                try out.writeAll("}}");
+            };
+            try out.writeAll("},");
+        }
         try out.writeAll("}, windows = {");
         var label: [text_capacity]u8 = undefined;
         for (data.windows[0..data.window_count]) |window| {

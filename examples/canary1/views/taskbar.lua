@@ -14,6 +14,7 @@ local popup = require("wattle.popup")
 local image = require("wattle.image")
 local icon = require("wattle.icon")
 local tray_menu = require("views.tray_menu")
+local workspace_plan = require("views.workspace_plan")
 local application_label = require("views.app_label")
 local theme = require("theme")
 local palette, space, style = theme.palette, theme.space, theme.styles
@@ -59,7 +60,7 @@ local function taskbar(output)
             local content_height = math.max(1, height - 1 - 2 * inset)
             local right = {}
             local items = tray.items()
-            local icon_width, button_width = 38, 36
+            local icon_width, button_width, workspace_width = 38, 36, 58
             local inner_width = width - 2 * padding
             local alerts_width = 48
             local show_clipboard = inner_width >= 2 * button_width + gap
@@ -128,7 +129,7 @@ local function taskbar(output)
 
             local workspace_list, workspace_status = workspaces.list()
             local workspace_room = left_width - used + (#children == 0 and gap or 0)
-            local slots = math.min(workspace_nodes, workspace_room // (button_width + gap))
+            local slots = math.min(workspace_nodes, workspace_room // (workspace_width + gap))
             visible_workspaces = {}
             local selected_present, initial
             if not focused then selected = nil end
@@ -158,13 +159,29 @@ local function taskbar(output)
                 if workspace.id == selected then selected_present = true end
             end
             if focused and not selected_present then selected = initial end
+            local preview_nodes = workspace_nodes - #shown
             for _, workspace in ipairs(shown) do
                 local workspace_id = workspace.id
+                local highlighted = workspace_id == selected or workspace.active
+                local number = tostring(workspace_id)
+                local count = workspace.window_count or 0
+                local preview, cost
+                if workspace.plan then
+                    cost = #workspace.plan.tiles + 2
+                    if cost <= preview_nodes then
+                        preview = workspace_plan(workspace.plan, content_height, number, {
+                            background = 0x202b40, tile = highlighted and 0x82e4be or 0x8a9ebd,
+                        })
+                        if preview then preview_nodes = preview_nodes - cost end
+                    end
+                end
                 add(button.new {
-                    width = button_width, style = style.shell_chip, text = tostring(workspace_id),
+                    width = workspace_width, style = style.shell_chip,
+                    text = not preview and (count > 0 and number .. " · " .. count or number) or nil,
+                    child = preview,
                     fill = workspace_id == selected and palette.shell_accent
                         or workspace.active and 0xf0bd8b or workspace.occupied and 0x333d57 or 0x1e2639,
-                    color = (workspace_id == selected or workspace.active) and 0x251a16 or palette.shell_text,
+                    color = highlighted and 0x251a16 or palette.shell_text,
                     action = focus.workspace(workspace_id),
                 })
             end
