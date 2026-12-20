@@ -446,6 +446,7 @@ endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 watch_attempted: bool = false,
 receipt: i32 = -1,
+receipt_target: Snowman.Target = undefined,
 paste: ?SearchPaste = null,
 clipboard_endpoint: ?[32]u8 = null,
 clipboard_images: ?*ImagePreview.Slot = null,
@@ -731,7 +732,7 @@ pub fn advanceDisplay(self: *Self, revents: i16) !void {
 
 /// Read one receipt; each subscribed view gets only its own output's projection.
 pub fn observe(self: *Self) !void {
-    var buffer: [64 * 1024]u8 = undefined;
+    var buffer: [Snowman.max_reply]u8 = undefined;
     const bytes = (try Snowman.receive(self.watch, &buffer)) orelse return;
     const report = try Snowman.Report.init(self.allocator, bytes);
     defer report.deinit();
@@ -1002,7 +1003,7 @@ pub fn snowmanUnavailable(self: *Self) void {
 
 fn subscribe(self: *Self, env: *const std.process.Environ.Map) !void {
     const endpoint = try Snowman.Endpoint.init(env, (try self.displayPoll()).fd);
-    self.watch = try endpoint.subscribe();
+    self.watch = try endpoint.subscribe(self.allocator);
     self.endpoint = endpoint;
 }
 
@@ -1018,11 +1019,7 @@ pub fn receiveFocus(self: *Self) !void {
     Snowman.close(self.receipt);
     self.receipt = -1;
     self.deadline = null;
-    const Reply = struct { schema: []const u8, ok: bool, operation: []const u8 };
-    const value = try std.json.parseFromSlice(Reply, self.allocator, receipt, .{ .ignore_unknown_fields = true });
-    defer value.deinit();
-    if (!value.value.ok or !same(value.value.schema, "snowman-command/v1") or
-        (!same(value.value.operation, "window_focus") and !same(value.value.operation, "workspace_focus"))) return error.PanelFocusRefused;
+    try Snowman.checkFocus(self.allocator, receipt, self.receipt_target);
 }
 
 const Transient = struct { view: *Panel, keyboard: *Panel };
@@ -1686,10 +1683,11 @@ fn sendFocus(self: *Self, panel: *const Panel, target: Snowman.Target, now: u64)
     const endpoint = self.endpoint orelse return;
     const snapshot = if (panel.snapshot) |*value| value else return;
     if (!eligibleFocus(&panel.painted, snapshot, target)) return;
-    self.receipt = endpoint.focus(snapshot.incarnation, target) catch |err| {
+    self.receipt = endpoint.focus(self.allocator, snapshot.incarnation, target) catch |err| {
         std.log.warn("layer focus not sent: {t}", .{err});
         return;
     };
+    self.receipt_target = target;
     self.deadline = now + 1000;
 }
 
