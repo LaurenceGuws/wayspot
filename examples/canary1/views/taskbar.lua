@@ -101,7 +101,8 @@ local function taskbar(output)
                 return button.new {
                     width = button_width, style = style.shell_chip, color = palette.shell_text,
                     fill = open and palette.shell_active or palette.shell_action,
-                    hover = open and palette.shell_active_hover or palette.shell_hover,
+                    hover = open and palette.shell_active_hover
+                        or (surface_name == "apps" and palette.launcher_hover or palette.shell_hover),
                     child = icon.new { name = icon_name, width = side, height = side },
                     action = surface.toggle(surface_name, { gap = bar_gap, align = align }),
                 }

@@ -12,6 +12,8 @@ local palette = {
     shell_hover = 0x4c607e, shell_active_hover = 0x53769d, shell_accent_hover = 0xa6f0d8,
     bar_edge_light = 0x35415d, bar_edge_shadow = 0x0e121d,
     list_edge_light = 0x465671, list_edge_side = 0x303b51, list_edge_shadow = 0x222c3f,
+    launcher_hover = 0x536788,
+    search_face = 0x222f48, search_lip = 0x182236,
     shell_window_active = 0xadc7fa, shell_window_active_hover = 0xc9dcff,
     workspace = {
         empty = { fill = 0x1e2639, hover = 0x41516d },
