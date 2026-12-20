@@ -177,7 +177,7 @@ local function taskbar(output)
                 end
                 add(button.new {
                     width = workspace_width, style = style.shell_chip,
-                    text = not preview and (count > 0 and number .. " · " .. count or number) or nil,
+                    text = not preview and (count > 1 and number .. " · " .. count or number) or nil,
                     child = preview,
                     fill = workspace_id == selected and palette.shell_accent
                         or workspace.active and 0xf0bd8b or workspace.occupied and 0x333d57 or 0x1e2639,
