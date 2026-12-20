@@ -57,11 +57,15 @@ local function taskbar(output)
             local children, used = {}, 0
             local inset = math.min(8, math.max(0, (height - 23) // 2))
             local content_height = math.max(1, height - 1 - 2 * inset)
-            local tray_icons = {}
+            local right = {}
             local items = tray.items()
             local icon_width, button_width = 38, 36
             local inner_width = width - 2 * padding
-            local limit = math.max(0, (inner_width - math.min(inner_width, 2 * button_width + gap)) // (icon_width + gap))
+            local alerts_width = 48
+            local show_clipboard = inner_width >= 2 * button_width + gap
+            local show_alerts = inner_width >= 2 * button_width + alerts_width + 2 * gap
+            local right_width = (show_clipboard and button_width or 0) + (show_alerts and alerts_width + gap or 0)
+            local limit = show_clipboard and math.max(0, (inner_width - button_width - gap - right_width) // (icon_width + gap)) or 0
             for i = 1, math.min(limit, #(items or {})) do
                 local item = items[i]
                 local icon_height = math.min(22, content_height)
@@ -69,12 +73,13 @@ local function taskbar(output)
                     or text.new { width = 22, height = icon_height, text = "•" }
                 local menu_action = item.can_menu and tray.open_menu(item.id) or nil
                 local action = item.can_activate and tray.activate(item.id) or menu_action
-                tray_icons[#tray_icons + 1] = action and button.new {
+                right[#right + 1] = action and button.new {
                     width = icon_width, style = style.rounded, radius = 9, fill = palette.shell_tile, hover = 0x40516a,
                     child = icon, action = action, secondary = menu_action,
                 } or layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } }
             end
-            local left_width = inner_width - #tray_icons * (icon_width + gap)
+            right_width = right_width + #right * (icon_width + gap)
+            local left_width = inner_width - (right_width > 0 and right_width + gap or 0)
             local function add(node)
                 local space = #children > 0 and gap or 0
                 if used + space + node.width > left_width then return false end
@@ -95,7 +100,26 @@ local function taskbar(output)
                 }
             end
             add(launcher("apps", "lucide_layout_grid"))
-            add(launcher("clipboard", "lucide_clipboard"))
+            if show_clipboard then right[#right + 1] = launcher("clipboard", "lucide_clipboard") end
+            if show_alerts then
+                local count, status = notifications.active_count()
+                local side = math.min(18, content_height)
+                local top = (content_height - side) // 2
+                local rows = {}
+                if top > 0 then rows[1] = layout.row { height = top, children = {} } end
+                rows[#rows + 1] = layout.row {
+                    height = side, gap = 2,
+                    children = {
+                        layout.row { width = 5, children = {} },
+                        icon.new { name = "lucide_bell", width = side, height = side },
+                        text.new { width = 20, padding = 0, text = status == "unavailable" and "—" or tostring(count) },
+                    },
+                }
+                right[#right + 1] = layout.column {
+                    width = alerts_width, style = style.shell_chip,
+                    fill = 0x232d3f, color = palette.shell_text, children = rows,
+                }
+            end
 
             local workspace_list, workspace_status = workspaces.list()
             local workspace_room = left_width - used + (#children == 0 and gap or 0)
@@ -127,13 +151,6 @@ local function taskbar(output)
                 add(text.new { width = 164, style = style.rounded, radius = 8, text = "Snowman unavailable", fill = 0x333d57 })
             end
 
-            local count, notification_status = notifications.active_count()
-            add(text.new {
-                width = 78, style = style.shell_chip, color = palette.shell_text,
-                text = notification_status == "unavailable" and "Alerts —" or "Alerts " .. count,
-                fill = 0x232d3f,
-            })
-
             local window_list = windows.list()
             for i = 1, math.min(3, #(window_list or {})) do
                 local window = window_list[i]
@@ -147,9 +164,8 @@ local function taskbar(output)
                 }) then break end
             end
             local groups = { layout.row { width = left_width, gap = gap, children = children } }
-            if #tray_icons > 0 then
-                local tray_width = #tray_icons * icon_width + (#tray_icons - 1) * gap
-                groups[2] = layout.row { width = tray_width, gap = gap, children = tray_icons }
+            if #right > 0 then
+                groups[2] = layout.row { width = right_width, gap = gap, children = right }
             end
             local content = {}
             if inset > 0 then content[1] = layout.row { height = inset, children = {} } end

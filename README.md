@@ -333,7 +333,8 @@ watched data changes, not per paint.
 
 The canary's compact Apps and Clipboard buttons use
 `require("wattle.icon").new { name = "lucide_layout_grid", width = 18, height = 18 }`
-or `lucide_clipboard`. These are the two shipped Wattle Lucide masks; they
+or `lucide_clipboard`. A `lucide_bell` sits beside the active alert count,
+after the tray and Clipboard. These shipped Wattle Lucide masks
 inherit the surrounding text color unless given a color explicitly.
 They are separate from installed application and tray icons.
 
