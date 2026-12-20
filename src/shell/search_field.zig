@@ -3,7 +3,7 @@
 const std = @import("std");
 const ui = @import("wattle_ui");
 const grapheme = @import("wattle_ui_grapheme_editor");
-const Shell = @import("shell.zig");
+const Shell = @import("runtime.zig");
 const Self = @This();
 
 /// The same query fits either consumer, including the clipboard wire.

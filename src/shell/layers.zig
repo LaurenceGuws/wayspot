@@ -4,154 +4,54 @@ const wattle = @import("wattle_panel_window");
 const Window = wattle.Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
-const visual = @import("wattle_text_visual");
-const grapheme = @import("wattle_unicode");
-const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
-const Control = @import("control.zig");
-const Draft = @import("clipboard/draft.zig");
-const ClipboardEditor = @import("clipboard/editor.zig");
-const Edit = @import("clipboard/edit.zig");
-const History = @import("clipboard/history.zig");
-const ClipboardList = @import("clipboard/list.zig");
-const Preview = @import("clipboard/preview.zig");
-const ImagePreview = @import("clipboard/image_preview.zig");
-const Restore = @import("clipboard/restore.zig");
-const Snowman = @import("snowman.zig");
-const Tray = @import("tray/host.zig");
-const Applications = @import("apps/desktop_files.zig");
-const AppIcons = @import("apps/icons.zig").Cache;
-const Notification = @import("notifications/root.zig").Service;
-const TrayFeedModule = @import("tray/feed.zig");
+const Control = @import("../control.zig");
+const Draft = @import("../clipboard/draft.zig");
+const ClipboardEditor = @import("../clipboard/editor.zig");
+const Edit = @import("../clipboard/edit.zig");
+const History = @import("../clipboard/history.zig");
+const ClipboardList = @import("../clipboard/list.zig");
+const Preview = @import("../clipboard/preview.zig");
+const ImagePreview = @import("../clipboard/image_preview.zig");
+const Restore = @import("../clipboard/restore.zig");
+const Snowman = @import("../snowman.zig");
+const Tray = @import("../tray/host.zig");
+const Applications = @import("../apps/desktop_files.zig");
+const AppIcons = @import("../apps/icons.zig").Cache;
+const Notification = @import("../notifications/root.zig").Service;
+const TrayFeedModule = @import("../tray/feed.zig");
 const TrayFeed = TrayFeedModule.Feed;
-const TrayWatcher = @import("tray/watcher.zig").Watcher;
+const TrayWatcher = @import("../tray/watcher.zig").Watcher;
 const posix = std.posix;
 const Self = @This();
 
-const Shell = @import("shell.zig");
-const Portal = @import("portal/request.zig");
-const PortalCapture = @import("portal/capture.zig");
+const Shell = @import("runtime.zig");
+const Portal = @import("../portal/request.zig");
+const PortalCapture = @import("../portal/capture.zig");
+const Presentation = @import("presentation.zig");
+const Hit = Presentation.Hit;
+const Hits = Presentation.Hits;
+const PopupGutter = Presentation.PopupGutter;
+const PreviewImage = Presentation.PreviewImage;
 const SearchField = @import("search_field.zig");
 const SearchPaste = @import("search_paste.zig");
-const SurfaceName = @import("surface_name.zig");
+const SurfaceName = @import("../surface_name.zig");
 
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const EditableLineCache = ui.field_line.Cache(Shell.text_capacity);
-const FieldHit = struct { revision: u64, origin: f32, font: Shell.Font, scale: u32 };
-const Hit = struct {
-    bounds: render.Rect,
-    target: Shell.Action,
-    field: ?FieldHit = null,
-    secondary_menu: ?u32 = null,
-
-    fn trayMenu(hit: Hit) ?u32 {
-        return hit.secondary_menu orelse if (hit.target == .tray_menu) hit.target.tray_menu else null;
-    }
-};
-fn hitContains(b: render.Rect, x: f64, y: f64) bool {
-    return x >= @as(f64, @floatFromInt(b.x)) and x < @as(f64, @floatFromInt(@as(i64, b.x) + b.width)) and
-        y >= @as(f64, @floatFromInt(b.y)) and y < @as(f64, @floatFromInt(@as(i64, b.y) + b.height));
-}
-
-const Hits = struct {
-    items: [64]Hit = undefined,
-    count: usize = 0,
-
-    fn hitAt(self: *const Hits, x: f64, y: f64) ?Hit {
-        for (self.items[0..self.count]) |hit| {
-            if (hitContains(hit.bounds, x, y)) return hit;
-        }
-        return null;
-    }
-
-    fn at(self: *const Hits, x: f64, y: f64) ?Shell.Action {
-        return if (self.hitAt(x, y)) |hit| hit.target else null;
-    }
-
-    fn contains(self: *const Hits, target: Shell.Action) bool {
-        for (self.items[0..self.count]) |hit| if (std.meta.eql(target, hit.target)) return true;
-        return false;
-    }
-
-    fn add(self: *Hits, bounds: render.Rect, target: ?Shell.Action) void {
-        const id = target orelse return;
-        self.append(.{ .bounds = bounds, .target = id });
-    }
-
-    fn append(self: *Hits, hit: Hit) void {
-        if (self.count == self.items.len) return;
-        self.items[self.count] = hit;
-        self.count += 1;
-    }
-};
-
 const PaintedAction = struct { action: Shell.Action, at: u64 };
-const PreviewImage = struct { handle: u64, raster: ImagePreview.Raster };
-
-// XDG popups must touch their parent. Keep that relation on the
-// surface and exclude the transparent visual gutter from the input region.
-const PopupGutter = struct {
-    edge: @FieldType(Shell.Layer, "edge"),
-    size: u8,
-
-    fn surface(self: PopupGutter, width: u32, height: u32) Window.Extent {
-        return switch (self.edge) {
-            .top, .bottom => .{ .width = width, .height = height + self.size },
-            .left, .right => .{ .width = width + self.size, .height = height },
-        };
-    }
-
-    fn content(self: PopupGutter, extent: Window.Extent) render.Rect {
-        return switch (self.edge) {
-            .top => .{ .x = 0, .y = self.size, .width = extent.width, .height = extent.height -| self.size },
-            .bottom => .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height -| self.size },
-            .left => .{ .x = self.size, .y = 0, .width = extent.width -| self.size, .height = extent.height },
-            .right => .{ .x = 0, .y = 0, .width = extent.width -| self.size, .height = extent.height },
-        };
-    }
-
-    fn finish(frame: Window.Frame, body: render.Rect, mark_opaque: bool) void {
-        const width = frame.layout.extent.width;
-        const height = frame.layout.extent.height;
-        const left: usize = @intCast(body.x);
-        const top: usize = @intCast(body.y);
-        const right = left + body.width;
-        const bottom = top + body.height;
-        const stride = frame.layout.stride / @sizeOf(u32);
-        for (0..height) |row| {
-            const pixels = frame.pixels[row * stride ..][0..width];
-            if (row < top or row >= bottom) {
-                @memset(pixels, 0);
-            } else {
-                @memset(pixels[0..left], 0);
-                if (mark_opaque) for (pixels[left..right]) |*pixel| {
-                    pixel.* |= 0xff000000;
-                };
-                @memset(pixels[right..], 0);
-            }
-        }
-    }
-};
-
 const Panel = struct {
     allocator: std.mem.Allocator,
     config: Shell.Layer,
     output: [96]u8 = undefined,
     output_len: usize,
     surface: *Window.Surface,
-    renderer: *render.Renderer,
-    painters: [@typeInfo(Shell.Font).@"enum".field_names.len]?*ui.Painter = @splat(null),
-    scale: u32 = 0,
-    field_cache: ?*EditableLineCache = null,
-    field_scroll: f32 = 0,
-    field_start: ?usize = null,
+    presentation: Presentation,
     search: SearchField = .{},
     search_frame: SearchField = .{},
     search_active: bool = false,
     search_focused: bool = false,
-    search_scroll: f32 = 0,
     extent: ?Window.Extent = null,
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
@@ -161,7 +61,7 @@ const Panel = struct {
     catalogue: ?*const Applications.Discovery = null,
     app_icons: ?*AppIcons = null,
     apps_query: Shell.AppQuery = .{},
-    apps_ranking: ?@import("apps/catalog.zig").Matches = null,
+    apps_ranking: ?@import("../apps/catalog.zig").Matches = null,
     apps_window: ?Applications.SearchResults = null,
     apps_requested_offset: usize = 0,
     tray_feed: ?*const TrayFeed = null,
@@ -171,8 +71,6 @@ const Panel = struct {
     tray_rows: ?usize = null,
     popup_gutter: ?PopupGutter = null,
     tray_snapshot: ?*const Tray.Snapshot = null,
-    staged: Hits = .{},
-    painted: Hits = .{},
     pressed: ?Hit = null,
     viewport_unpainted: bool = false,
     right_pressed: bool = false,
@@ -372,42 +270,14 @@ const Panel = struct {
     }
 
     fn movePointer(panel: *Panel, point: ?[2]f64) void {
-        const before = if (panel.pointer) |at| panel.painted.at(at[0], at[1]) else null;
-        const after = if (point) |at| panel.painted.at(at[0], at[1]) else null;
+        const before = if (panel.pointer) |at| panel.presentation.painted.at(at[0], at[1]) else null;
+        const after = if (point) |at| panel.presentation.painted.at(at[0], at[1]) else null;
         panel.pointer = point;
         if (!std.meta.eql(before, after)) panel.surface.invalidate();
     }
 
-    fn clearFieldCache(panel: *Panel) void {
-        if (panel.field_cache) |cache| {
-            std.crypto.secureZero(u8, std.mem.asBytes(cache));
-            panel.allocator.destroy(cache);
-            for (panel.painters) |slot| if (slot) |painter| painter.releaseVisualScratch();
-            panel.field_cache = null;
-        }
-        panel.field_scroll = 0;
-        panel.field_start = null;
-    }
-
-    fn editableCache(panel: *Panel) !*EditableLineCache {
-        if (panel.field_cache) |cache| return cache;
-        const cache = try panel.allocator.create(EditableLineCache);
-        errdefer panel.allocator.destroy(cache);
-        try cache.init();
-        panel.field_cache = cache;
-        return cache;
-    }
-
-    fn resetPainters(panel: *Panel) void {
-        panel.clearFieldCache();
-        for (&panel.painters) |*slot| {
-            if (slot.*) |painter| painter.deinit();
-            slot.* = null;
-        }
-    }
-
     fn clearDraft(panel: *Panel) void {
-        panel.clearFieldCache();
+        panel.presentation.clearFieldCache();
         const clip = if (panel.clipboard) |*state| state else return;
         if (clip.draft) |draft| {
             std.crypto.secureZero(u8, &draft.buffer);
@@ -425,7 +295,7 @@ const Panel = struct {
         if (panel.visible_image) |visible| visible.raster.deinit();
         panel.visible_image = null;
         panel.surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
-        panel.resetPainters();
+        panel.presentation.resetPainters();
     }
 };
 
@@ -653,7 +523,7 @@ pub fn reloadViews(self: *Self, arena: std.mem.Allocator, vm: *Shell.Runtime, pl
                 .allocator = panel.allocator,
                 .config = change.spec,
                 .surface = panel.surface,
-                .renderer = panel.renderer,
+                .presentation = .{ .allocator = panel.allocator, .renderer = panel.presentation.renderer },
                 .output_len = panel.output_len,
                 .extent = panel.extent,
                 .snapshot = panel.snapshot,
@@ -671,7 +541,7 @@ pub fn reloadViews(self: *Self, arena: std.mem.Allocator, vm: *Shell.Runtime, pl
     }
     for (changes[0..count]) |*change| {
         const panel = change.panel;
-        if (!optionalTextEqual(panel.config.monospace_font, change.spec.monospace_font)) panel.resetPainters();
+        if (!optionalTextEqual(panel.config.monospace_font, change.spec.monospace_font)) panel.presentation.resetPainters();
         panel.config = change.spec;
         panel.view = change.frame;
         panel.search_active = change.frame.search_field;
@@ -950,7 +820,7 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
         .allocator = self.allocator,
         .config = spec,
         .surface = surface,
-        .renderer = self.renderer,
+        .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
         .output_len = target.len,
         .standalone = true,
         .active_surface = name,
@@ -1147,7 +1017,7 @@ fn turnBanner(self: *Self, now: u64) !void {
                 .allocator = self.allocator,
                 .config = spec,
                 .surface = surface,
-                .renderer = self.renderer,
+                .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
                 .output_len = name.len,
                 .notifications = self.notifications,
                 .app_icons = self.app_icons,
@@ -1192,7 +1062,7 @@ fn turnBanner(self: *Self, now: u64) !void {
             },
             .button => |button| {
                 if (button.code != 272) continue;
-                const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                const hit = panel.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 const action = if (hit) |value| value.target else null;
                 // A press can span a replacement or a compositor resize. Both
                 // ends must refer to the exact active, painted dismiss target.
@@ -1214,7 +1084,7 @@ fn turnBanner(self: *Self, now: u64) !void {
     switch (try panel.surface.draw(panel, paint)) {
         .closed => self.closeBanner(),
         .presented => {
-            panel.painted = panel.staged;
+            panel.presentation.present();
             self.banner_deadline = null;
         },
         else => {},
@@ -1500,7 +1370,7 @@ fn cancelDraft(self: *Self, view: *Panel, owner: *Panel, now: u64) void {
 fn draftKey(self: *Self, view: *Panel, panel: *Panel, key: Shell.Key, now: u64) void {
     const clip = if (view.clipboard) |*state| state else return;
     const draft = clip.draft orelse return;
-    if (!view.painted.contains(.{ .clipboard_cancel = 0 })) return;
+    if (!view.presentation.painted.contains(.{ .clipboard_cancel = 0 })) return;
     panel.keyboard_deadline = now + draft_idle_ms;
     if (key.alt or key.logo) return;
     if (same(key.name, "Escape") and !key.pressed) {
@@ -1509,7 +1379,7 @@ fn draftKey(self: *Self, view: *Panel, panel: *Panel, key: Shell.Key, now: u64) 
     }
     if (clip.status != .draft_ready) return;
     if (key.control and (same(key.name, "s") or same(key.name, "S"))) {
-        if (!key.pressed and view.painted.contains(.{ .clipboard_save = 0 })) self.saveDraft(view, now);
+        if (!key.pressed and view.presentation.painted.contains(.{ .clipboard_save = 0 })) self.saveDraft(view, now);
         return;
     }
     if (!key.pressed) return;
@@ -1888,7 +1758,7 @@ fn mount(self: *Self) !bool {
             .allocator = self.allocator,
             .config = spec,
             .surface = surface,
-            .renderer = self.renderer,
+            .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
             .output_len = name.len,
             .notifications = self.notifications,
             .apps = self.apps,
@@ -1995,7 +1865,7 @@ fn sendFocus(self: *Self, panel: *const Panel, target: Snowman.Target, now: u64)
     if (self.receipt >= 0) return;
     const endpoint = self.endpoint orelse return;
     const snapshot = if (panel.snapshot) |*value| value else return;
-    if (!eligibleFocus(&panel.painted, snapshot, target)) return;
+    if (!eligibleFocus(&panel.presentation.painted, snapshot, target)) return;
     self.receipt = endpoint.focus(self.allocator, snapshot.incarnation, target) catch |err| {
         std.log.warn("layer focus not sent: {t}", .{err});
         return;
@@ -2005,7 +1875,7 @@ fn sendFocus(self: *Self, panel: *const Panel, target: Snowman.Target, now: u64)
 }
 
 fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) void {
-    if (!panel.painted.contains(intent)) return;
+    if (!panel.presentation.painted.contains(intent)) return;
     switch (intent) {
         .focus => |target| self.sendFocus(panel, target, now),
         .tray_activate => |id| {
@@ -2025,7 +1895,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             if (live.tray_item != target.item or live.active() != panel) return;
             var anchor: ?render.Rect = null;
             if (target.direction == .child) {
-                for (panel.painted.items[0..panel.painted.count]) |hit| {
+                for (panel.presentation.painted.items[0..panel.presentation.painted.count]) |hit| {
                     if (std.meta.eql(hit.target, intent)) {
                         anchor = hit.bounds;
                         break;
@@ -2115,7 +1985,7 @@ pub fn togglePopup(self: *Self, now: u64) !void {
     var best: ?Anchor = null;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.config.popup == null or panel.keyboard != .idle or !currentAction(&panel.view, .popup_toggle)) continue;
-        for (panel.painted.items[0..panel.painted.count]) |hit| {
+        for (panel.presentation.painted.items[0..panel.presentation.painted.count]) |hit| {
             if (hit.target != .popup_toggle) continue;
             const anchor: Anchor = .{ .panel = panel, .bounds = hit.bounds };
             if (best == null) best = anchor;
@@ -2206,7 +2076,7 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
         .tray_rows = if (tray_item != null) 0 else null,
         .popup_gutter = if (gutter.size != 0) gutter else null,
         .surface = surface,
-        .renderer = self.renderer,
+        .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
         .popup_visible = true,
         .clipboard = .{ .base = self.clipboard_base, .session = self.clipboard_base },
     } };
@@ -2216,7 +2086,7 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
 }
 
 fn paintedTrayAnchor(parent: *const Panel, item: u32) ?render.Rect {
-    for (parent.painted.items[0..parent.painted.count]) |hit| {
+    for (parent.presentation.painted.items[0..parent.presentation.painted.count]) |hit| {
         if (hit.trayMenu() == item) return hit.bounds;
     }
     return null;
@@ -2313,7 +2183,7 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
                     .surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = height }, .{
                         .nested_popup = .{ .parent = panel.surface, .placement = placement, .alpha = config.hasFrameFinish() },
                     }),
-                    .renderer = self.renderer,
+                    .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
                     .popup_visible = true,
                     .tray_level = menu.layout.parent,
                     .tray_placement = placement,
@@ -2436,7 +2306,7 @@ fn turnPopup(self: *Self, now: u64) !void {
             .axis => |axis| if (axis.axis == .vertical_scroll) self.scrollViewport(panel, parent, axis.value.toDouble(), now),
             .button => |button| {
                 if (button.code != 272 or parent.keyboard != .focused or panel.viewport_unpainted or clipboardBusy(panel)) continue;
-                const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                const hit = panel.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     panel.pressed = hit;
                     continue;
@@ -2481,21 +2351,14 @@ fn placeDraftCaret(self: *Self, panel: *Panel, owner: *Panel, hit: Hit, x: f64, 
     const field = hit.field orelse return;
     const clip = if (panel.clipboard) |*state| state else return;
     const draft = clip.draft orelse return;
-    if (clip.status != .draft_ready or field.revision != draft.revision or field.scale != panel.scale) return;
+    if (clip.status != .draft_ready or field.revision != draft.revision) return;
     const dimensions = panel.extent orelse return;
     const inspected = draft.view(dimensions.width, dimensions.height);
     const line = for (inspected.lines[0..inspected.len]) |*candidate| {
         if (candidate.number == hit.target.clipboard_caret) break candidate;
     } else return;
-    const painter = panel.painters[@backingInt(field.font)] orelse return;
-    const cache = panel.field_cache orelse return;
-    // zig-audit: acknowledge discard
-    // reason: Hit uses the exact line just prepared in the shared cache.
-    _ = cache.prepare(painter, line.slice()) catch return;
-    const scale = @as(f32, @floatFromInt(field.scale)) / 120;
-    const position = @as(f32, @floatCast(x - @as(f64, @floatFromInt(hit.bounds.x)))) - field.origin;
-    const stop = cache.hit(position * scale) catch return;
-    const source = line.source(stop.byte) orelse return;
+    const byte = panel.presentation.textOffset(hit, line.slice(), x) orelse return;
+    const source = line.source(byte) orelse return;
     draft.click(source) catch return;
     self.display.input.cancelActiveRepeat();
     owner.keyboard_deadline = now + draft_idle_ms;
@@ -2531,16 +2394,9 @@ fn advanceSearchPaste(self: *Self, now: u64) void {
 
 fn placeSearchCaret(self: *Self, view: *Panel, owner: *Panel, hit: Hit, x: f64, now: u64) void {
     const field = hit.field orelse return;
-    if (!view.search_active or view.search.revision != field.revision or view.scale != field.scale) return;
-    const painter = view.painters[@backingInt(field.font)] orelse return;
-    const cache = view.field_cache orelse return;
-    // zig-audit: acknowledge discard
-    // reason: Hit tests the exact painted source at the checked revision.
-    _ = cache.prepare(painter, view.search.text()) catch return;
-    const scale = @as(f32, @floatFromInt(field.scale)) / 120;
-    const position = @as(f32, @floatCast(x - @as(f64, @floatFromInt(hit.bounds.x)))) - field.origin;
-    const stop = cache.hit(position * scale) catch return;
-    view.search.jump(stop.byte, false) catch return;
+    if (!view.search_active or view.search.revision != field.revision) return;
+    const byte = view.presentation.textOffset(hit, view.search.text(), x) orelse return;
+    view.search.jump(byte, false) catch return;
     owner.after_paint = null;
     owner.keyboard_deadline = now + 15_000;
     self.display.input.cancelActiveRepeat();
@@ -2548,13 +2404,13 @@ fn placeSearchCaret(self: *Self, view: *Panel, owner: *Panel, hit: Hit, x: f64, 
 }
 
 fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
-    view.painted = view.staged;
+    view.presentation.present();
     view.viewport_unpainted = false;
     view.painted_preview = view.view.clipboard_preview;
     const pending = keyboard.after_paint orelse return;
     if (view.awaitsPaintedPreview(pending.action)) return;
     keyboard.after_paint = null;
-    if (keyboard.keyboard != .focused or !view.painted.contains(pending.action) or
+    if (keyboard.keyboard != .focused or !view.presentation.painted.contains(pending.action) or
         !currentAction(&view.view, pending.action)) return;
     if (!self.activateClipboard(view, keyboard, pending.action, pending.at, now))
         try self.leaveKeyboard(keyboard, pending.action, now);
@@ -2714,7 +2570,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     .activate => |target| {
                         if (view.viewport_unpainted) continue;
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
-                        if (view.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
+                        if (view.presentation.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
                             if (target == .tray_navigate) {
                                 self.sendAction(view, target, now);
                                 continue;
@@ -2740,7 +2596,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             .button => |button| {
                 if (panel.viewport_unpainted) continue;
                 if (button.code == 273 and (panel.config.on_key != null or panel.config.popup != null)) {
-                    const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                    const hit = panel.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                     if (button.pressed) {
                         panel.secondary_pressed = if (hit) |target| if (target.trayMenu() != null) target else null else null;
                         if (panel.secondary_pressed != null) continue;
@@ -2752,7 +2608,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         }
                         continue;
                     }
-                    const inside = if (panel.extent) |extent| hitContains(
+                    const inside = if (panel.extent) |extent| Presentation.hitContains(
                         .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height },
                         button.at.x.toDouble(),
                         button.at.y.toDouble(),
@@ -2769,7 +2625,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     continue;
                 }
                 if (button.code != 272) continue;
-                const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                const hit = panel.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     panel.pressed = hit;
                     continue;
@@ -2830,328 +2686,33 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
         .presented => {
             if (self.popupPanel(panel) == null) {
                 try self.afterPresent(panel, panel, now);
-            } else panel.painted = panel.staged;
+            } else panel.presentation.present();
         },
         else => {},
     }
 }
 
-fn rgb(value: u32) render.Rgb {
-    return .{ .red = @truncate(value >> 16), .green = @truncate(value >> 8), .blue = @truncate(value) };
-}
-
-const Pixels = struct { bytes: []const u8, width: u32, height: u32 };
-
-fn drawIcon(canvas: render.Canvas, content: render.Rect, icon: Pixels) !void {
-    const source = try render.PixelView.init(icon.bytes, .{
-        .extent = .{ .width = icon.width, .height = icon.height },
-        .stride_bytes = @as(usize, icon.width) * 4,
-        .max_bytes = icon.bytes.len,
-        .format = .rgba8,
-    });
-    const box_width: f64 = @floatFromInt(content.width);
-    const box_height: f64 = @floatFromInt(content.height);
-    const image_width: f64 = @floatFromInt(icon.width);
-    const image_height: f64 = @floatFromInt(icon.height);
-    const scale = @min(box_width / image_width, box_height / image_height);
-    const width = image_width * scale;
-    const height = image_height * scale;
-    try canvas.drawImage(source, .{
-        .destination = .{ .x = (box_width - width) / 2, .y = (box_height - height) / 2, .width = width, .height = height },
-        .filter = .linear,
-    });
-}
-
-const ellipsis = "…";
-
-fn ellipsize(painter: *ui.Painter, text: []const u8, available: f32, out: []u8) ![]const u8 {
-    if (try painter.width(text) <= available) return text;
-    if (try painter.width(ellipsis) > available) return "";
-    var ends: [Shell.text_capacity]usize = undefined;
-    var count: usize = 0;
-    var clusters = try grapheme.Iterator.init(text);
-    while (clusters.next()) |cluster| {
-        if (cluster.end >= text.len) break;
-        ends[count] = cluster.end;
-        count += 1;
-    }
-    // Bound shaping work even for unbroken captions. Measure the candidate
-    // with the suffix included: joining/kerning can change when it is appended.
-    var left: usize = 0;
-    var right = count;
-    while (left < right) {
-        const mid = left + (right - left + 1) / 2;
-        const end = ends[mid - 1];
-        @memcpy(out[0..end], text[0..end]);
-        @memcpy(out[end..][0..ellipsis.len], ellipsis);
-        if (try painter.width(out[0 .. end + ellipsis.len]) <= available) left = mid else right = mid - 1;
-    }
-    const end = if (left == 0) 0 else ends[left - 1];
-    @memcpy(out[0..end], text[0..end]);
-    @memcpy(out[end..][0..ellipsis.len], ellipsis);
-    return out[0 .. end + ellipsis.len];
-}
-
-const EditableLine = struct {
-    bytes: []const u8,
-    caret_byte: ?u32,
-    selection: ?[2]u32,
-    selected_break: bool = false,
-    placeholder: []const u8 = "",
-};
-
-fn paintEditableLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, line: EditableLine, node: Shell.Node, y: f32, scroll: *f32) !?f32 {
-    const cache = try panel.editableCache();
-    const prepared = cache.prepare(painter, line.bytes) catch |err| {
-        if (!ui.field_line.isLayoutRefusal(err)) return err;
-        // Unsupported visual layout remains display-only; don't guess a click offset.
-        try painter.drawPixelAligned(inner, line.bytes, rgb(node.color), 0, y);
-        return null;
-    };
-    const width: f32 = @floatFromInt(inner.bounds.width);
-    const height: f32 = @floatFromInt(inner.bounds.height);
-    var origin: f32 = 0;
-    var caret_x: ?f32 = null;
-    if (line.caret_byte) |at| {
-        const stop = try prepared.caret(try cache.displayOffset(at), .downstream);
-        const caret = painter.logicalPosition(stop.x);
-        scroll.* = ui.field_line.reveal(painter.logicalPosition(try prepared.width()), caret, @max(0, width - 1), scroll.*);
-        origin = -scroll.*;
-        caret_x = @min(@max(0, width - 1), caret + origin);
-    }
-    const line_height = @min(height - y, painter.lineHeight());
-    const selection_fill = rgb(node.selection_fill orelse 0x344d72);
-    if (line.selection) |span| {
-        // Wattle resolves potentially disjoint visual spans from the shaped
-        // line, not from logical byte widths or the click target.
-        var intervals: [Shell.text_capacity]visual.Interval = undefined;
-        for (try prepared.selection(try cache.displayOffset(span[0]), try cache.displayOffset(span[1]), &intervals)) |piece| {
-            const left = painter.logicalPosition(piece.left);
-            const right = painter.logicalPosition(piece.right);
-            try inner.fillFractionalRect(.{ .x = origin + left, .y = y, .width = right - left, .height = line_height }, selection_fill);
-        }
-    }
-    if (line.selected_break) {
-        const advance = painter.logicalPosition(try prepared.width());
-        try inner.fillFractionalRect(.{ .x = origin + advance, .y = y, .width = try painter.width(" "), .height = line_height }, selection_fill);
-    }
-    if (line.bytes.len == 0 and line.placeholder.len != 0) {
-        const inset: f32 = if (caret_x != null) 3 else 0;
-        try painter.drawPixelAligned(inner, line.placeholder, rgb(node.color), inset, y);
-    } else try painter.drawVisualPixelAligned(inner, prepared, rgb(node.color), origin, y);
-    if (caret_x) |x| {
-        try inner.fillFractionalRect(.{ .x = x, .y = y, .width = 1, .height = line_height }, rgb(0x82beff));
-    }
-    return origin;
-}
-
-fn paintDraftLine(panel: *Panel, inner: render.Canvas, painter: *ui.Painter, line: *const ClipboardEditor.View.Line, node: Shell.Node, y: f32, revision: u64) !void {
-    if (line.caret_byte != null) {
-        const start = line.source(0);
-        if (panel.field_start != start) panel.field_scroll = 0;
-        panel.field_start = start;
-    }
-    const origin = (try paintEditableLine(panel, inner, painter, .{
-        .bytes = line.slice(),
-        .caret_byte = line.caret_byte,
-        .selection = line.selection,
-        .selected_break = line.selected_break,
-    }, node, y, &panel.field_scroll)) orelse return;
-    panel.staged.append(.{
-        .bounds = inner.bounds,
-        .target = .{ .clipboard_caret = line.number },
-        .field = .{ .revision = revision, .origin = origin, .font = node.font, .scale = panel.scale },
-    });
-}
-
-fn paint(self: *Panel, frame: Window.Frame) !void {
-    if (self.scale != frame.scale) {
-        self.resetPainters();
-        self.scale = frame.scale;
-    }
-    const pixels = std.mem.sliceAsBytes(frame.pixels);
-    const target = try render.Target.init(pixels, .{ .width_px = frame.layout.extent.width, .height_px = frame.layout.extent.height, .stride_bytes = frame.layout.stride, .max_bytes = pixels.len });
-    const logical: render.Extent = .{ .width = frame.logical.width, .height = frame.logical.height };
-    // An alpha surface owns the whole configured viewport, including the
-    // last fractional-scale pixel. This also covers square bordered layers.
-    const finish_frame = self.config.hasFrameFinish();
-    const viewport: render.Viewport = if (finish_frame or self.popup_gutter != null) .{
-        .logical = logical,
-        .physical = .{ .x = 0, .y = 0, .width = target.width_px, .height = target.height_px },
-    } else try render.Viewport.fit(target, logical);
-    const pass = try self.renderer.begin(target, viewport);
-    var painting = true;
-    errdefer if (painting) pass.abort() catch |err| std.log.warn("layer paint retirement: {t}", .{err});
-    try pass.clear(rgb(0x10131e));
-    const canvas = try pass.canvas();
-    self.staged.count = 0;
-    const draft = if (self.clipboard) |clip| clip.draft else null;
-    const projected = if (draft) |editor| editor.view(frame.logical.width, frame.logical.height) else null;
-    const content_rect = if (self.popup_gutter) |gutter| gutter.content(frame.logical) else render.Rect{
-        .x = 0,
-        .y = 0,
-        .width = frame.logical.width,
-        .height = frame.logical.height,
-    };
-    for (self.view.nodes[0..self.view.count]) |node| {
-        if (node.x + node.width > content_rect.width or node.y + node.height > content_rect.height) continue;
-        const rect: render.Rect = .{
-            .x = content_rect.x + @as(i32, @intCast(node.x)),
-            .y = content_rect.y + @as(i32, @intCast(node.y)),
-            .width = node.width,
-            .height = node.height,
-        };
-        const child = try canvas.child(rect);
-        const hovered = node.action != null and if (self.pointer) |at| hitContains(rect, at[0], at[1]) else false;
-        const expanded = if (node.action) |action| action == .tray_navigate and
-            action.tray_navigate.direction == .child and self.open_submenu == action.tray_navigate.direction.child else false;
-        const background = if (expanded) node.expanded_fill orelse node.fill else if (hovered) node.hover orelse node.fill else node.fill;
-        if (background) |fill| try child.roundedRect(
-            render.FractionalRect.fromRect(.{ .x = 0, .y = 0, .width = node.width, .height = node.height }),
-            .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .corner_style = node.corner_style, .color = rgb(fill), .opacity = node.fill_opacity },
-        );
-        const content: render.Rect = if (node.padding) |pad| .{
-            .x = @intCast(pad[3]),
-            .y = @intCast(pad[0]),
-            .width = node.width - pad[3] - pad[1],
-            .height = node.height - pad[0] - pad[2],
-        } else .{ .x = 0, .y = 0, .width = node.width, .height = node.height };
-        // The inner canvas clips content, not the background or painted hit area.
-        const field = if (node.action) |action| action == .clipboard_caret or action == .search_caret else false;
-        const inner = if (node.padding != null and (node.image != null or node.len != 0 or field)) try child.child(content) else child;
-        if (node.image) |handle| {
-            const icon: ?Pixels = switch (handle) {
-                .control => |name| control: {
-                    const side = @min(content.width, content.height);
-                    const wanted: i32 = @intCast((@as(u64, side) * frame.scale + 60) / 120);
-                    var raster = Shell.control_icon_sizes[0];
-                    for (Shell.control_icon_sizes[1..]) |size| {
-                        if (@abs(@as(i32, size) - wanted) < @abs(@as(i32, raster) - wanted)) raster = size;
-                    }
-                    const pixels_ = try Shell.ControlIcons.view(name, raster);
-                    try inner.drawMask(pixels_, .{
-                        .destination = render.FractionalRect.fromRect(.{
-                            .x = @intCast((content.width - side) / 2),
-                            .y = @intCast((content.height - side) / 2),
-                            .width = side,
-                            .height = side,
-                        }),
-                        .filter = .linear,
-                    }, rgb(node.color));
-                    break :control null;
-                },
-                .tray => |id| tray_pixels: {
-                    const snapshot = self.tray_snapshot orelse break :tray_pixels null;
-                    const entry = snapshot.find(id) orelse break :tray_pixels null;
-                    const bytes = entry.pixels orelse break :tray_pixels null;
-                    break :tray_pixels .{ .bytes = bytes, .width = entry.width, .height = entry.height };
-                },
-                .clipboard => |id| clipboard_pixels: {
-                    const current = if (self.visible_image) |*value| value else break :clipboard_pixels null;
-                    if (current.handle != id) break :clipboard_pixels null;
-                    break :clipboard_pixels .{ .bytes = current.raster.pixels, .width = current.raster.size.width, .height = current.raster.size.height };
-                },
-                .app => |id| app_pixels: {
-                    const cache = self.app_icons orelse break :app_pixels null;
-                    const image = cache.image(id) orelse break :app_pixels null;
-                    break :app_pixels .{ .bytes = image.pixels, .width = image.width, .height = image.height };
-                },
-            };
-            if (icon) |source| try drawIcon(inner, content, source);
-        }
-        if (node.len > 0 or field) {
-            var label: []const u8 = node.bytes[0..node.len];
-            const slot = &self.painters[@backingInt(node.font)];
-            if (slot.* == null) {
-                const scale = @as(f32, @floatFromInt(frame.scale)) / 120;
-                const monospace = node.font == .monospace;
-                const path = if (monospace) self.config.monospace_font else null;
-                if (path) |file| {
-                    slot.* = ui.Painter.initPath(self.allocator, self.renderer, .{
-                        .font_size = 14,
-                        .scale = scale,
-                        .primary = file,
-                    }) catch |err| blk: {
-                        std.log.warn("shell monospace font unavailable; using bundled face: {t}", .{err});
-                        break :blk null;
-                    };
-                }
-                if (slot.* == null) slot.* = try ui.Painter.init(self.allocator, self.renderer, .{
-                    .font_size = 14,
-                    .scale = scale,
-                    .primary = if (monospace) mono_font else null,
-                });
-            }
-            const painter = slot.*.?;
-            const legacy_inset: f32 = if (node.padding == null) 4 else 0;
-            const width: f32 = @floatFromInt(content.width);
-            const height: f32 = @floatFromInt(content.height);
-            const y = @max(0, (height - painter.lineHeight()) / 2);
-            if (field and node.action.? == .search_caret) {
-                const search = &self.search_frame;
-                const bytes = search.text();
-                const selected = try search.editor.selected(bytes);
-                if (try paintEditableLine(self, inner, painter, .{
-                    .bytes = bytes,
-                    .caret_byte = if (self.search_focused) @intCast(search.editor.cursor) else null,
-                    .selection = if (self.search_focused) if (selected) |range| .{ @intCast(range.start), @intCast(range.end) } else null else null,
-                    .placeholder = label,
-                }, node, y, &self.search_scroll)) |origin| {
-                    self.staged.append(.{
-                        .bounds = rect,
-                        .target = .search_caret,
-                        .field = .{ .revision = search.revision, .origin = origin + @as(f32, @floatFromInt(inner.bounds.x - rect.x)), .font = node.font, .scale = self.scale },
-                    });
-                }
-                continue;
-            }
-            if (field) {
-                const view = if (projected) |*value| value else continue;
-                const line = for (view.lines[0..view.len]) |*row| {
-                    if (row.number == node.action.?.clipboard_caret and same(row.slice(), label)) break row;
-                } else continue;
-                try paintDraftLine(self, inner, painter, line, node, y, draft.?.revision);
-                continue;
-            }
-            var shortened: [Shell.text_capacity + ellipsis.len]u8 = undefined;
-            if (node.overflow == .ellipsis)
-                label = try ellipsize(painter, label, width - 2 * legacy_inset, &shortened);
-            const x: f32 = switch (node.text_align) {
-                .left => legacy_inset,
-                .center => @max(legacy_inset, (width - try painter.width(label)) / 2),
-                .right => @max(legacy_inset, width - try painter.width(label) - legacy_inset),
-            };
-            try painter.drawPixelAligned(inner, label, rgb(node.color), x, y);
-        }
-        if (node.action) |intent| self.staged.append(.{ .bounds = rect, .target = intent, .secondary_menu = node.secondary_menu });
-    }
-    try pass.end();
-    painting = false;
-    const body_viewport: render.Viewport = if (self.popup_gutter != null) blk: {
-        const extent: render.Extent = .{ .width = target.width_px, .height = target.height_px };
-        const geometry = try render.Geometry.root(extent, viewport);
-        const body = (try geometry.project(extent, render.FractionalRect.fromRect(content_rect))) orelse return error.InvalidGeometry;
-        PopupGutter.finish(frame, body, !finish_frame);
-        break :blk .{ .logical = .{ .width = content_rect.width, .height = content_rect.height }, .physical = body };
-    } else viewport;
-    if (finish_frame) try target.finishRoundedRegion(body_viewport, @floatFromInt(self.config.radius), self.config.corner_style, if (self.config.border) |border|
-        .{ .width = @floatFromInt(border.width), .color = rgb(border.color) }
-    else
-        null);
-}
-
-test "painted task targets include only their actual logical geometry" {
-    var hits: Hits = .{};
-    hits.add(.{ .x = 10, .y = 4, .width = 16, .height = 10 }, .{ .focus = .{ .kind = .workspace, .id = 4 } });
-    try std.testing.expectEqual(@as(?Shell.Action, .{ .focus = .{ .kind = .workspace, .id = 4 } }), hits.at(10, 4));
-    try std.testing.expect(hits.at(26, 4) == null and hits.at(12, 14) == null);
+fn paint(panel: *Panel, frame: Window.Frame) !void {
+    try panel.presentation.paint(.{
+        .config = &panel.config,
+        .view = &panel.view,
+        .search = &panel.search_frame,
+        .search_focused = panel.search_focused,
+        .draft = if (panel.clipboard) |clip| clip.draft else null,
+        .visible_image = if (panel.visible_image) |*image| image else null,
+        .tray_snapshot = panel.tray_snapshot,
+        .app_icons = panel.app_icons,
+        .open_submenu = panel.open_submenu,
+        .popup_gutter = panel.popup_gutter,
+        .pointer = panel.pointer,
+    }, frame);
 }
 
 test "a target removed before keyboard leave acknowledgement cannot be dispatched" {
     const t = std.testing;
     const selected: Snowman.Target = .{ .kind = .workspace, .id = 4 };
     var painted: Hits = .{};
-    painted.add(.{ .x = 0, .y = 0, .width = 44, .height = 40 }, .{ .focus = selected });
+    painted.append(.{ .bounds = .{ .x = 0, .y = 0, .width = 44, .height = 40 }, .target = .{ .focus = selected } });
     var desktop: Snowman.Snapshot = .{ .workspace_count = 1 };
     desktop.workspaces[0] = .{ .id = 4, .occupied = true };
     try t.expect(eligibleFocus(&painted, &desktop, selected));
@@ -3219,47 +2780,6 @@ test "root popup touches the bar while its interactive content leaves a gap" {
 
     const legacy = popupPlacement(.bottom, panel, button, true, false);
     try t.expectEqual(button.y, legacy.y);
-}
-
-test "the preview face advances one cell for letters, whitespace and punctuation" {
-    const t = std.testing;
-    const renderer = try render.Renderer.init(t.allocator, .{ .limits = .{
-        .max_textures = 1,
-        .max_texture_bytes = 8192,
-        .max_total_texture_bytes = 8192,
-    } });
-    defer renderer.deinit();
-    for ([_]f32{ 1, 1.5 }) |scale| {
-        const painter = try ui.Painter.init(t.allocator, renderer, .{ .font_size = 14, .scale = scale, .primary = mono_font });
-        defer painter.deinit();
-        const cell = try painter.width("0");
-        try t.expect(cell > 0);
-        for ([_][]const u8{ "i", "W", " ", "+", "-", ">", "=", "[", "]", "(", ")", "{", "}" }) |glyph| {
-            try t.expectApproxEqAbs(cell, try painter.width(glyph), 0.0001);
-        }
-        try t.expectApproxEqAbs(cell * 8, try painter.width("-> == []"), 0.0001);
-    }
-}
-
-test "ellipsis is shaped as part of a fitting prefix and never splits a grapheme" {
-    const t = std.testing;
-    const renderer = try render.Renderer.init(t.allocator, .{ .limits = .{
-        .max_textures = 1,
-        .max_texture_bytes = 8192,
-        .max_total_texture_bytes = 8192,
-    } });
-    defer renderer.deinit();
-    for ([_]f32{ 1, 1.5 }) |scale| {
-        const painter = try ui.Painter.init(t.allocator, renderer, .{ .font_size = 14, .scale = scale });
-        defer painter.deinit();
-        var scratch: [Shell.text_capacity + ellipsis.len]u8 = undefined;
-        const cluster = "e\u{301}";
-        const sample = cluster ++ "WWWWW";
-        const budget = try painter.width(cluster ++ ellipsis);
-        try t.expectEqualStrings(cluster ++ ellipsis, try ellipsize(painter, sample, budget, &scratch));
-        try t.expectEqualStrings("", try ellipsize(painter, sample, 0, &scratch));
-        try t.expectEqualStrings(sample, try ellipsize(painter, sample, try painter.width(sample), &scratch));
-    }
 }
 
 test "repeat policy admits navigation and text without arming history mutation or shortcuts" {

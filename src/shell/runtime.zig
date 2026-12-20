@@ -9,18 +9,18 @@ pub const ControlIcons = Icons.Catalog(&.{ .lucide_layout_grid, .lucide_clipboar
 pub const control_icon_sizes = Icons.sizes;
 const RowLayout = @import("wattle_ui").RowLayout;
 const RowRange = @import("wattle_ui").RowRange;
-const Snowman = @import("snowman.zig");
-const Tray = @import("tray/host.zig");
-const TrayFeed = @import("tray/feed.zig").Feed;
-const ClipboardList = @import("clipboard/list.zig");
-const ClipboardDraft = @import("clipboard/draft.zig");
-const ClipboardEditor = @import("clipboard/editor.zig");
-const Preview = @import("clipboard/preview.zig");
-const Portal = @import("portal/request.zig");
-const Notice = @import("notifications/history.zig").Presentation;
+const Snowman = @import("../snowman.zig");
+const Tray = @import("../tray/host.zig");
+const TrayFeed = @import("../tray/feed.zig").Feed;
+const ClipboardList = @import("../clipboard/list.zig");
+const ClipboardDraft = @import("../clipboard/draft.zig");
+const ClipboardEditor = @import("../clipboard/editor.zig");
+const Preview = @import("../clipboard/preview.zig");
+const Portal = @import("../portal/request.zig");
+const Notice = @import("../notifications/history.zig").Presentation;
 
-const Applications = @import("apps/desktop_files.zig");
-const AppIcons = @import("apps/icons.zig").Cache;
+const Applications = @import("../apps/desktop_files.zig");
+const AppIcons = @import("../apps/icons.zig").Cache;
 
 // Text is escaped byte by byte; leave room for all admitted collections at once.
 const snapshot_bytes = 128 * 1024;
@@ -60,9 +60,9 @@ pub const AppQuery = struct {
     }
 };
 
-const SurfaceName = @import("surface_name.zig");
+const SurfaceName = @import("../surface_name.zig");
 const MenuTarget = struct { item: u32, generation: u64, row: i32 };
-const MenuNavigation = struct { item: u32, generation: u64, direction: @import("tray/feed.zig").Direction };
+const MenuNavigation = struct { item: u32, generation: u64, direction: @import("../tray/feed.zig").Direction };
 
 /// Opt-in repeat policy for authored navigation and text fields.
 pub const Repeat = enum {
@@ -464,7 +464,7 @@ pub const Frame = struct {
         {
             var field = try value.field("apps_offset");
             defer field.deinit();
-            if (field.value) |raw| frame.apps_offset = try number(raw, @import("apps/catalog.zig").app_capacity);
+            if (field.value) |raw| frame.apps_offset = try number(raw, @import("../apps/catalog.zig").app_capacity);
         }
         {
             var field = try value.field("icon_requests");
@@ -604,7 +604,7 @@ pub const Runtime = struct {
     vm: Lua,
     bootstrap: Lua.Callback,
     install_imports: Lua.Callback,
-    modules: @import("config_file.zig").Modules = .{},
+    modules: @import("../config_file.zig").Modules = .{},
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {

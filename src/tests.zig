@@ -20,7 +20,7 @@ test {
         @import("notifications/sound.zig"),
         @import("portal/bus.zig"),
         @import("resident.zig"),
-        @import("layer_surface.zig"),
+        @import("shell/layers.zig"),
         @import("snowman.zig"),
         @import("config_file.zig"),
         @import("stop.zig"),

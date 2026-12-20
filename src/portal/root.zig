@@ -4,7 +4,7 @@ const Bus = @import("bus.zig").Service;
 const Screenshot = @import("capture.zig");
 const Capture = Screenshot.Capture;
 const Ticket = @import("request.zig").Ticket;
-const LayerSurface = @import("../layer_surface.zig");
+const LayerSurface = @import("../shell/layers.zig");
 const Name = @import("../surface_name.zig");
 
 /// Own one opt-in portal without adding a daemon or external dependency.
