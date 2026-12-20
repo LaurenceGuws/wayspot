@@ -1,4 +1,6 @@
 -- This is ordinary profile Lua: shared values, not selectors or hidden defaults.
+local layout = require("wattle.layout")
+local text = require("wattle.text")
 local palette = {
     surface = 0x121a29, pane = 0x111822, pane_heading = 0x1c2433,
     title = 0x25334c, row = 0x1c273b, selected = 0x344d72,
@@ -7,7 +9,9 @@ local palette = {
     muted = 0xa6b8ce, hint = 0xa1b0c3, gutter = 0x6b7e96, warning_text = 0xf2c4ce,
     shell_surface = 0x121623, shell_text = 0xd3deff, shell_tile = 0x252d40,
     shell_accent = 0x81e5c4, shell_active = 0x31537a, shell_action = 0x273151,
-    shell_hover = 0x4c607e, shell_active_hover = 0x53769d,
+    shell_hover = 0x4c607e, shell_active_hover = 0x53769d, shell_accent_hover = 0xa6f0d8,
+    bar_edge_light = 0x35415d, bar_edge_shadow = 0x0e121d,
+    list_edge_light = 0x465671, list_edge_side = 0x303b51, list_edge_shadow = 0x222c3f,
     shell_window_active = 0xadc7fa, shell_window_active_hover = 0xc9dcff,
     workspace = {
         empty = { fill = 0x1e2639, hover = 0x41516d },
@@ -32,9 +36,28 @@ local function with_corners(style)
     return style
 end
 
+-- Paint a passive hairline around a list without moving its layout or hit
+-- targets. The surface's continuous mask clips the lines at the corners.
+local function list_frame(body, width, height)
+    if width < 3 or height < 3 then return body end
+    return layout.overlay {
+        width = width, height = height, base = body,
+        decoration = layout.column { children = {
+            text.new { height = 1, fill = palette.list_edge_light },
+            layout.row { height = height - 2, children = {
+                text.new { width = 1, fill = palette.list_edge_side },
+                layout.row { width = width - 2, children = {} },
+                text.new { width = 1, fill = palette.list_edge_side },
+            } },
+            text.new { height = 1, fill = palette.list_edge_shadow },
+        } },
+    }
+end
+
 return {
     palette = palette,
     space = space,
+    list_frame = list_frame,
     -- Optional absolute path to the profile's monospace face (for example Iosevka).
     -- With no override, the packaged no-ligature face keeps this example portable.
     monospace_font = nil,

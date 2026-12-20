@@ -66,9 +66,9 @@ local function taskbar(output)
             local show_clipboard = inner_width >= 2 * button_width + gap
             local show_alerts = inner_width >= 2 * button_width + alerts_width + 2 * gap
             local right_width = (show_clipboard and button_width or 0) + (show_alerts and alerts_width + gap or 0)
-            -- A frame admits 64 painted nodes. Allow up to 18 for the bar,
+            -- A frame admits 64 painted nodes. Allow up to 19 for the bar,
             -- launchers, alerts and three window chips, and two per tray item.
-            local island_nodes = 64 - 18
+            local island_nodes = 64 - 19
             local limit = show_clipboard and math.max(0, (inner_width - button_width - gap - right_width) // (icon_width + gap)) or 0
             limit = math.min(limit, (island_nodes - 2) // 2)
             for i = 1, math.min(limit, #(items or {})) do
@@ -230,10 +230,10 @@ local function taskbar(output)
             local content = {}
             if inset > 0 then content[1] = layout.row { height = inset, children = {} } end
             content[#content + 1] = layout.row { height = content_height, gap = gap, children = groups }
-            return layout.column {
+            local bar = layout.column {
                 fill = palette.shell_surface,
                 children = {
-                    text.new { height = 1, fill = 0x35415d },
+                    text.new { height = 1, fill = palette.bar_edge_light },
                     layout.row {
                         height = height - 1,
                         children = {
@@ -242,6 +242,10 @@ local function taskbar(output)
                         },
                     },
                 },
+            }
+            return layout.overlay {
+                width = width, height = height, base = bar, x = 0, y = height - 1,
+                decoration = text.new { height = 1, fill = palette.bar_edge_shadow },
             }
         end,
     }

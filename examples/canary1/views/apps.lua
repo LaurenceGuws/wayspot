@@ -104,6 +104,7 @@ return function()
                             children[#children + 1] = button.new {
                                 width = content_width, height = row_height, style = style.shell_chip,
                                 fill = i == app_index and palette.shell_accent or palette.shell_tile,
+                                hover = i == app_index and palette.shell_accent_hover or palette.shell_hover,
                                 child = application_label(app, app.name, content_width,
                                     row_height, i == app_index and 0x182b29 or palette.shell_text),
                                 action = apps.launch(app.id),
@@ -114,13 +115,13 @@ return function()
                 }
                 rows[#rows + 1] = scroll_thumb(list, content_width, list_height, total, slots, first)
             end
-            return layout.row {
-                fill = palette.shell_surface,
+            return theme.list_frame(layout.row {
+                fill = palette.surface,
                 children = {
                     layout.row { width = inset, children = {} },
                     layout.column { width = content_width, gap = gap, children = rows },
                 },
-            }
+            }, width, height)
         end,
     }
 end
