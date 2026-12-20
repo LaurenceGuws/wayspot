@@ -68,7 +68,7 @@ return function()
             if not menu then
                 heading = text.new { height = header, text = "Loading menu…", style = style.menu_caption }
             elseif menu.back then
-                heading = button.new { height = header, radius = 5, fill = 0x263651,
+                heading = button.new { height = header, style = style.rounded, radius = 5, fill = 0x263651,
                     text = "‹ Back", style = style.menu_caption,
                     action = menu.back,
                 }
@@ -101,7 +101,7 @@ return function()
                                 local invoke = row.action
                                 local box = {
                                     height = row_height, text = label, style = style.menu_caption,
-                                    radius = 5, fill = i == selected and palette.selected or 0x1b263a,
+                                    style = style.rounded, radius = 5, fill = i == selected and palette.selected or 0x1b263a,
                                     color = row.enabled and palette.text or 0x8b98ac,
                                     hover = invoke and palette.hover or nil, action = invoke,
                                 }

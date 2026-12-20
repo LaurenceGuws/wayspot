@@ -13,6 +13,13 @@ local space = {
     horizontal = { left = 10, right = 10 }, compact_horizontal = { left = 8, right = 8 },
 }
 
+-- Radii belong to each control; this profile only supplies the corner shape.
+local rounded = { corner_style = "continuous" }
+local function with_corners(style)
+    style.corner_style = style.corner_style or rounded.corner_style
+    return style
+end
+
 return {
     palette = palette,
     space = space,
@@ -20,22 +27,23 @@ return {
     -- With no override, the packaged no-ligature face keeps this example portable.
     monospace_font = nil,
     styles = {
-        shell_chip = { radius = 8 },
-        shell_pill = { radius = 14, corner_style = "continuous", color = palette.shell_text },
+        rounded = rounded,
+        shell_chip = with_corners({ radius = 8 }),
+        shell_pill = with_corners({ radius = 14, color = palette.shell_text }),
         menu_caption = { text_align = "left", overflow = "ellipsis", padding = space.compact_horizontal },
         surface = { fill = palette.surface, padding = space.inset },
-        title = { padding = space.horizontal, text_align = "left", radius = 7, fill = palette.title, color = palette.heading },
-        pane = { fill = palette.pane, radius = 9 },
+        title = with_corners({ padding = space.horizontal, text_align = "left", radius = 7, fill = palette.title, color = palette.heading }),
+        pane = with_corners({ fill = palette.pane, radius = 9 }),
         pane_heading = { padding = space.horizontal, fill = palette.pane_heading, color = palette.subheading, text_align = "left" },
-        row = { padding = { left = space.horizontal.left, right = space.horizontal.right, top = 1, bottom = 1 }, fill = palette.row, hover = palette.hover, radius = 6 },
+        row = with_corners({ padding = { left = space.horizontal.left, right = space.horizontal.right, top = 1, bottom = 1 }, fill = palette.row, hover = palette.hover, radius = 6 }),
         label = { padding = 0, text_align = "left", color = palette.text },
         metadata = { padding = 0, text_align = "left", color = palette.muted },
         code = { font = "monospace", color = palette.text, padding = space.inset },
         gutter = { padding = 0, color = palette.gutter, text_align = "right" },
         code_line = { padding = 0, text_align = "left" },
         hint = { padding = 0, font = "ui", text_align = "left", color = palette.hint },
-        copy = { padding = 0, radius = 6, fill = palette.selected, hover = palette.hover, color = palette.text },
-        button = { padding = 0, radius = 6, fill = palette.button, hover = palette.selected, color = palette.text },
-        warning_button = { padding = 0, radius = 6, fill = palette.warning, hover = palette.warning_hover, color = palette.warning_text },
+        copy = with_corners({ padding = 0, radius = 6, fill = palette.selected, hover = palette.hover, color = palette.text }),
+        button = with_corners({ padding = 0, radius = 6, fill = palette.button, hover = palette.selected, color = palette.text }),
+        warning_button = with_corners({ padding = 0, radius = 6, fill = palette.warning, hover = palette.warning_hover, color = palette.warning_text }),
     },
 }

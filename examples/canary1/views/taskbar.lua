@@ -65,7 +65,7 @@ local function taskbar(output)
                 local menu_action = item.can_menu and tray.open_menu(item.id) or nil
                 local action = item.can_activate and tray.activate(item.id) or menu_action
                 tray_icons[#tray_icons + 1] = action and button.new {
-                    width = icon_width, radius = 9, fill = palette.shell_tile, hover = 0x40516a,
+                    width = icon_width, style = style.rounded, radius = 9, fill = palette.shell_tile, hover = 0x40516a,
                     child = icon, action = action, secondary = menu_action,
                 } or layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } }
             end
@@ -124,7 +124,7 @@ local function taskbar(output)
                 })
             end
             if workspace_status == "unavailable" then
-                add(text.new { width = 164, radius = 8, text = "Snowman unavailable", fill = 0x333d57 })
+                add(text.new { width = 164, style = style.rounded, radius = 8, text = "Snowman unavailable", fill = 0x333d57 })
             end
 
             local count, notification_status = notifications.active_count()

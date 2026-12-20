@@ -4,7 +4,8 @@ local layout = require("wattle.layout")
 local text = require("wattle.text")
 local button = require("wattle.button")
 local notifications = require("wayspot.notifications")
-local palette = require("theme").palette
+local theme = require("theme")
+local palette, style = theme.palette, theme.styles
 
 return layer.new {
     edge = "top", align = "end", margin = 14,
@@ -25,7 +26,7 @@ return layer.new {
             overflow = "ellipsis", text = notice.app ~= "" and notice.app or "Notification",
         }
         header[#header + 1] = button.new {
-            width = 28, text = "×", radius = 7, color = palette.heading,
+            width = 28, text = "×", style = style.rounded, radius = 7, color = palette.heading,
             fill = palette.button, hover = palette.hover,
             action = notifications.dismiss(notice.generation),
         }

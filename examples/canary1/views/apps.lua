@@ -71,7 +71,7 @@ return function()
             local rows = {
                 layout.row { height = inset - gap, children = {} },
                 field.new {
-                    width = content_width, height = 40, radius = 10, fill = palette.shell_active,
+                    width = content_width, height = 40, style = style.rounded, radius = 10, fill = palette.shell_active,
                     placeholder = "Search apps · Esc closes", padding = space.horizontal,
                     color = 0xf4eeff, selection_fill = 0x567bb1,
                 },

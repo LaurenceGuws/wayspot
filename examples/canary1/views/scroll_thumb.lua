@@ -1,5 +1,6 @@
 local layout = require("wattle.layout")
 local text = require("wattle.text")
+local style = require("theme").styles
 
 -- Only decoration: the caller owns its viewport, input, and row selection.
 return function(rows, width, height, total, slots, first)
@@ -9,7 +10,7 @@ return function(rows, width, height, total, slots, first)
     local offset = (height - thumb) * (start - 1) // (last - 1)
     return layout.overlay {
         height = height, base = rows, x = width - 4, y = offset,
-        decoration = text.new { width = 2, height = thumb, radius = 1,
+        decoration = text.new { width = 2, height = thumb, style = style.rounded, radius = 1,
             fill = 0x9bb5df, fill_opacity = 36 },
     }
 end
