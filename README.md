@@ -125,6 +125,10 @@ The bar uses the theme's continuous corner shape. Its `margin` sets the
 gap at the output edges, and `reserve_gap` adds space between the bar and
 windows that respect the workspace's usable area.
 
+The workspace island shows all workspaces that fit. When it gets crowded,
+the active and occupied workspaces take precedence over empty ones;
+the visible buttons remain in numeric order.
+
 To run without a bar, remove `layers = taskbar.layers` from that profile.
 Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action and the command target the
 same authored name. `surface.toggle("apps", { gap = 8 })` uses the painted

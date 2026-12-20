@@ -65,7 +65,11 @@ local function taskbar(output)
             local show_clipboard = inner_width >= 2 * button_width + gap
             local show_alerts = inner_width >= 2 * button_width + alerts_width + 2 * gap
             local right_width = (show_clipboard and button_width or 0) + (show_alerts and alerts_width + gap or 0)
+            -- A frame admits 64 painted nodes. Allow up to 18 for the bar,
+            -- launchers, alerts and three window chips, and two per tray item.
+            local island_nodes = 64 - 18
             local limit = show_clipboard and math.max(0, (inner_width - button_width - gap - right_width) // (icon_width + gap)) or 0
+            limit = math.min(limit, (island_nodes - 2) // 2)
             for i = 1, math.min(limit, #(items or {})) do
                 local item = items[i]
                 local icon_height = math.min(22, content_height)
@@ -78,13 +82,14 @@ local function taskbar(output)
                     child = icon, action = action, secondary = menu_action,
                 } or layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } }
             end
+            local workspace_nodes = island_nodes - 2 * #right
             right_width = right_width + #right * (icon_width + gap)
             local left_width = inner_width - (right_width > 0 and right_width + gap or 0)
             local function add(node)
-                local space = #children > 0 and gap or 0
-                if used + space + node.width > left_width then return false end
+                local leading = #children > 0 and gap or 0
+                if used + leading + node.width > left_width then return false end
                 children[#children + 1] = node
-                used = used + space + node.width
+                used = used + leading + node.width
                 return true
             end
 
@@ -123,22 +128,38 @@ local function taskbar(output)
 
             local workspace_list, workspace_status = workspaces.list()
             local workspace_room = left_width - used + (#children == 0 and gap or 0)
+            local slots = math.min(workspace_nodes, workspace_room // (button_width + gap))
             visible_workspaces = {}
             local selected_present, initial
             if not focused then selected = nil end
-            for i = 1, math.min(6, #(workspace_list or {})) do
-                local workspace = workspace_list[i]
-                if i * (button_width + gap) <= workspace_room then
-                    visible_workspaces[i] = workspace.id
-                    if not initial or workspace.active then initial = workspace.id end
-                    if workspace.id == selected then selected_present = true end
-                else
-                    break
+            local shown = {}
+            for _, workspace in ipairs(workspace_list or {}) do
+                shown[#shown + 1] = workspace
+            end
+            if #shown > slots then
+                -- Keep the local active workspace, keyboard target and busy
+                -- workspaces before spending the remaining slots on empty ones.
+                local function rank(workspace)
+                    if workspace.active then return 0 end
+                    if workspace.id == selected then return 1 end
+                    return workspace.occupied and 2 or 3
                 end
+                table.sort(shown, function(a, b)
+                    local left, right = rank(a), rank(b)
+                    if left == right then return a.id < b.id end
+                    return left < right
+                end)
+                for i = #shown, slots + 1, -1 do shown[i] = nil end
+            end
+            table.sort(shown, function(a, b) return a.id < b.id end)
+            for i, workspace in ipairs(shown) do
+                visible_workspaces[i] = workspace.id
+                if not initial or workspace.active then initial = workspace.id end
+                if workspace.id == selected then selected_present = true end
             end
             if focused and not selected_present then selected = initial end
-            for i, workspace_id in ipairs(visible_workspaces) do
-                local workspace = workspace_list[i]
+            for _, workspace in ipairs(shown) do
+                local workspace_id = workspace.id
                 add(button.new {
                     width = button_width, style = style.shell_chip, text = tostring(workspace_id),
                     fill = workspace_id == selected and palette.shell_accent
