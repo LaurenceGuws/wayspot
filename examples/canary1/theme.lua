@@ -7,6 +7,14 @@ local palette = {
     muted = 0xa6b8ce, hint = 0xa1b0c3, gutter = 0x6b7e96, warning_text = 0xf2c4ce,
     shell_surface = 0x121623, shell_text = 0xd3deff, shell_tile = 0x252d40,
     shell_accent = 0x81e5c4, shell_active = 0x31537a, shell_action = 0x273151,
+    shell_hover = 0x4c607e, shell_active_hover = 0x53769d,
+    shell_window_active = 0xadc7fa, shell_window_active_hover = 0xc9dcff,
+    workspace = {
+        empty = { fill = 0x1e2639, hover = 0x41516d },
+        occupied = { fill = 0x333d57, hover = 0x516788, live = 0x788fb8, retained = 0x5b7095 },
+        active = { fill = 0xf0bd8b, hover = 0xffd7a6, tile = 0xffebc5, text = 0x251a16 },
+        selected = { fill = 0x81e5c4, hover = 0xa6f0d8, tile = 0xc1f8e7, text = 0x251a16 },
+    },
 }
 local space = {
     inset = 12, pane_gap = 12, gap = 8, rows = 4, compact_inset = 8,

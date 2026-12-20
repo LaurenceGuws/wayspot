@@ -79,7 +79,7 @@ local function taskbar(output)
                 local menu_action = item.can_menu and tray.open_menu(item.id) or nil
                 local action = item.can_activate and tray.activate(item.id) or menu_action
                 right[#right + 1] = action and button.new {
-                    width = icon_width, style = style.rounded, radius = 9, fill = palette.shell_tile, hover = 0x40516a,
+                    width = icon_width, style = style.rounded, radius = 9, fill = palette.shell_tile, hover = palette.shell_hover,
                     child = icon, action = action, secondary = menu_action,
                 } or layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } }
             end
@@ -97,10 +97,11 @@ local function taskbar(output)
             local focused = keyboard.focused() and not popup.visible()
             local function launcher(surface_name, icon_name)
                 local side = math.min(18, content_height)
+                local open = surface.visible(surface_name)
                 return button.new {
                     width = button_width, style = style.shell_chip, color = palette.shell_text,
-                    fill = surface.visible(surface_name) and palette.shell_active or palette.shell_action,
-                    hover = 0x40516a,
+                    fill = open and palette.shell_active or palette.shell_action,
+                    hover = open and palette.shell_active_hover or palette.shell_hover,
                     child = icon.new { name = icon_name, width = side, height = side },
                     action = surface.toggle(surface_name, { gap = space.gap }),
                 }
@@ -175,16 +176,17 @@ local function taskbar(output)
             local preview_nodes = workspace_nodes - #shown
             for _, workspace in ipairs(shown) do
                 local workspace_id = workspace.id
-                local highlighted = workspace_id == selected or workspace.active
+                local colors = workspace_id == selected and palette.workspace.selected
+                    or workspace.active and palette.workspace.active
+                    or workspace.occupied and palette.workspace.occupied or palette.workspace.empty
                 local number = tostring(workspace_id)
                 local count = workspace.window_count or 0
                 local preview, cost
                 if workspace.plan then
                     cost = #workspace.plan.tiles + 1
                     if cost <= preview_nodes then
-                        local tile = workspace_id == selected and 0x9befd7
-                            or workspace.active and 0xffd09b
-                            or workspace.plan.retained and 0x40516d or 0x526784
+                        local tile = colors.tile
+                            or (workspace.plan.retained and colors.retained or colors.live)
                         preview = workspace_plan(workspace.plan, workspace_width, content_height, number, tile)
                         if preview then preview_nodes = preview_nodes - cost end
                     end
@@ -193,16 +195,14 @@ local function taskbar(output)
                     width = workspace_width, style = style.shell_chip,
                     text = not preview and (count > 1 and number .. " · " .. count or number) or nil,
                     child = preview,
-                    fill = workspace_id == selected and palette.shell_accent
-                        or workspace.active and 0xf0bd8b or workspace.occupied and 0x333d57 or 0x1e2639,
-                    color = highlighted and 0x251a16 or palette.shell_text,
+                    fill = colors.fill, hover = colors.hover, color = colors.text or palette.shell_text,
                     action = focus.workspace(workspace_id),
                 })
             end
             if show_empty_button then
                 add(button.new {
                     width = button_width, style = style.shell_chip, text = "…",
-                    color = palette.shell_text, fill = palette.shell_action, hover = 0x40516a,
+                    color = palette.shell_text, fill = palette.shell_action, hover = palette.shell_hover,
                     action = keyboard.capture("workspaces"),
                 })
             end
@@ -216,7 +216,8 @@ local function taskbar(output)
                 local chip_width = 130
                 if not add(button.new {
                     width = chip_width, style = style.shell_chip,
-                    fill = window.active and 0xadc7fa or palette.shell_tile,
+                    fill = window.active and palette.shell_window_active or palette.shell_tile,
+                    hover = window.active and palette.shell_window_active_hover or palette.shell_hover,
                     child = application_label(window, window.title, chip_width, content_height,
                         window.active and 0x18233b or palette.shell_text),
                     action = focus.window(window.id),

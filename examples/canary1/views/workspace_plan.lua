@@ -26,7 +26,8 @@ return function(plan, width, height, number, ink)
             width = width, height = height, base = map, x = tile.x + 1, y = tile.y + 1,
             decoration = text.new {
                 width = tile.right - tile.x - 2, height = tile.bottom - tile.y - 2,
-                radius = 1, fill = ink,
+                -- Keep hover visible through the map; the seams show the full chip color.
+                radius = 1, fill = ink, fill_opacity = 190,
             },
         }
     end
