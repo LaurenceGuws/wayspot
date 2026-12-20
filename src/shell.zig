@@ -2,6 +2,11 @@
 const std = @import("std");
 const Lua = @import("lua_mod");
 const Render = @import("wattle_render");
+const Icons = @import("wattle_icons");
+/// Static control icons admitted by the shell’s Lua module.
+pub const ControlIcons = Icons.Catalog(&.{ .lucide_layout_grid, .lucide_clipboard });
+/// Exact raster sizes available to the shell’s CPU painter.
+pub const control_icon_sizes = Icons.sizes;
 const RowLayout = @import("wattle_ui").RowLayout;
 const RowRange = @import("wattle_ui").RowRange;
 const Snowman = @import("snowman.zig");
@@ -310,7 +315,7 @@ pub const Node = struct {
     len: usize = 0,
     action: ?Action = null,
     secondary_menu: ?u32 = null,
-    image: ?union(enum) { tray: u32, app: u32, clipboard: u64 } = null,
+    image: ?union(enum) { tray: u32, app: u32, clipboard: u64, control: Icons.Name } = null,
 };
 
 /// Bounded, validated geometry shared by painting and hit testing.
@@ -447,6 +452,9 @@ pub const Frame = struct {
                 } else if (eq(key, "app_image")) {
                     if (node.image != null) return error.MultipleImageSources;
                     node.image = .{ .app = try number(entry.value, std.math.maxInt(u32)) };
+                } else if (eq(key, "control_icon")) {
+                    if (node.image != null) return error.MultipleImageSources;
+                    node.image = .{ .control = try ControlIcons.lookup(entry.value.string() orelse return error.ExpectedString) };
                 } else if (eq(key, "fill_opacity")) {
                     node.fill_opacity = @intCast(try number(entry.value, 255));
                 } else if (eq(key, "corner_style")) {

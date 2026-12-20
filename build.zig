@@ -34,6 +34,8 @@ pub fn build(b: *Build) void {
     if (lua.builder.named_lazy_paths.get("lua-license")) |license| {
         b.getInstallStep().dependOn(&b.addInstallFile(license, "share/licenses/lua/lua.h").step);
     }
+    b.getInstallStep().dependOn(&b.addInstallFile(wattle.namedLazyPath("wattle_lucide_license"), "share/licenses/wayspot/Lucide-LICENSE").step);
+    b.getInstallStep().dependOn(&b.addInstallFile(wattle.namedLazyPath("wattle_feather_license"), "share/licenses/wayspot/Feather-LICENSE").step);
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product });
     tests.addAnonymousImport("clipboard-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/clipboard.lua") });
     tests.addAnonymousImport("scroll-thumb.lua", .{ .root_source_file = b.path("examples/canary1/views/scroll_thumb.lua") });
@@ -102,6 +104,7 @@ fn addDependencies(
         root.addImport("wattle_panel_window", wattle.module("wattle_window"));
         root.addImport("wattle_platform", wattle.module("wattle_platform"));
         root.addImport("wattle_ui", wattle.module("wattle_ui"));
+        root.addImport("wattle_icons", wattle.module("wattle_icons"));
         root.addImport("wattle_text_visual", wattle.module("wattle_text_visual"));
         root.addImport("wattle_unicode", wattle.module("wattle_unicode"));
         root.addImport("wattle_ui_grapheme_editor", wattle.module("wattle_ui_grapheme_editor"));

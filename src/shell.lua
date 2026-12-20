@@ -203,6 +203,15 @@ local modules = {
             end
         end,
     },
+    ["wattle.icon"] = {
+        new = function(spec)
+            local node = box(spec)
+            node.action = nil
+            assert(type(spec.name) == "string", "icon requires a name")
+            node.control_icon = spec.name
+            return node
+        end,
+    },
     ["wattle.image"] = {
         new = function(spec)
             local node = box(spec)
@@ -450,14 +459,14 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         inner_w, inner_h = width - left - right, height - top - bottom
         assert(inner_w > 0 and inner_h > 0, "padding consumes the node")
     end
-    if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image or node.search_field then
+    if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image or node.control_icon or node.search_field then
         assert(action_available(node.action) and action_available(node.secondary), "action must come from a Wayspot module")
         assert(not node.image or needs_tray, "tray image source must come from the live tray")
         assert(not node.app_image or app_image_allowed, "application image source must come from a Wayspot module")
         assert(not node.clipboard_image or node.clipboard_image == clipboard_image_allowed, "clipboard image source must come from the selected preview")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
-            x = x, y = y, width = width, height = height, padding = inset,
+            x = x, y = y, width = width, height = height, padding = inset, control_icon = node.control_icon,
             text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
             hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }

@@ -6,13 +6,13 @@ pkgrel=1
 pkgdesc='Desktop services and exact application launch'
 arch=('x86_64')
 url='https://github.com/LaurenceGuws/wayspot'
-license=('MIT')
+license=('MIT' 'ISC')
 depends=('dbus' 'glibc' 'wayland' 'freetype2' 'harfbuzz' 'libxkbcommon' 'sqlite' 'libcanberra' 'sound-theme-freedesktop')
 makedepends=('git' 'python')
 provides=('wayspot')
 conflicts=('wayspot')
 
-_wattle_commit='bdced4948bb94a0da38c853c9fb9ab3917bcc699'
+_wattle_commit='b56d479d8feac92eabab8d384e3d3fc6fd3f5442'
 _cli_mod_commit='aa465aa8f46e57d63370ed067b3a753a7a3994e0'
 _zig_version='0.17.0'
 
@@ -73,6 +73,8 @@ package() {
   install -Dm644 "$srcdir/cli-mod/LICENSE" "$pkgdir/usr/share/licenses/wayspot/cli-mod-LICENSE"
   install -Dm644 "$srcdir/cli-mod/LICENSES/unicode.txt" "$pkgdir/usr/share/licenses/wayspot/cli-mod-Unicode-LICENSE"
   install -Dm644 "$srcdir/wattle/LICENSE" "$pkgdir/usr/share/licenses/wayspot/Wattle-LICENSE"
+  install -Dm644 zig-out/share/licenses/wayspot/Lucide-LICENSE "$pkgdir/usr/share/licenses/wayspot/Lucide-LICENSE"
+  install -Dm644 zig-out/share/licenses/wayspot/Feather-LICENSE "$pkgdir/usr/share/licenses/wayspot/Feather-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-ui/assets/fonts/LICENSE" "$pkgdir/usr/share/licenses/wayspot/NotoSans-LICENSE"
   install -Dm644 "$srcdir/wattle/wattle-unicode/LICENSES/unicode.txt" "$pkgdir/usr/share/licenses/wayspot/Wattle-Unicode-LICENSE"
   for notice in "$srcdir/wattle/wattle-text/LICENSES/"*.txt; do

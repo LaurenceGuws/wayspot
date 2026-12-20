@@ -331,8 +331,11 @@ Importing a module does not start its service. Reads use resident snapshots
 and available-but-empty differs from unavailable. Views run on configure and
 watched data changes, not per paint.
 
-The Apps chip uses `radius = 14, corner_style = "continuous"`. Leave the
-field out for circular corners at the same radius.
+The canary's compact Apps and Clipboard buttons use
+`require("wattle.icon").new { name = "lucide_layout_grid", width = 18, height = 18 }`
+or `lucide_clipboard`. These are the two shipped Wattle Lucide masks; they
+inherit the surrounding text color unless given a color explicitly.
+They are separate from installed application and tray icons.
 
 ## Clipboard history
 

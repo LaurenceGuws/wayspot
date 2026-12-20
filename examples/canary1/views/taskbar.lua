@@ -12,6 +12,7 @@ local notifications = require("wayspot.notifications")
 local tray = require("wayspot.tray")
 local popup = require("wattle.popup")
 local image = require("wattle.image")
+local icon = require("wattle.icon")
 local tray_menu = require("views.tray_menu")
 local application_label = require("views.app_label")
 local theme = require("theme")
@@ -58,9 +59,9 @@ local function taskbar(output)
             local content_height = math.max(1, height - 1 - 2 * inset)
             local tray_icons = {}
             local items = tray.items()
-            local icon_width = 38
+            local icon_width, button_width = 38, 36
             local inner_width = width - 2 * padding
-            local limit = math.max(0, (inner_width - math.min(inner_width, 104)) // (icon_width + gap))
+            local limit = math.max(0, (inner_width - math.min(inner_width, 2 * button_width + gap)) // (icon_width + gap))
             for i = 1, math.min(limit, #(items or {})) do
                 local item = items[i]
                 local icon_height = math.min(22, content_height)
@@ -83,23 +84,18 @@ local function taskbar(output)
             end
 
             local focused = keyboard.focused() and not popup.visible()
-            if focused then
-                add(text.new {
-                    width = 168, style = style.shell_pill,
-                    fill = palette.shell_active, text = "Arrows · Enter · Esc",
-                })
-            else
-                add(button.new {
-                    width = 104, style = style.shell_pill,
-                    fill = surface.visible("apps") and palette.shell_active or palette.shell_action, text = "Apps",
-                    action = surface.toggle("apps", { gap = space.gap }),
-                })
-                add(button.new {
-                    width = 104, style = style.shell_pill,
-                    fill = surface.visible("clipboard") and palette.shell_active or palette.shell_action,
-                    text = "Clipboard", action = surface.toggle("clipboard", { gap = space.gap }),
-                })
+            local function launcher(surface_name, icon_name)
+                local side = math.min(18, content_height)
+                return button.new {
+                    width = button_width, style = style.shell_chip, color = palette.shell_text,
+                    fill = surface.visible(surface_name) and palette.shell_active or palette.shell_action,
+                    hover = 0x40516a,
+                    child = icon.new { name = icon_name, width = side, height = side },
+                    action = surface.toggle(surface_name, { gap = space.gap }),
+                }
             end
+            add(launcher("apps", "lucide_layout_grid"))
+            add(launcher("clipboard", "lucide_clipboard"))
 
             local workspace_list, workspace_status = workspaces.list()
             local workspace_room = left_width - used + (#children == 0 and gap or 0)
@@ -108,7 +104,7 @@ local function taskbar(output)
             if not focused then selected = nil end
             for i = 1, math.min(6, #(workspace_list or {})) do
                 local workspace = workspace_list[i]
-                if i * (36 + gap) <= workspace_room then
+                if i * (button_width + gap) <= workspace_room then
                     visible_workspaces[i] = workspace.id
                     if not initial or workspace.active then initial = workspace.id end
                     if workspace.id == selected then selected_present = true end
@@ -120,7 +116,7 @@ local function taskbar(output)
             for i, workspace_id in ipairs(visible_workspaces) do
                 local workspace = workspace_list[i]
                 add(button.new {
-                    width = 36, style = style.shell_chip, text = tostring(workspace_id),
+                    width = button_width, style = style.shell_chip, text = tostring(workspace_id),
                     fill = workspace_id == selected and palette.shell_accent
                         or workspace.active and 0xf0bd8b or workspace.occupied and 0x333d57 or 0x1e2639,
                     color = (workspace_id == selected or workspace.active) and 0x251a16 or palette.shell_text,

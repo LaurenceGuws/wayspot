@@ -2637,6 +2637,25 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
         const inner = if (node.padding != null and (node.image != null or node.len != 0 or field)) try child.child(content) else child;
         if (node.image) |handle| {
             const icon: ?Pixels = switch (handle) {
+                .control => |name| control: {
+                    const side = @min(content.width, content.height);
+                    const wanted: i32 = @intCast((@as(u64, side) * frame.scale + 60) / 120);
+                    var raster = Shell.control_icon_sizes[0];
+                    for (Shell.control_icon_sizes[1..]) |size| {
+                        if (@abs(@as(i32, size) - wanted) < @abs(@as(i32, raster) - wanted)) raster = size;
+                    }
+                    const pixels_ = try Shell.ControlIcons.view(name, raster);
+                    try inner.drawMask(pixels_, .{
+                        .destination = render.FractionalRect.fromRect(.{
+                            .x = @intCast((content.width - side) / 2),
+                            .y = @intCast((content.height - side) / 2),
+                            .width = side,
+                            .height = side,
+                        }),
+                        .filter = .linear,
+                    }, rgb(node.color));
+                    break :control null;
+                },
                 .tray => |id| tray_pixels: {
                     const snapshot = self.tray_snapshot orelse break :tray_pixels null;
                     const entry = snapshot.find(id) orelse break :tray_pixels null;
