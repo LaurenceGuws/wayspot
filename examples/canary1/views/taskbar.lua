@@ -15,7 +15,7 @@ local image = require("wattle.image")
 local tray_menu = require("views.tray_menu")
 local application_label = require("views.app_label")
 local theme = require("theme")
-local palette, space = theme.palette, theme.space
+local palette, space, style = theme.palette, theme.space, theme.styles
 
 local previous_key, next_key = "Left", "Right"
 
@@ -65,7 +65,7 @@ local function taskbar(output)
                 local menu_action = item.can_menu and tray.open_menu(item.id) or nil
                 local action = item.can_activate and tray.activate(item.id) or menu_action
                 tray_icons[#tray_icons + 1] = action and button.new {
-                    width = icon_width, fill = palette.shell_tile, hover = 0x40516a,
+                    width = icon_width, radius = 9, fill = palette.shell_tile, hover = 0x40516a,
                     child = icon, action = action, secondary = menu_action,
                 } or layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } }
             end
@@ -81,17 +81,17 @@ local function taskbar(output)
             local focused = keyboard.focused() and not popup.visible()
             if focused then
                 add(text.new {
-                    width = 168, color = palette.shell_text,
+                    width = 168, style = style.shell_pill,
                     fill = palette.shell_active, text = "Arrows · Enter · Esc",
                 })
             else
                 add(button.new {
-                    width = 104, color = palette.shell_text,
+                    width = 104, style = style.shell_pill,
                     fill = surface.visible("apps") and palette.shell_active or palette.shell_action, text = "Apps",
                     action = surface.toggle("apps", { gap = space.gap }),
                 })
                 add(button.new {
-                    width = 104, color = palette.shell_text,
+                    width = 104, style = style.shell_pill,
                     fill = surface.visible("clipboard") and palette.shell_active or palette.shell_action,
                     text = "Clipboard", action = surface.toggle("clipboard", { gap = space.gap }),
                 })
@@ -116,7 +116,7 @@ local function taskbar(output)
             for i, workspace_id in ipairs(visible_workspaces) do
                 local workspace = workspace_list[i]
                 add(button.new {
-                    width = 36, text = tostring(workspace_id),
+                    width = 36, style = style.shell_chip, text = tostring(workspace_id),
                     fill = workspace_id == selected and palette.shell_accent
                         or workspace.active and 0xf0bd8b or workspace.occupied and 0x333d57 or 0x1e2639,
                     color = (workspace_id == selected or workspace.active) and 0x251a16 or palette.shell_text,
@@ -124,12 +124,12 @@ local function taskbar(output)
                 })
             end
             if workspace_status == "unavailable" then
-                add(text.new { width = 164, text = "Snowman unavailable", fill = 0x333d57 })
+                add(text.new { width = 164, radius = 8, text = "Snowman unavailable", fill = 0x333d57 })
             end
 
             local count, notification_status = notifications.active_count()
             add(text.new {
-                width = 78, color = palette.shell_text,
+                width = 78, style = style.shell_chip, color = palette.shell_text,
                 text = notification_status == "unavailable" and "Alerts —" or "Alerts " .. count,
                 fill = 0x232d3f,
             })
@@ -139,7 +139,7 @@ local function taskbar(output)
                 local window = window_list[i]
                 local chip_width = 130
                 if not add(button.new {
-                    width = chip_width,
+                    width = chip_width, style = style.shell_chip,
                     fill = window.active and 0xadc7fa or palette.shell_tile,
                     child = application_label(window, window.title, chip_width, content_height,
                         window.active and 0x18233b or palette.shell_text),
