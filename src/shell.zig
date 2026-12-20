@@ -619,10 +619,15 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
     return layers;
 }
 
-fn notificationLine(storage: []u8, source: []const u8) []const u8 {
+// This is a display projection, never a launcher name or a wire identity.
+fn displayLabel(storage: []u8, source: []const u8) []const u8 {
     const prefix = utf8Prefix(source, storage.len);
     for (prefix, 0..) |byte, i| storage[i] = if (byte < 32 or byte == 127) ' ' else byte;
-    return std.mem.trim(u8, storage[0..prefix.len], " ");
+    return storage[0..prefix.len];
+}
+
+fn trimmedLabel(storage: []u8, source: []const u8) []const u8 {
+    return std.mem.trim(u8, displayLabel(storage, source), " ");
 }
 
 fn utf8Prefix(bytes: []const u8, cap: usize) []const u8 {
@@ -738,12 +743,12 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         try literal(&out, utf8Prefix(notice.body, 1024));
         var label: [text_capacity]u8 = undefined;
         try out.writeAll(",label=");
-        try literal(&out, notificationLine(&label, notice.summary));
+        try literal(&out, trimmedLabel(&label, notice.summary));
         try out.writeAll(",app=");
-        try literal(&out, notificationLine(label[0..80], notice.app_name));
+        try literal(&out, trimmedLabel(label[0..80], notice.app_name));
         if (state.notification_icon) |id| try out.print(",icon={d}", .{id});
         try out.writeAll(",body_label=");
-        try literal(&out, notificationLine(&label, notice.body));
+        try literal(&out, trimmedLabel(&label, notice.body));
         try out.writeByte('}');
     }
     if (state.clipboard) |clip| {
@@ -781,6 +786,16 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
             if (preview.text) |*text| {
                 try out.print(",clipboard_preview_truncated={},clipboard_preview_text=", .{text.truncated});
                 try literal(&out, text.slice());
+                try out.writeAll(",clipboard_preview_lines={");
+                var lines = std.mem.splitScalar(u8, text.slice(), '\n');
+                var label: [text_capacity]u8 = undefined;
+                while (lines.next()) |line| {
+                    try out.writeAll("{text=");
+                    try literal(&out, try Preview.displayLine(line, &label));
+                    if (line.len > label.len) try out.writeAll(",shortened=true");
+                    try out.writeAll("},");
+                }
+                try out.writeByte('}');
             }
         }
     }
@@ -801,10 +816,11 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
         }
     }
     if (state.tray) |data| {
+        var label: [text_capacity]u8 = undefined;
         try out.writeAll(",tray_items={");
         for (data.entries[0..data.count]) |*entry| {
             try out.print("{{id={d},can_activate={},can_menu={},title=", .{ entry.id, !entry.item_is_menu, entry.menuPath().len != 0 });
-            try literal(&out, entry.titleText());
+            try literal(&out, trimmedLabel(&label, entry.titleText()));
             if (entry.pixels != null) try out.print(",icon={d}", .{entry.id});
             try out.writeAll("},");
         }
@@ -812,11 +828,12 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
     }
     if (state.tray_feed) |feed| if (feed.menu()) |menu| {
         try out.print(",tray_menu={{item={d},generation={d},parent={d},depth={d},title=", .{ menu.item_id, menu.generation, menu.layout.parent, menu.depth });
-        try literal(&out, if (feed.snapshot.find(menu.item_id)) |entry| entry.titleText() else "");
+        var label: [text_capacity]u8 = undefined;
+        try literal(&out, if (feed.snapshot.find(menu.item_id)) |entry| trimmedLabel(&label, entry.titleText()) else "");
         try out.writeAll(",rows={");
         for (menu.layout.rows[0..menu.layout.count]) |*row| {
             try out.print("{{id={d},enabled={},separator={},submenu={},label=", .{ row.id, row.enabled, row.separator, row.submenu });
-            try literal(&out, row.text());
+            try literal(&out, displayLabel(&label, row.text()));
             if (row.checked) |checked| try out.print(",checked={}", .{checked});
             try out.writeAll("},");
         }
@@ -829,9 +846,10 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
             .{ workspace.id, workspace.id == data.workspace, workspace.occupied },
         );
         try out.writeAll("}, windows = {");
+        var label: [text_capacity]u8 = undefined;
         for (data.windows[0..data.window_count]) |window| {
             try out.print("{{id={d},active={},title=", .{ window.id, window.id == data.focused });
-            try literal(&out, window.text());
+            try literal(&out, displayLabel(&label, window.text()));
             if (state.catalogue) |catalogue| if (catalogue.windowApp(window.appId())) |app| {
                 try out.writeAll(",desktop_id=");
                 try literal(&out, app.id);
@@ -852,12 +870,13 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
 
 fn writeApps(out: *std.Io.Writer, apps: []const App, cache: ?*const AppIcons) !void {
     try out.writeByte('{');
+    var label: [96]u8 = undefined;
     for (apps[0..@min(apps.len, Applications.SearchResults.capacity)]) |app| {
         if (app.id.len == 0 or app.id.len > Applications.id_capacity) continue;
         try out.writeAll("{id=");
         try literal(out, app.id);
         try out.writeAll(",name=");
-        try literal(out, utf8Prefix(app.name, 96));
+        try literal(out, displayLabel(&label, app.name));
         try writeAppIcon(out, app.icon, cache);
         try out.writeAll("},");
     }

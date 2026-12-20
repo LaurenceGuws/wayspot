@@ -1250,7 +1250,8 @@ test "Lua tray rows and Back keep private targets across paint and keys" {
         .snapshot = .{ .item_id = 42, .generation = 8, .layout = .{ .count = 3 } },
     };
     const snapshot = &feed.open_menu.?.snapshot.?;
-    snapshot.layout.rows[0] = .{ .id = 11, .submenu = true };
+    snapshot.layout.rows[0] = .{ .id = 11, .submenu = true, .length = 7 };
+    @memcpy(snapshot.layout.rows[0].label[0..7], "One\nTwo");
     snapshot.layout.rows[1] = .{ .id = 15, .enabled = false };
     snapshot.layout.rows[2] = .{ .id = 19, .separator = true };
     const layer = config.layer.?;
@@ -1260,6 +1261,7 @@ test "Lua tray rows and Back keep private targets across paint and keys" {
     try t.expectEqual(42, child.item);
     try t.expectEqual(8, child.generation);
     try t.expectEqual(11, child.direction.child);
+    try t.expectEqualStrings("One\nTwo", snapshot.layout.rows[0].text());
     try t.expectEqual(root.nodes[0].action.?, (try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })).activate);
     const same_menu = try Shell.render(&vm, layer, state);
     try t.expectEqual(root.nodes[0].action.?, same_menu.nodes[0].action.?);
@@ -1376,9 +1378,11 @@ test "active notification and application reads copy data, not authority" {
     notice.received_at = 42;
     state.active_notification = &notice;
     state.notification_count = 1;
-    state.apps = &.{.{ .id = "test.desktop", .name = "Test app" }};
+    state.apps = &.{.{ .id = "test.desktop", .name = "Test\napp\x7f" }};
     const frame = try Shell.render(&vm, spec, state);
     try t.expectEqualStrings("First Title", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectEqualStrings("Test app ", frame.nodes[1].bytes[0..frame.nodes[1].len]);
+    try t.expectEqualStrings("Test\napp\x7f", state.apps.?[0].name);
     try t.expectEqual(12, frame.nodes[0].action.?.notification_dismiss);
     try t.expectEqualStrings("test.desktop", frame.nodes[1].action.?.app_launch.text());
 }
@@ -1514,8 +1518,9 @@ test "clipboard excerpts are available before the exact selected preview arrives
         \\local text = require("wattle.text")
         \\return { layer = { view = function()
         \\    local copies = clipboard.list()
-        \\    local value, status = clipboard.preview(copies[2])
-        \\    return text.new { text = copies[2].excerpt .. ": " .. (value or status) }
+        \\    local value, status, lines = clipboard.preview(copies[2])
+        \\    if value then assert(value == "selected\nÅ" and #lines == 2 and lines[2].text == "Å") end
+        \\    return text.new { text = copies[2].excerpt .. ": " .. (lines and lines[1].text or status) }
         \\end } }
     );
     var entries = [_]List.Entry{
@@ -1535,7 +1540,7 @@ test "clipboard excerpts are available before the exact selected preview arrives
     const pending = try Shell.render(&vm, config.layer.?, state);
     try t.expectEqual(@as(?u64, 10), pending.clipboard_preview);
     try t.expectEqualStrings("quoted \"text\": pending", pending.nodes[0].bytes[0..pending.nodes[0].len]);
-    result = .{ .handle = 10, .text = try Preview.decode("\x02\x00selected") };
+    result = .{ .handle = 10, .text = try Preview.decode("\x02\x00selected\nÅ") };
     const shown = try Shell.render(&vm, config.layer.?, state);
     try t.expectEqualStrings("quoted \"text\": selected", shown.nodes[0].bytes[0..shown.nodes[0].len]);
 }

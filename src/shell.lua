@@ -146,7 +146,7 @@ local modules = {
                 return source, "image"
             end
             if extent.clipboard_preview_text == nil then return nil, "unavailable" end
-            return extent.clipboard_preview_text, extent.clipboard_preview_truncated and "truncated" or "ready"
+            return extent.clipboard_preview_text, extent.clipboard_preview_truncated and "truncated" or "ready", extent.clipboard_preview_lines
         end,
         draft = function()
             assert(extent and extent.transient, "clipboard.draft() requires an open transient surface")

@@ -14,6 +14,8 @@ local popup = require("wattle.popup")
 local image = require("wattle.image")
 local tray_menu = require("views.tray_menu")
 local application_label = require("views.app_label")
+local theme = require("theme")
+local palette, space, style = theme.palette, theme.space, theme.styles
 
 local previous_key, next_key = "Left", "Right"
 
@@ -45,8 +47,8 @@ local function taskbar(output)
         end,
         view = function()
             local width, height = layer.size()
-            local gap, padding = 6, 8
-            if width <= 2 * padding or height < 2 then return text.new { fill = 0x121623 } end
+            local gap, padding = 6, space.compact_inset
+            if width <= 2 * padding or height < 2 then return text.new { fill = palette.shell_surface } end
             local children, used = {}, 0
             local inset = math.min(8, math.max(0, (height - 23) // 2))
             local content_height = math.max(1, height - 1 - 2 * inset)
@@ -63,9 +65,9 @@ local function taskbar(output)
                 local menu_action = item.can_menu and tray.open_menu(item.id) or nil
                 local action = item.can_activate and tray.activate(item.id) or menu_action
                 tray_icons[#tray_icons + 1] = action and button.new {
-                    width = icon_width, radius = 9, fill = 0x252d40, hover = 0x40516a,
+                    width = icon_width, radius = 9, fill = palette.shell_tile, hover = 0x40516a,
                     child = icon, action = action, secondary = menu_action,
-                } or layout.row { width = icon_width, fill = 0x252d40, children = { icon } }
+                } or layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } }
             end
             local left_width = inner_width - #tray_icons * (icon_width + gap)
             local function add(node)
@@ -79,19 +81,19 @@ local function taskbar(output)
             local focused = keyboard.focused() and not popup.visible()
             if focused then
                 add(text.new {
-                    width = 168, radius = 14, corner_style = "continuous",
-                    fill = 0x31537a, color = 0xd3deff, text = "Arrows · Enter · Esc",
+                    width = 168, style = style.shell_pill,
+                    fill = palette.shell_active, text = "Arrows · Enter · Esc",
                 })
             else
                 add(button.new {
-                    width = 104, radius = 14, corner_style = "continuous",
-                    fill = surface.visible("apps") and 0x31537a or 0x273151, color = 0xd3deff, text = "Apps",
-                    action = surface.toggle("apps", { gap = 8 }),
+                    width = 104, style = style.shell_pill,
+                    fill = surface.visible("apps") and palette.shell_active or palette.shell_action, text = "Apps",
+                    action = surface.toggle("apps", { gap = space.gap }),
                 })
                 add(button.new {
-                    width = 104, radius = 14, corner_style = "continuous",
-                    fill = surface.visible("clipboard") and 0x31537a or 0x273151,
-                    color = 0xd3deff, text = "Clipboard", action = surface.toggle("clipboard", { gap = 8 }),
+                    width = 104, style = style.shell_pill,
+                    fill = surface.visible("clipboard") and palette.shell_active or palette.shell_action,
+                    text = "Clipboard", action = surface.toggle("clipboard", { gap = space.gap }),
                 })
             end
 
@@ -114,10 +116,10 @@ local function taskbar(output)
             for i, workspace_id in ipairs(visible_workspaces) do
                 local workspace = workspace_list[i]
                 add(button.new {
-                    width = 36, radius = 8, text = tostring(workspace_id),
-                    fill = workspace_id == selected and 0x81e5c4
+                    width = 36, style = style.shell_chip, text = tostring(workspace_id),
+                    fill = workspace_id == selected and palette.shell_accent
                         or workspace.active and 0xf0bd8b or workspace.occupied and 0x333d57 or 0x1e2639,
-                    color = (workspace_id == selected or workspace.active) and 0x251a16 or 0xd3deff,
+                    color = (workspace_id == selected or workspace.active) and 0x251a16 or palette.shell_text,
                     action = focus.workspace(workspace_id),
                 })
             end
@@ -127,7 +129,7 @@ local function taskbar(output)
 
             local count, notification_status = notifications.active_count()
             add(text.new {
-                width = 78, radius = 8, color = 0xd3deff,
+                width = 78, style = style.shell_chip, color = palette.shell_text,
                 text = notification_status == "unavailable" and "Alerts —" or "Alerts " .. count,
                 fill = 0x232d3f,
             })
@@ -137,10 +139,10 @@ local function taskbar(output)
                 local window = window_list[i]
                 local chip_width = 130
                 if not add(button.new {
-                    width = chip_width, radius = 8,
-                    fill = window.active and 0xadc7fa or 0x252d40,
+                    width = chip_width, style = style.shell_chip,
+                    fill = window.active and 0xadc7fa or palette.shell_tile,
                     child = application_label(window, window.title, chip_width, content_height,
-                        window.active and 0x18233b or 0xd3deff),
+                        window.active and 0x18233b or palette.shell_text),
                     action = focus.window(window.id),
                 }) then break end
             end
@@ -153,7 +155,7 @@ local function taskbar(output)
             if inset > 0 then content[1] = layout.row { height = inset, children = {} } end
             content[#content + 1] = layout.row { height = content_height, gap = gap, children = groups }
             return layout.column {
-                fill = 0x121623,
+                fill = palette.shell_surface,
                 children = {
                     text.new { height = 1, fill = 0x35415d },
                     layout.row {

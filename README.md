@@ -168,7 +168,7 @@ arrows, Home/End, or Ctrl+Home/End to navigate; Tab and Enter edit the
 text. Click a shaped row to place the caret. **Ctrl+A** highlights the whole
 draft; Delete or Backspace clears the selection, and typing replaces it.
 Existing tabs and line endings remain intact unless selected and replaced. Image, binary-control
-and oversized entries aren’t editable. Search and image previews are not enabled.
+and oversized entries aren’t editable. Search and PNG previews are available in the canary.
 
 ## Notification banners
 
@@ -278,10 +278,10 @@ The bar uses three resident modules:
 
 - `wayspot.notifications.active()` returns the current notification, with its
   generation, receive time in Unix seconds, summary (up to 512 bytes), body
-  (up to 1024 bytes), and a short single-line label. The chip dismisses the
-  displayed generation through `dismiss(generation)`; a replacement is not
-  dismissed by a stale click. `active_count()` remains a 0-or-1 presence read,
-  not an unread or history count.
+  (up to 1024 bytes), and safe single-line display labels. The independent Lua
+  banner dismisses the painted notification through `dismiss(generation)`; a
+  stale click cannot dismiss a replacement. The taskbar only shows
+  `active_count()`, a 0-or-1 presence read, not an unread or history count.
 - `wayspot.tray.items()` returns live registrations with icon handles. Supplied
   pixmaps win; a named icon can resolve to a PNG in the XDG hicolor theme or
   fallback locations. Missing icons still get a dot. Click an icon to activate

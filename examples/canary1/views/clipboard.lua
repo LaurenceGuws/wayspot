@@ -26,13 +26,6 @@ local function metadata(entry)
     return string.format("%s%s  ·  %s", entry.pinned and "Pinned  ·  " or "", size, age(entry.age))
 end
 
-local function shorten(line, limit)
-    if #line <= limit then return line end
-    local cut = limit + 1
-    while cut > 1 and string.byte(line, cut) & 0xc0 == 0x80 do cut = cut - 1 end
-    return string.sub(line, 1, cut - 1) .. "…"
-end
-
 local function history_row(entry, selected, interactive)
     local caption = entry.excerpt
     if entry.image then
@@ -139,8 +132,8 @@ local function draft_pane(width, height, status)
 end
 
 local function preview_pane(entry, height)
-    local content, status
-    if entry then content, status = clipboard.preview(entry) end
+    local content, status, preview_lines
+    if entry then content, status, preview_lines = clipboard.preview(entry) end
     local heading = text.new {
         height = title_height, style = style.pane_heading, text = "Preview",
     }
@@ -164,19 +157,19 @@ local function preview_pane(entry, height)
     else
         local limit = math.min(12, math.max(0, (body_height - 2 * space.inset - footer_height) // line_height))
         local lines, clipped = 0, status == "truncated"
-        for line in string.gmatch(content .. "\n", "([^\n]*)\n") do
+        for _, line in ipairs(preview_lines) do
             if lines == limit then
                 clipped = true
                 break
             end
             lines = lines + 1
-            clipped = clipped or #line > 120
+            clipped = clipped or line.shortened
             local columns = {
                 text.new { width = 28, style = style.gutter, text = tostring(lines) },
             }
-            if line ~= "" then
+            if line.text ~= "" then
                 columns[2] = text.new {
-                    style = style.code_line, text = shorten(line, 120),
+                    style = style.code_line, text = line.text, overflow = "ellipsis",
                 }
             end
             body[#body + 1] = layout.row { height = line_height, gap = space.gap, children = columns }

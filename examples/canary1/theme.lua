@@ -5,8 +5,13 @@ local palette = {
     hover = 0x415d85, button = 0x223248, warning = 0x402b39, warning_hover = 0x573748,
     heading = 0xdce7fa, text = 0xe0eaf6, subheading = 0xcbdaec,
     muted = 0xa6b8ce, hint = 0xa1b0c3, gutter = 0x6b7e96, warning_text = 0xf2c4ce,
+    shell_surface = 0x121623, shell_text = 0xd3deff, shell_tile = 0x252d40,
+    shell_accent = 0x81e5c4, shell_active = 0x31537a, shell_action = 0x273151,
 }
-local space = { inset = 12, pane_gap = 12, gap = 8, rows = 4, horizontal = { left = 10, right = 10 } }
+local space = {
+    inset = 12, pane_gap = 12, gap = 8, rows = 4, compact_inset = 8,
+    horizontal = { left = 10, right = 10 }, compact_horizontal = { left = 8, right = 8 },
+}
 
 return {
     palette = palette,
@@ -15,6 +20,9 @@ return {
     -- With no override, the packaged no-ligature face keeps this example portable.
     monospace_font = nil,
     styles = {
+        shell_chip = { radius = 8 },
+        shell_pill = { radius = 14, corner_style = "continuous", color = palette.shell_text },
+        menu_caption = { text_align = "left", overflow = "ellipsis", padding = space.compact_horizontal },
         surface = { fill = palette.surface, padding = space.inset },
         title = { padding = space.horizontal, text_align = "left", radius = 7, fill = palette.title, color = palette.heading },
         pane = { fill = palette.pane, radius = 9 },

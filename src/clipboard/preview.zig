@@ -1,6 +1,7 @@
 //! A bounded, read-only prefix for one exact retained text entry.
 const std = @import("std");
 const sql = @import("sqlite");
+const grapheme = @import("wattle_unicode");
 const History = @import("history.zig");
 
 /// A distinct request from restore; it never changes the Wayland selection.
@@ -101,6 +102,31 @@ pub fn sanitize(input: []const u8, output: []u8, clipped: bool) usize {
         written += width;
     }
     return written;
+}
+
+/// Fit one sanitized line into a view's byte storage without losing part of
+/// a grapheme. The painter separately decides how many pixels actually fit.
+pub fn displayLine(line: []const u8, storage: []u8) ![]const u8 {
+    if (line.len <= storage.len) return line;
+    const suffix = "…";
+    if (storage.len < suffix.len) return error.ClipboardPreviewInvalid;
+    var clusters = try grapheme.Iterator.init(line);
+    var end: usize = 0;
+    while (clusters.next()) |cluster| {
+        if (cluster.end > storage.len - suffix.len) break;
+        end = cluster.end;
+    }
+    @memcpy(storage[0..end], line[0..end]);
+    @memcpy(storage[end..][0..suffix.len], suffix);
+    return storage[0 .. end + suffix.len];
+}
+
+test "preview line transport never cuts through a combining cluster" {
+    const t = std.testing;
+    const line = "abcd" ++ "e\u{301}" ++ "wxyz";
+    var storage: [9]u8 = undefined;
+    try t.expectEqualStrings("abcd…", try displayLine(line, &storage));
+    try t.expectEqualStrings("é", try displayLine("é", &storage));
 }
 
 /// Validate one bounded preview receipt before admitting it to the view.

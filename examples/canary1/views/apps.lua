@@ -7,6 +7,8 @@ local layout = require("wattle.layout")
 local text = require("wattle.text")
 local scroll_thumb = require("views.scroll_thumb")
 local application_label = require("views.app_label")
+local theme = require("theme")
+local palette, space, style = theme.palette, theme.space, theme.styles
 
 return function()
     local previous_query, app_index, visible_apps = "", 1, {}
@@ -64,13 +66,13 @@ return function()
             local width, height = layer.size()
             local inset, gap, row_height = 10, 5, 35
             visible_apps, slots, total = {}, 0, 0
-            if width <= 2 * inset or height <= 2 * inset + 44 then return text.new { fill = 0x121623 } end
+            if width <= 2 * inset or height <= 2 * inset + 44 then return text.new { fill = palette.shell_surface } end
             local content_width = width - 2 * inset
             local rows = {
                 layout.row { height = inset - gap, children = {} },
                 field.new {
-                    width = content_width, height = 40, radius = 10, fill = 0x31537a,
-                    placeholder = "Search apps · Esc closes", padding = { left = 10, right = 10 },
+                    width = content_width, height = 40, radius = 10, fill = palette.shell_active,
+                    placeholder = "Search apps · Esc closes", padding = space.horizontal,
                     color = 0xf4eeff, selection_fill = 0x567bb1,
                 },
             }
@@ -89,7 +91,7 @@ return function()
                         local results, status, page = apps.search(query, requested, slots)
                         if not results or page.total == 0 then
                             if status == "pending" then return {} end
-                            return { text.new { height = row_height, text = results and "No matching apps" or "Apps unavailable", color = 0xd3deff } }
+                            return { text.new { height = row_height, text = results and "No matching apps" or "Apps unavailable", color = palette.shell_text } }
                         end
                         visible_apps, window_first, total = results, page.first, page.total
                         local start, count = layout.row_range(total, slots, requested)
@@ -99,10 +101,10 @@ return function()
                         for i = first, first + count - 1 do
                             local app = assert(results[i - window_first + 1], "app window does not cover visible rows")
                             children[#children + 1] = button.new {
-                                width = content_width, height = row_height, radius = 8,
-                                fill = i == app_index and 0x81e5c4 or 0x252d40,
-                                child = application_label(app, string.gsub(app.name, "%c", " "), content_width,
-                                    row_height, i == app_index and 0x182b29 or 0xd3deff),
+                                width = content_width, height = row_height, style = style.shell_chip,
+                                fill = i == app_index and palette.shell_accent or palette.shell_tile,
+                                child = application_label(app, app.name, content_width,
+                                    row_height, i == app_index and 0x182b29 or palette.shell_text),
                                 action = apps.launch(app.id),
                             }
                         end
@@ -112,7 +114,7 @@ return function()
                 rows[#rows + 1] = scroll_thumb(list, content_width, list_height, total, slots, first)
             end
             return layout.row {
-                fill = 0x121623,
+                fill = palette.shell_surface,
                 children = {
                     layout.row { width = inset, children = {} },
                     layout.column { width = content_width, gap = gap, children = rows },
