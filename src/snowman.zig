@@ -20,6 +20,59 @@ pub const Target = struct {
 
 const Rect = desktop.Rect;
 
+const Plan = struct {
+    width: u32,
+    height: u32,
+    retained: bool,
+    tiles: [3]Rect,
+};
+
+/// Draw only complete small plans. A hidden workspace has no current output;
+/// its own last-reported window bounds are the only reference frame.
+fn workspacePlan(data: desktop.Snapshot, workspace: desktop.Workspace) ?Plan {
+    var tiles: [3]Rect = @splat(.{ .x = 0, .y = 0, .width = 0, .height = 0 });
+    const count = workspace.mapped_window_count;
+    if (count == 0 or count > tiles.len) return null;
+
+    var used: usize = 0;
+    for (data.windows) |window| {
+        if (!window.mapped or window.workspace_id != workspace.id) continue;
+        if (window.id == 0 or used == count or window.output_id != workspace.presented_output_id) return null;
+        if (window.scene) |scene| if (scene.layout_shown == false) return null;
+        const rect = window.geometry orelse return null;
+        if (rect.width == 0 or rect.height == 0) return null;
+        tiles[used] = rect;
+        used += 1;
+    }
+    if (used != count) return null;
+
+    const retained = workspace.presented_output_id == null;
+    const area = if (workspace.presented_output_id) |id| for (data.outputs) |output| {
+        if (output.id == id) break output.work_area;
+    } else return null else tiles[0];
+    var left: i64 = area.x;
+    var top: i64 = area.y;
+    var right: i64 = left + area.width;
+    var bottom: i64 = top + area.height;
+    if (retained) for (tiles[1..count]) |rect| {
+        left = @min(left, rect.x);
+        top = @min(top, rect.y);
+        right = @max(right, @as(i64, rect.x) + rect.width);
+        bottom = @max(bottom, @as(i64, rect.y) + rect.height);
+    };
+
+    const width = std.math.cast(u32, right - left) orelse return null;
+    const height = std.math.cast(u32, bottom - top) orelse return null;
+    for (tiles[0..count]) |*rect| {
+        const x = @as(i64, rect.x) - left;
+        const y = @as(i64, rect.y) - top;
+        if (x < 0 or y < 0 or x + rect.width > width or y + rect.height > height) return null;
+        rect.x = std.math.cast(i32, x) orelse return null;
+        rect.y = std.math.cast(i32, y) orelse return null;
+    }
+    return .{ .width = width, .height = height, .retained = retained, .tiles = tiles };
+}
+
 /// One bounded projection of the current output's desktop state.
 pub const Snapshot = struct {
     incarnation: [32]u8 = undefined,
@@ -34,10 +87,7 @@ pub const Snapshot = struct {
         id: u64,
         occupied: bool,
         window_count: usize = 0,
-        origin: ?Rect = null,
-        regions: [3]Rect = undefined,
-        region_count: usize = 0,
-        output_id: ?u64 = null,
+        plan: ?Plan = null,
     };
     const Caption = struct {
         id: u64,
@@ -175,43 +225,16 @@ pub const Report = struct {
             if (item.owner != null or item.id == 0) continue;
             if (output_id != null and item.presented_output_id == output_id) result.workspace = item.id;
             if (result.workspace_count == max_records) continue;
-            const work_area: ?Rect = if (item.presented_output_id) |presented| for (report.data.outputs) |entry| {
-                if (entry.id == presented) break entry.work_area;
-            } else null else null;
             result.workspaces[result.workspace_count] = .{
                 .id = item.id,
                 .occupied = item.mapped_window_count != 0,
                 .window_count = item.mapped_window_count,
-                .origin = work_area,
-                .output_id = item.presented_output_id,
+                .plan = workspacePlan(report.data, item),
             };
             result.workspace_count += 1;
         }
         for (report.data.windows) |item| {
             if (!item.mapped or item.id == 0) continue;
-            // Never reconstruct an unpresented workspace from stale window positions.
-            if (item.output_id != null and item.geometry != null and
-                (item.scene == null or item.scene.?.layout_shown != false))
-            {
-                for (result.workspaces[0..result.workspace_count]) |*workspace| {
-                    if (workspace.id != item.workspace_id or workspace.output_id != item.output_id) continue;
-                    const area = workspace.origin orelse break;
-                    if (workspace.window_count > workspace.regions.len or workspace.region_count >= workspace.window_count) break;
-                    const rect = item.geometry.?;
-                    const x = @as(i64, rect.x) - area.x;
-                    const y = @as(i64, rect.y) - area.y;
-                    if (x < 0 or y < 0 or x > std.math.maxInt(i32) or y > std.math.maxInt(i32) or rect.width == 0 or rect.height == 0 or
-                        x + rect.width > area.width or y + rect.height > area.height) break;
-                    workspace.regions[workspace.region_count] = .{
-                        .x = @intCast(x),
-                        .y = @intCast(y),
-                        .width = rect.width,
-                        .height = rect.height,
-                    };
-                    workspace.region_count += 1;
-                    break;
-                }
-            }
             if (result.workspace != item.workspace_id or result.window_count == max_records) continue;
             var record: Snapshot.Caption = .{ .id = item.id };
             if (item.app_id.len <= record.app_id.len and std.unicode.utf8ValidateSlice(item.app_id) and
@@ -259,7 +282,7 @@ test "desktop task projection uses exact output and human-owned workspaces" {
     try std.testing.expectEqualStrings("Editor", snapshot.windows[0].text());
 }
 
-test "floor plans project only current output geometry and preserve exact dense counts" {
+test "workspace plans use live work areas or the union of last-reported rectangles" {
     const bytes =
         \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","serial":1,"data":{
         \\"incarnation_id":"0123456789abcdef0123456789abcdef","windows_mapped_filter":true,
@@ -267,16 +290,34 @@ test "floor plans project only current output geometry and preserve exact dense 
         \\"outputs":[{"id":4,"work_area":{"x":-800,"y":16,"width":800,"height":500}}],
         \\"workspaces":[{"id":1,"owner":null,"mapped_window_count":2,"presented_output_id":4},
         \\{"id":9,"owner":null,"mapped_window_count":1,"presented_output_id":null},
-        \\{"id":10,"owner":null,"mapped_window_count":20,"presented_output_id":5}],
+        \\{"id":10,"owner":null,"mapped_window_count":20,"presented_output_id":5},
+        \\{"id":11,"owner":null,"mapped_window_count":2,"presented_output_id":null},
+        \\{"id":12,"owner":null,"mapped_window_count":2,"presented_output_id":null},
+        \\{"id":13,"owner":null,"mapped_window_count":1,"presented_output_id":4}],
         \\"windows":[{"id":1,"workspace_id":1,"mapped":true,"title":"One","app_id":"a","output_id":4,"geometry":{"x":-800,"y":16,"width":400,"height":500}},
         \\{"id":2,"workspace_id":1,"mapped":true,"title":"Two","app_id":"b","output_id":4,"geometry":{"x":-400,"y":16,"width":400,"height":500}},
-        \\{"id":3,"workspace_id":9,"mapped":true,"title":"Hidden","app_id":"c","output_id":4,"geometry":{"x":-800,"y":16,"width":800,"height":500}}]}}
+        \\{"id":3,"workspace_id":9,"mapped":true,"title":"Hidden","app_id":"c","output_id":4,"geometry":{"x":-800,"y":16,"width":800,"height":500}},
+        \\{"id":4,"workspace_id":11,"mapped":true,"title":"Offscreen left","app_id":"a","output_id":null,"geometry":{"x":4300,"y":-500,"width":960,"height":1018}},
+        \\{"id":5,"workspace_id":11,"mapped":true,"title":"Offscreen right","app_id":"b","output_id":null,"geometry":{"x":5260,"y":-500,"width":960,"height":1018}},
+        \\{"id":6,"workspace_id":12,"mapped":true,"title":"Incomplete","app_id":"a","output_id":null,"geometry":{"x":0,"y":0,"width":960,"height":1018}},
+        \\{"id":7,"workspace_id":13,"mapped":true,"title":"Outside work area","app_id":"a","output_id":4,"geometry":{"x":0,"y":16,"width":100,"height":500}}]}}
     ;
     const snapshot = try parse(std.testing.allocator, bytes ++ "\n", "right");
-    try std.testing.expectEqual(@as(usize, 2), snapshot.workspaces[0].region_count);
-    try std.testing.expectEqual(Rect{ .x = 400, .y = 0, .width = 400, .height = 500 }, snapshot.workspaces[0].regions[1]);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.workspaces[1].region_count);
+    const live = snapshot.workspaces[0].plan.?;
+    try std.testing.expect(!live.retained);
+    try std.testing.expectEqual(@as(u32, 800), live.width);
+    try std.testing.expectEqual(Rect{ .x = 400, .y = 0, .width = 400, .height = 500 }, live.tiles[1]);
+    try std.testing.expectEqual(@as(?Plan, null), snapshot.workspaces[1].plan);
     try std.testing.expectEqual(@as(usize, 20), snapshot.workspaces[2].window_count);
+    try std.testing.expectEqual(@as(?Plan, null), snapshot.workspaces[2].plan);
+    const retained = snapshot.workspaces[3].plan.?;
+    try std.testing.expect(retained.retained);
+    try std.testing.expectEqual(@as(u32, 1920), retained.width);
+    try std.testing.expectEqual(@as(u32, 1018), retained.height);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 960, .height = 1018 }, retained.tiles[0]);
+    try std.testing.expectEqual(Rect{ .x = 960, .y = 0, .width = 960, .height = 1018 }, retained.tiles[1]);
+    try std.testing.expectEqual(@as(?Plan, null), snapshot.workspaces[4].plan);
+    try std.testing.expectEqual(@as(?Plan, null), snapshot.workspaces[5].plan);
 }
 
 test "focus receipts must match the exact request operation" {

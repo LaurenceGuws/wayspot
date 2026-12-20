@@ -862,14 +862,14 @@ pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
             try out.print("{{id={d},active={},occupied={},window_count={d}", .{
                 workspace.id, workspace.id == data.workspace, workspace.occupied, workspace.window_count,
             });
-            if (workspace.origin) |area| if (workspace.region_count != 0 and workspace.region_count == workspace.window_count) {
-                try out.print(",plan={{width={d},height={d},tiles={{", .{ area.width, area.height });
-                for (workspace.regions[0..workspace.region_count]) |rect| try out.print(
+            if (workspace.plan) |preview| {
+                try out.print(",plan={{width={d},height={d},retained={},tiles={{", .{ preview.width, preview.height, preview.retained });
+                for (preview.tiles[0..workspace.window_count]) |rect| try out.print(
                     "{{x={d},y={d},width={d},height={d}}},",
                     .{ rect.x, rect.y, rect.width, rect.height },
                 );
                 try out.writeAll("}}");
-            };
+            }
             try out.writeAll("},");
         }
         try out.writeAll("}, windows = {");
