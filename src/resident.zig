@@ -308,6 +308,7 @@ const Reload = struct {
     layer: ?*LayerSurface = null,
     deadline: u64,
     cli: bool,
+    reuse_layers: bool = false,
 
     fn start(init: std.process.Init, path: []const u8, startup: Config, active: ?*LayerSurface, cli: bool) !*Reload {
         if (!std.mem.endsWith(u8, path, ".lua")) return error.ReloadRequiresLua;
@@ -322,6 +323,10 @@ const Reload = struct {
         if (!sameServices(startup, config)) return error.ReloadServiceChangeRequiresRestart;
         const plan = layerPlan(config);
         if (plan != null or config.surfaces.len != 0 or (config.notifications and config.notification_banner != null)) {
+            if (active) |current| {
+                self.reuse_layers = try current.reloadViews(self.arena.allocator(), &self.vm, plan, config.surfaces, config.notification_banner);
+                if (self.reuse_layers) return self;
+            }
             const candidate = try LayerSurface.open(init, self.arena.allocator(), &self.vm, plan, config.surfaces, config.notification_banner, now(init.io));
             candidate.staging = true;
             self.layer = candidate;
@@ -599,6 +604,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         }
         if (candidate) |pending| {
             const ready: bool = stage: {
+                if (pending.reuse_layers) break :stage true;
                 if (layer) |panel| if (!panel.canReload()) {
                     reportReload(&control, pending.cli, error.ReloadShellBusy, &reload_error);
                     break :stage false;
@@ -634,9 +640,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     panel.clipboard_endpoint = clipboard_endpoint;
                     if (clipboard_endpoint != null) panel.clipboard_images = &clipboard.images;
                 }
-                if (layer) |old| old.close();
-                layer = pending.layer;
-                pending.layer = null;
+                if (!pending.reuse_layers) {
+                    if (layer) |old| old.close();
+                    layer = pending.layer;
+                    pending.layer = null;
+                }
                 if (active_profile) |old| {
                     old.deinit(init.gpa);
                 } else if (startup_vm_live) {

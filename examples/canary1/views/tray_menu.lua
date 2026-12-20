@@ -69,7 +69,7 @@ return function(bar_gap)
             if not menu then
                 heading = text.new { height = header, text = "Loading menu…", style = style.menu_caption }
             elseif menu.back then
-                heading = button.new { height = header, style = style.rounded, radius = 5, fill = 0x263651,
+                heading = button.new { height = header, radius = 5, fill = 0x263651,
                     text = "‹ Back", style = style.menu_caption,
                     action = menu.back,
                 }
@@ -101,10 +101,11 @@ return function(bar_gap)
                                 local label = prefix .. row.label .. (row.submenu and "  ›" or "")
                                 local invoke = row.action
                                 local box = {
-                                    height = row_height, text = label, style = style.menu_caption,
-                                    style = style.rounded, radius = 5, fill = i == selected and palette.selected or 0x1b263a,
-                                    color = row.enabled and palette.text or 0x8b98ac,
-                                    hover = invoke and palette.hover or nil, action = invoke,
+                                    height = row_height, text = label, style = style.rounded, radius = 5,
+                                    fill = i == selected and palette.selected or 0x1b263a,
+                                    color = not row.enabled and 0x8b98ac or (i == selected and palette.shell_accent or palette.text),
+                                    hover = invoke and (i == selected and 0x3b587e or 0x29374e) or nil,
+                                    expanded_fill = row.submenu and 0x2a4553 or nil, action = invoke,
                                 }
                                 visible[#visible + 1] = invoke and button.new(box) or text.new(box)
                             end

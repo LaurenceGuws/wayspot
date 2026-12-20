@@ -164,6 +164,7 @@ const Panel = struct {
     apps_requested_offset: usize = 0,
     tray_feed: ?*const TrayFeed = null,
     tray_level: i32 = 0,
+    open_submenu: ?i32 = null,
     tray_placement: ?Window.PopupPlacement = null,
     tray_rows: ?usize = null,
     popup_gutter: ?PopupGutter = null,
@@ -208,14 +209,18 @@ const Panel = struct {
     pointer: ?[2]f64 = null,
 
     fn refresh(panel: *Panel, vm: *Shell.Runtime) void {
-        const outer = panel.extent orelse return;
+        if (panel.compose(vm)) panel.surface.invalidate();
+    }
+
+    fn compose(panel: *Panel, vm: *Shell.Runtime) bool {
+        const outer = panel.extent orelse return false;
         const body = if (panel.popup_gutter) |gutter| gutter.content(outer) else render.Rect{
             .x = 0,
             .y = 0,
             .width = outer.width,
             .height = outer.height,
         };
-        if (body.width == 0 or body.height == 0) return;
+        if (body.width == 0 or body.height == 0) return false;
         const extent: Window.Extent = .{ .width = body.width, .height = body.height };
         const snapshot = if (panel.snapshot) |*value| value else null;
         for (0..2) |_| {
@@ -263,16 +268,16 @@ const Panel = struct {
                 } else null,
             }) catch |err| {
                 std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
-                return;
+                return false;
             };
             if (panel.catalogue) |catalogue| if (frame.apps_query) |query| {
                 const changed = !same(panel.apps_query.text(), query.text());
                 if (changed) panel.apps_ranking = catalogue.rank(query.text()) catch |err| {
                     std.log.warn("application search rejected: {t}", .{err});
-                    return;
+                    return false;
                 };
                 if (changed or (frame.apps_offset != null and panel.apps_requested_offset != frame.apps_offset.?)) {
-                    if (panel.apps_ranking == null) panel.apps_ranking = catalogue.rank(query.text()) catch return;
+                    if (panel.apps_ranking == null) panel.apps_ranking = catalogue.rank(query.text()) catch return false;
                     const offset = frame.apps_offset orelse 0;
                     panel.apps_query = query;
                     panel.apps_requested_offset = offset;
@@ -300,7 +305,7 @@ const Panel = struct {
             // Query, rows, highlight and preview are one visual generation.
             // Initial mapping and a changed surface size still need a frame.
             if ((page_pending or preview_pending) and panel.surface.presents != 0 and
-                std.meta.eql(panel.view_extent, @as(?Window.Extent, extent))) return;
+                std.meta.eql(panel.view_extent, @as(?Window.Extent, extent))) return false;
             if (panel.visible_image) |visible| if (frame.clipboard_preview != visible.handle) {
                 visible.raster.deinit();
                 panel.visible_image = null;
@@ -328,10 +333,10 @@ const Panel = struct {
                     }
                 }
             };
-            panel.surface.invalidate();
-            return;
+            return true;
         }
         std.log.warn("application query changed again during one view render", .{});
+        return false;
     }
 
     fn previewImageSize(panel: *const Panel, handle: u64) ?render.Extent {
@@ -436,6 +441,9 @@ const Popup = struct {
         const child = live.children[live.depth];
         child.close();
         allocator.destroy(child);
+        const parent = live.active();
+        parent.open_submenu = null;
+        parent.surface.invalidate();
         live.pending = null;
     }
 
@@ -578,6 +586,97 @@ pub fn reloadReady(self: *const Self) bool {
         if (panel.surface.presents == 0) return false;
     };
     return true;
+}
+
+fn sameRole(before: Shell.Layer, after: Shell.Layer) bool {
+    return before.edge == after.edge and before.alignment == after.alignment and
+        before.width == after.width and before.height == after.height and
+        before.fill_width == after.fill_width and before.fill_height == after.fill_height and
+        before.margin == after.margin and before.reserve == after.reserve and
+        before.reserve_gap == after.reserve_gap and before.hasFrameFinish() == after.hasFrameFinish() and
+        (before.on_key != null or before.popup != null) == (after.on_key != null or after.popup != null);
+}
+
+/// A view-only reload keeps the mapped roles and their exclusive zones. Compose
+/// all replacements against current output data before publishing any of them.
+pub fn reloadViews(self: *Self, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer) !bool {
+    if (!self.mounted or (banner != null) != (self.banner_spec != null)) return false;
+    const layers = (try self.resolveLayers(plan, arena, vm)) orelse return false;
+    const Change = struct { panel: *Panel, spec: Shell.Layer, frame: Shell.Frame };
+    const changes = try self.allocator.alloc(Change, layers.count + @as(usize, @intFromBool(self.banner != null)));
+    defer self.allocator.free(changes);
+    var count: usize = 0;
+    for (&self.panels, 0..) |*slot, i| {
+        if (i >= layers.count) {
+            if (slot.* != null) return false;
+            continue;
+        }
+        const panel = if (slot.*) |*value| value else return false;
+        const spec = layers.items[i];
+        if (panel.surface.closed or panel.surface.presents == 0 or
+            !sameRole(panel.config, spec) or !same(panel.output[0..panel.output_len], spec.output orelse
+            self.firstOutput() orelse return false)) return false;
+        changes[count].panel = panel;
+        changes[count].spec = spec;
+        count += 1;
+    }
+    if (self.banner) |panel| {
+        const spec = banner orelse return false;
+        if (panel.surface.closed or panel.surface.presents == 0 or !sameRole(panel.config, spec)) return false;
+        const name = self.selectOutput(spec) orelse return false;
+        if (!same(name, panel.output[0..panel.output_len])) return false;
+        changes[count].panel = panel;
+        changes[count].spec = spec;
+        count += 1;
+    }
+
+    if (count != 0) {
+        const probe = try self.allocator.create(Panel);
+        defer self.allocator.destroy(probe);
+        for (changes[0..count]) |*change| {
+            const panel = change.panel;
+            probe.* = .{
+                .allocator = panel.allocator,
+                .config = change.spec,
+                .surface = panel.surface,
+                .renderer = panel.renderer,
+                .output_len = panel.output_len,
+                .extent = panel.extent,
+                .snapshot = panel.snapshot,
+                .notifications = panel.notifications,
+                .notification_icon = panel.notification_icon,
+                .apps = panel.apps,
+                .catalogue = panel.catalogue,
+                .app_icons = panel.app_icons,
+                .tray_feed = panel.tray_feed,
+                .tray_snapshot = panel.tray_snapshot,
+            };
+            if (!probe.compose(vm)) return error.ReloadViewRejected;
+            change.frame = probe.view;
+        }
+    }
+    for (changes[0..count]) |*change| {
+        const panel = change.panel;
+        if (!optionalTextEqual(panel.config.monospace_font, change.spec.monospace_font)) panel.resetPainters();
+        panel.config = change.spec;
+        panel.view = change.frame;
+        panel.search_active = change.frame.search_field;
+        panel.pressed = null;
+        panel.secondary_pressed = null;
+        panel.right_pressed = false;
+        if (panel != self.banner) panel.viewport_unpainted = true;
+        panel.surface.invalidate();
+    }
+    self.vm = vm;
+    self.arena = arena;
+    self.plan = plan;
+    self.surfaces = surfaces;
+    self.banner_spec = banner;
+    return true;
+}
+
+fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a) |left| if (b) |right| same(left, right) else false else b == null;
 }
 
 /// The independently hosted surface whose first frame has been submitted.
@@ -1577,7 +1676,7 @@ pub fn wait(self: *const Self, now: u64) ?u64 {
     return if (timeout) |end| end -| now else null;
 }
 
-fn mount(self: *Self) !bool {
+fn resolveLayers(self: *Self, plan: ?Shell.Plan, arena: std.mem.Allocator, vm: *Shell.Runtime) !?Shell.Layers {
     var outputs: [Window.output_capacity]Shell.Output = undefined;
     var count: usize = 0;
     for (self.display.outputSnapshot()) |slot| {
@@ -1595,18 +1694,31 @@ fn mount(self: *Self) !bool {
         };
         count += 1;
     }
-    if (count == 0) return false;
-    const layers: Shell.Layers = switch (self.plan orelse return true) {
+    if (count == 0) return null;
+    return switch (plan orelse return .{ .count = 0 }) {
         .one => |spec| blk: {
-            if (spec.output) |name| if (self.display.outputNamed(name) == null) return false;
+            if (spec.output) |name| if (self.display.outputNamed(name) == null) return null;
             var layers: Shell.Layers = .{ .count = 1 };
             layers.items[0] = spec;
             break :blk layers;
         },
-        .outputs => |factory| try Shell.plan(self.vm, self.arena, factory, outputs[0..count]),
+        .outputs => |factory| try Shell.plan(vm, arena, factory, outputs[0..count]),
     };
+}
+
+fn firstOutput(self: *const Self) ?[]const u8 {
+    for (self.display.outputSnapshot()) |slot| {
+        const output = slot orelse continue;
+        if (output.name.len != 0 and output.name.len <= 96) return output.name;
+    }
+    return null;
+}
+
+fn mount(self: *Self) !bool {
+    const layers = (try self.resolveLayers(self.plan, self.arena, self.vm)) orelse return false;
+    const default_output = self.firstOutput() orelse return false;
     for (layers.items[0..layers.count], 0..) |spec, i| {
-        const name = spec.output orelse outputs[0].name;
+        const name = spec.output orelse default_output;
         const output = self.display.outputNamed(name) orelse return error.LayerOutputMissing;
         const margin: i32 = @intCast(spec.margin);
         const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{
@@ -2056,6 +2168,8 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
                 };
                 panel.pressed = null;
                 panel.pointer = null;
+                panel.open_submenu = menu.layout.parent;
+                panel.surface.invalidate();
                 live.children[live.depth] = child;
                 live.depth += 1;
                 live.pending = null;
@@ -2127,11 +2241,21 @@ fn turnPopup(self: *Self, now: u64) !void {
         try self.leaveKeyboard(parent, null, now);
         return;
     }
-    // Suspended parents stay painted; no queued pointer press may replay on return.
+    // Suspended parents retain their frames and only repaint the open-row cue.
+    // Discard input so no queued pointer press can replay on return.
     if (live.depth != 0) {
         var suspended = &live.panel;
         for (live.children[0..live.depth]) |child| {
             for (0..64) |_| if (self.display.input.popDeliveryFor(suspended.surface.surface) == null) break;
+            switch (try suspended.surface.draw(suspended, paint)) {
+                .closed => {
+                    self.closePopup();
+                    parent.after_leave = null;
+                    try self.leaveKeyboard(parent, null, now);
+                    return;
+                },
+                else => {},
+            }
             suspended = child;
         }
     }
@@ -2461,6 +2585,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             },
             .axis => |axis| if (axis.axis == .vertical_scroll) self.scrollViewport(panel, panel, axis.value.toDouble(), now),
             .button => |button| {
+                if (panel.viewport_unpainted) continue;
                 if (button.code == 273 and (panel.config.on_key != null or panel.config.popup != null)) {
                     const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                     if (button.pressed) {
@@ -2490,7 +2615,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     }
                     continue;
                 }
-                if (button.code != 272 or panel.viewport_unpainted) continue;
+                if (button.code != 272) continue;
                 const hit = panel.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     panel.pressed = hit;
@@ -2725,7 +2850,10 @@ fn paint(self: *Panel, frame: Window.Frame) !void {
         };
         const child = try canvas.child(rect);
         const hovered = node.action != null and if (self.pointer) |at| hitContains(rect, at[0], at[1]) else false;
-        if ((if (hovered) node.hover orelse node.fill else node.fill)) |fill| try child.roundedRect(
+        const expanded = if (node.action) |action| action == .tray_navigate and
+            action.tray_navigate.direction == .child and self.open_submenu == action.tray_navigate.direction.child else false;
+        const background = if (expanded) node.expanded_fill orelse node.fill else if (hovered) node.hover orelse node.fill else node.fill;
+        if (background) |fill| try child.roundedRect(
             render.FractionalRect.fromRect(.{ .x = 0, .y = 0, .width = node.width, .height = node.height }),
             .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .corner_style = node.corner_style, .color = rgb(fill), .opacity = node.fill_opacity },
         );
@@ -2905,6 +3033,20 @@ test "launcher placement uses logical geometry and clamps at the output edges" {
     const bottom = launcherOffset(side, side_panel, .{ .x = 4, .y = 600, .width = 28, .height = 28 }, overlay, output, 8, .end).?;
     try t.expectEqual(@as(i32, 61), bottom.x);
     try t.expectEqual(@as(i32, 410), bottom.y);
+}
+
+test "view reload preserves only identical mounted roles" {
+    const before: Shell.Layer = .{ .view = undefined, .fill_width = true, .margin = 3, .reserve_gap = 3, .radius = 14 };
+    var after = before;
+    after.radius = 12;
+    after.corner_style = .continuous;
+    try std.testing.expect(sameRole(before, after));
+
+    after.reserve_gap += 1;
+    try std.testing.expect(!sameRole(before, after));
+    after = before;
+    after.radius = 0;
+    try std.testing.expect(!sameRole(before, after));
 }
 
 test "root popup touches the bar while its interactive content leaves a gap" {

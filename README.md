@@ -219,7 +219,9 @@ and activation path as other apps. Omit the setting to leave the tray item off.
 Right-click the Wayspot icon for **Reload config**, or run `wayspot resident reload`.
 This rereads the startup Lua profile and its imports. The resident keeps its
 clipboard history, notifications, wallpaper service, and tray watcher running.
-An invalid profile or an invalid first bar frame leaves the prior shell in place.
+An invalid profile or an invalid first bar view leaves the prior shell in place.
+View-only edits reuse the mapped bars and leave the desktop's reserved space alone.
+Changes to the bar's placement or buffer format still remap it.
 Close any open shell surface before reloading. Changes to service settings or
 the icon theme still require a resident restart.
 

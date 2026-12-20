@@ -6,7 +6,7 @@ local function copy(from)
 end
 
 -- Styles are just reusable values. Geometry and actions are authored on the box.
-local style_fields = { "padding", "text_align", "font", "color", "fill", "fill_opacity", "hover", "selection_fill", "radius", "corner_style", "overflow" }
+local style_fields = { "padding", "text_align", "font", "color", "fill", "fill_opacity", "hover", "expanded_fill", "selection_fill", "radius", "corner_style", "overflow" }
 local allowed_style = {}
 for _, field in ipairs(style_fields) do allowed_style[field] = true end
 
@@ -468,7 +468,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset, control_icon = node.control_icon,
             text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
-            hover = node.hover, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
+            hover = node.hover, expanded_fill = node.expanded_fill, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
         }
     end
     if node.child then
