@@ -4,6 +4,7 @@ const posix = std.posix;
 const Control = @import("control.zig");
 const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
+const ScreenshotPreview = @import("portal/preview.zig");
 const Portal = @import("portal/root.zig").Service;
 const Notification = @import("notifications/root.zig").Service;
 const wallpaper_service = @import("wallpaper/service.zig");
@@ -30,6 +31,7 @@ const PollSet = std.enums.EnumArray(enum {
     notifications,
     portal_bus,
     portal_child,
+    screenshot_preview,
     tray,
     tray_feed,
     tray_menu,
@@ -51,6 +53,7 @@ pub const Config = struct {
     picker: bool = true,
     notifications: bool = true,
     portal: ?SurfaceName = null,
+    screenshot_preview: ?SurfaceName = null,
     tray: bool = true,
     tray_item: ?SurfaceName = null,
     icon_theme: []const u8 = "hicolor",
@@ -158,6 +161,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.notifications = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "portal")) {
             config.portal = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
+        } else if (std.mem.eql(u8, key, "screenshot_preview")) {
+            config.screenshot_preview = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "tray")) {
             config.tray = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "tray_item")) {
@@ -214,6 +219,12 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
         for (config.surfaces) |surface| {
             if (std.meta.eql(target, surface.name) and surface.role == .layer) break;
         } else return error.PortalRequiresNamedSurface;
+    }
+    if (config.screenshot_preview) |target| {
+        if (config.portal == null) return error.ScreenshotPreviewRequiresPortal;
+        for (config.surfaces) |surface| {
+            if (surface.role == .window and std.mem.eql(u8, target.slice(), surface.name.slice())) break;
+        } else return error.ScreenshotPreviewRequiresWindow;
     }
     return config;
 }
@@ -309,6 +320,7 @@ fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
 
 fn sameServices(startup: Config, next: Config) bool {
     if (startup.notifications != next.notifications or startup.tray != next.tray or
+        !optionalTextEqual(if (startup.screenshot_preview) |*name| name.slice() else null, if (next.screenshot_preview) |*name| name.slice() else null) or
         !std.meta.eql(startup.portal, next.portal) or !std.meta.eql(startup.tray_item, next.tray_item) or !std.mem.eql(u8, startup.icon_theme, next.icon_theme)) return false;
     if (startup.clipboard) |before| {
         const after = next.clipboard orelse return false;
@@ -460,6 +472,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     if (layer) |panel| if (app_icons) |*cache| {
         panel.app_icons = cache;
     };
+    var preview: ScreenshotPreview.Job = .{};
+    defer preview.deinit();
+    var preview_ready = false;
+    var preview_receipt: u64 = 0;
+    var preview_frame: ?struct { exact: LayerSurface.PreviewFrame, deadline: u64 } = null;
     var rotating = false;
     var tray_retry: ?u64 = null;
     var notification_ready = notifications != null;
@@ -514,7 +531,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         }
         if (tray) |*service| if (service.reload_pending) {
             service.reload_pending = false;
-            if (candidate == null) {
+            if (candidate == null and preview.worker == null and preview_frame == null) {
                 reload_error = null;
                 candidate = Reload.start(init, profile_path, config, layer, false) catch |err| blk: {
                     reportReload(&control, false, err, &reload_error);
@@ -544,7 +561,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     } else control.reject(error.WallpaperDisabled);
                 },
                 .reload => {
-                    if (candidate != null) {
+                    if (candidate != null or preview.worker != null or preview_frame != null) {
                         control.reject(error.ReloadBusy);
                     } else {
                         reload_error = null;
@@ -563,6 +580,25 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     if (layer) |panel| {
                         if (panel.toggleSurface(name, tick)) |_| control.reply("ok\n") else |err| control.reject(err);
                     } else control.reject(error.SurfaceUnavailable);
+                },
+                .screenshot_preview => |id| preview_request: {
+                    if (config.screenshot_preview == null or layer == null or candidate != null or preview_frame != null) {
+                        control.reject(error.ScreenshotPreviewUnavailable);
+                        break :preview_request;
+                    }
+                    const exported = (if (portal) |*service| service.previewExport(id) else null) orelse {
+                        control.reject(error.ScreenshotNotOwned);
+                        break :preview_request;
+                    };
+                    const runtime = init.environ_map.get("XDG_RUNTIME_DIR") orelse {
+                        control.reject(error.RuntimeDirectoryMissing);
+                        break :preview_request;
+                    };
+                    preview.start(init.io, runtime, exported) catch |err| {
+                        control.reject(err);
+                        break :preview_request;
+                    };
+                    preview_receipt = control.generation;
                 },
                 .status => {
                     var buffer: [1024]u8 = undefined;
@@ -586,6 +622,27 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     try writer.writeByte('\n');
                     control.reply(writer.buffered());
                 },
+            }
+        }
+        if (preview_ready) {
+            preview_ready = false;
+            const exact_client = control.pending and control.generation == preview_receipt;
+            if (preview.finish()) |raster| {
+                if (exact_client) {
+                    if (layer) |panel| {
+                        if (panel.showScreenshot(config.screenshot_preview.?, raster, tick)) |frame| {
+                            preview_frame = .{ .exact = frame, .deadline = tick +| 3000 };
+                        } else |err| {
+                            raster.deinit();
+                            control.reject(err);
+                        }
+                    } else {
+                        raster.deinit();
+                        control.reject(error.ScreenshotPreviewUnavailable);
+                    }
+                } else raster.deinit();
+            } else |err| {
+                if (exact_client) control.reject(err);
             }
         }
         if (wallpaper) |*service| {
@@ -741,6 +798,29 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 };
             }
         }
+        if (preview_frame) |pending_frame| verify: {
+            if (!control.pending or control.generation != preview_receipt) {
+                preview_frame = null;
+                break :verify;
+            }
+            const panel = layer orelse {
+                preview_frame = null;
+                control.reject(error.ScreenshotPreviewUnavailable);
+                break :verify;
+            };
+            const shown = panel.screenshotPresented(pending_frame.exact) catch |err| {
+                preview_frame = null;
+                control.reject(err);
+                break :verify;
+            };
+            if (shown) {
+                preview_frame = null;
+                control.reply("ok\n");
+            } else if (time >= pending_frame.deadline) {
+                preview_frame = null;
+                control.reject(error.ScreenshotPreviewNotReady);
+            } else shorten(&timeout, pending_frame.deadline - time);
+        }
         const portal_bus = if (portal) |*service| service.bus.interest() catch |err| blk: {
             std.log.warn("portal bus retired: {t}", .{err});
             service.close(init.io, layer);
@@ -754,6 +834,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .portal_bus = portal_bus,
             .portal_child = pollFd(if (portal) |*service| service.childFd() else -1),
+            .screenshot_preview = pollFd(preview.fd),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
             .tray_feed = pollFd(if (tray_feed) |*feed| feed.fd else -1),
             .tray_menu = pollFd(if (tray_feed) |*feed| feed.menuFd() else -1),
@@ -779,6 +860,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             service.bus_ready = service.bus_ready or fds.get(.portal_bus).revents != 0;
             service.child_ready = service.child_ready or fds.get(.portal_child).revents != 0;
         }
+        preview_ready = fds.get(.screenshot_preview).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
         if (candidate) |pending| if (pending.layer) |panel| if (fds.get(.reload_display).revents != 0) {
@@ -1498,6 +1580,47 @@ test "named toplevel shares authored view and input without layer fields" {
         &vm,
         "return { layer = require('wattle.window').new { title='W', app_id='w', view=function() end } }",
     ));
+}
+
+test "screenshot image authority is a window-local supplied handle" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(arena.allocator(), &vm,
+        \\local window = require("wattle.window")
+        \\local layer = require("wattle.layer")
+        \\local screenshot = require("wayspot.screenshot")
+        \\local image = require("wattle.image")
+        \\local text = require("wattle.text")
+        \\return { portal = "picker", screenshot_preview = "preview", surfaces = {
+        \\    picker = layer.new { view = function() assert(screenshot.image() == nil); return text.new {} end },
+        \\    preview = window.new { title = "Preview", app_id = "wayspot.preview", view = function()
+        \\        local source = screenshot.image()
+        \\        return source and image.new { source = source } or text.new { text = "empty" }
+        \\    end },
+        \\} }
+    );
+    const spec = for (config.surfaces) |surface| {
+        if (surface.role == .window) break surface.role.window;
+    } else return error.MissingPreview;
+    const empty = try Shell.renderView(&vm, spec.view, .{ .width = 300, .height = 200 });
+    try t.expectEqualStrings("empty", empty.nodes[0].bytes[0..empty.nodes[0].len]);
+    const ready = try Shell.renderView(&vm, spec.view, .{ .width = 300, .height = 200, .screenshot_size = .{ .width = 1920, .height = 1080 } });
+    try t.expect(ready.count == 1 and ready.nodes[0].image.? == .screenshot);
+    try t.expectError(error.ScreenshotPreviewRequiresWindow, parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "local layer = require('wattle.layer'); return { portal='p', screenshot_preview='p', surfaces={p=layer.new {view=function() end}} }",
+    ));
+    const forged = try parseLuaConfig(
+        arena.allocator(),
+        &vm,
+        "return { layer=require('wattle.layer').new {view=function() return {width=10,height=10,screenshot_image=true} end} }",
+    );
+    try t.expectError(error.ScriptRejected, Shell.renderFrame(&vm, forged.layer.?, null));
 }
 
 test "active notification and application reads copy data, not authority" {

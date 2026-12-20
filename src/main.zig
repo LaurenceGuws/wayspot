@@ -86,7 +86,9 @@ const command_tree: G.Command = .{
                 .{ .name = "NAME", .description = "A name from the profile's surfaces table" },
             } },
         } },
-        .{ .name = "screenshot", .description = "Choose a window or screen and print its screenshot URI", .action = .screenshot, .delimiter = .forbidden },
+        .{ .name = "screenshot", .description = "Choose a window or screen and print its screenshot URI", .action = .screenshot, .delimiter = .forbidden, .options = &.{
+            .{ .name = "preview", .description = "Also open the completed screenshot in the configured Wayspot preview window" },
+        } },
         .{ .name = "clipboard", .description = "Capture private clipboard history", .require_child = true, .children = &.{
             .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
                 .{ .name = "PRIVATE_DIRECTORY", .description = "Existing owner-only history directory" },
@@ -250,7 +252,7 @@ noinline fn perform(init: std.process.Init, call: G.Invocation, argv: []const []
     switch (call.action) {
         .open_app => return runApplications(init, argv, false),
         .list_apps => return runApplications(init, argv[1..], true),
-        .screenshot => try @import("portal/client.zig").screenshot(init),
+        .screenshot => try @import("portal/client.zig").screenshot(init, call.option("preview") != null),
         .completion => try writeShell(init, call.argument(0).?.asEnum(Shell).?),
         .clipboard_watch => try runClipboard(init, call.argument(0).?.text, if (call.argument(1)) |value| value.text else "{}"),
         .resident => try resident.run(init, if (call.argument(0)) |arg| arg.text else null),

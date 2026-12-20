@@ -45,6 +45,7 @@ pub const Scene = struct {
     search_focused: bool,
     draft: ?*ClipboardEditor,
     visible_image: ?*const PreviewImage,
+    screenshot: ?Pixels = null,
     tray_snapshot: ?*const Tray.Snapshot,
     app_icons: ?*AppIcons,
     open_submenu: ?i32,
@@ -204,7 +205,8 @@ fn rgb(value: u32) render.Rgb {
     return .{ .red = @truncate(value >> 16), .green = @truncate(value >> 8), .blue = @truncate(value) };
 }
 
-const Pixels = struct { bytes: []const u8, width: u32, height: u32 };
+/// Borrowed RGBA pixels for the duration of the render pass.
+pub const Pixels = struct { bytes: []const u8, width: u32, height: u32 };
 
 fn drawIcon(canvas: render.Canvas, content: render.Rect, icon: Pixels) !void {
     const source = try render.PixelView.init(icon.bytes, .{
@@ -416,6 +418,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
                     if (current.handle != id) break :clipboard_pixels null;
                     break :clipboard_pixels .{ .bytes = current.raster.pixels, .width = current.raster.size.width, .height = current.raster.size.height };
                 },
+                .screenshot => scene.screenshot,
                 .app => |id| app_pixels: {
                     const cache = scene.app_icons orelse break :app_pixels null;
                     const image = cache.image(id) orelse break :app_pixels null;

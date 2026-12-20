@@ -18,7 +18,8 @@ pub const Service = struct {
     child_ready: bool = false,
     // Screenshots returned to apps survive this process until session cleanup.
     // Bound exported files per service run. Only explicit clicks can consume it.
-    exported: u8 = 0,
+    exports: [32]Screenshot.Export = undefined,
+    exported: usize = 0,
 
     /// Bind the Screenshot interface to one authored consent surface.
     pub fn open(surface: Name) !Service {
@@ -30,6 +31,14 @@ pub const Service = struct {
         if (panel) |layer| layer.closePortalPrompt();
         if (self.capture) |*capture| capture.finish(io, false);
         self.bus.close();
+    }
+
+    /// Resolve only a screenshot actually returned by this resident.
+    pub fn previewExport(self: *const Service, id: Screenshot.Id) ?Screenshot.Export {
+        for (self.exports[0..self.exported]) |exported| {
+            if (std.mem.eql(u8, &id, &exported.id)) return exported;
+        }
+        return null;
     }
 
     /// Borrow the capture wait descriptor; absent work polls nothing.
@@ -86,10 +95,13 @@ pub const Service = struct {
                 capture.finish(init.io, retain);
                 self.capture = null;
             }
-            if (try capture.reap(init.io)) {
+            if (try capture.reap(init.io)) |result| {
                 var text: [Screenshot.uri_capacity:0]u8 = undefined;
                 retain = try self.bus.success(capture.ticket, now, try capture.uri(&text));
-                if (retain) self.exported += 1;
+                if (retain) {
+                    self.exports[self.exported] = result;
+                    self.exported += 1;
+                }
             } else if (!try self.bus.deny(capture.ticket, true)) return error.PortalRequestMissing;
             return;
         }

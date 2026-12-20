@@ -10,6 +10,42 @@ const max_path = 511;
 pub const uri_capacity = max_path * 3 + 8;
 const hex = "0123456789ABCDEF";
 
+/// A file identity from this resident's exact successful export, not a caller path.
+pub const Export = struct {
+    id: Id,
+    stat: std.Io.File.Stat,
+
+    /// Reject a replaced or changed screenshot before and after reading it.
+    pub fn matches(self: Export, stat: std.Io.File.Stat) bool {
+        return stat.kind == .file and stat.permissions.toMode() & 0o7777 == 0o600 and
+            stat.inode == self.stat.inode and stat.size == self.stat.size and
+            std.meta.eql(self.stat.ctime, stat.ctime) and std.meta.eql(self.stat.mtime, stat.mtime);
+    }
+};
+
+/// Lowercase opaque ID of a single randomly named export.
+pub const Id = [32]u8;
+
+/// Decode only a non-path token that fits the server's export namespace.
+pub fn parseId(text: []const u8) !Id {
+    if (text.len != @sizeOf(Id)) return error.InvalidScreenshotId;
+    for (text) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidScreenshotId;
+    return text[0..@sizeOf(Id)].*;
+}
+
+/// Match the exact URI spelling emitted for this session's private directory.
+pub fn previewId(runtime: []const u8, uri: []const u8) !Id {
+    if (!std.mem.endsWith(u8, uri, ".png")) return error.ScreenshotNotOwned;
+    const slash = std.mem.lastIndexOfScalar(u8, uri, '/') orelse return error.ScreenshotNotOwned;
+    if (slash + 5 > uri.len) return error.ScreenshotNotOwned;
+    const id = try parseId(uri[slash + 1 .. uri.len - 4]);
+    var path: [max_path]u8 = undefined;
+    const exact = try std.fmt.bufPrint(&path, "{s}/wayspot-portal/{s}.png", .{ runtime, id });
+    var text: [uri_capacity]u8 = undefined;
+    if (!std.mem.eql(u8, try fileUri(exact, &text), uri)) return error.ScreenshotNotOwned;
+    return id;
+}
+
 /// Exact Window or Screen capture ID, resolved only from the receipt.
 pub const Source = union(enum) { window: u64, output: u64 };
 
@@ -25,6 +61,7 @@ pub const Capture = struct {
     child: std.process.Child,
     fd: std.posix.fd_t,
     ticket: Ticket,
+    id: Id,
     deadline: u64,
     retiring: bool = false,
     path: [max_path]u8,
@@ -50,6 +87,7 @@ pub const Capture = struct {
         const path = try std.fmt.bufPrint(&result.path, "{s}/wayspot-portal/{s}.png", .{ runtime, nonce });
         result.len = path.len;
         result.ticket = selected.ticket;
+        result.id = nonce;
         result.deadline = now +| lifetime_ms;
         result.retiring = false;
         var id: [20]u8 = undefined;
@@ -92,11 +130,12 @@ pub const Capture = struct {
     }
 
     /// Called only after pidfd readiness. The PNG remains available for export.
-    pub fn reap(self: *Capture, io: std.Io) !bool {
+    pub fn reap(self: *Capture, io: std.Io) !?Export {
         const term = try self.child.wait(io);
-        if (term != .exited or term.exited != 0) return false;
-        const info = std.Io.Dir.cwd().statFile(io, self.path[0..self.len], .{ .follow_symlinks = false }) catch return false;
-        return info.kind == .file and info.size >= 24 and info.size <= 64 * 1024 * 1024;
+        if (term != .exited or term.exited != 0) return null;
+        const info = std.Io.Dir.cwd().statFile(io, self.path[0..self.len], .{ .follow_symlinks = false }) catch return null;
+        if (info.kind != .file or info.size < 24 or info.size > 64 * 1024 * 1024) return null;
+        return .{ .id = self.id, .stat = info };
     }
 
     /// Reap unfinished work and delete anything not returned to the app.
@@ -149,4 +188,14 @@ fn fileUri(path: []const u8, out: []u8) ![:0]const u8 {
 test "local screenshot file URIs escape syntax and UTF-8 bytes" {
     var output: [128]u8 = undefined;
     try std.testing.expectEqualStrings("file:///run/user/42/Wayspot%20%23%25/%C3%A9.png", try fileUri("/run/user/42/Wayspot #%/é.png", &output));
+}
+
+test "preview handoff decodes only the canonical export URI in this session" {
+    const token = "0123456789abcdef0123456789abcdef";
+    const runtime = "/run/user/42/path with space";
+    const uri = "file:///run/user/42/path%20with%20space/wayspot-portal/" ++ token ++ ".png";
+    try std.testing.expectEqual(token.*, try previewId(runtime, uri));
+    try std.testing.expectError(error.ScreenshotNotOwned, previewId("/run/user/43", uri));
+    try std.testing.expectError(error.ScreenshotNotOwned, previewId(runtime, uri ++ "?x"));
+    try std.testing.expectError(error.InvalidScreenshotId, parseId("../0123456789abcdef0123456789abc"));
 }

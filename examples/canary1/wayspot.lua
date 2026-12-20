@@ -3,6 +3,7 @@ local apps = require("views.apps")
 local clipboard = require("views.clipboard")
 local notification = require("views.notification")
 local screenshot = require("views.screenshot")
+local screenshot_preview = require("views.screenshot_preview")
 local workbench = require("views.workbench")
 
 -- Set an absolute path to an existing owner-only directory to opt in.
@@ -16,12 +17,14 @@ return {
     tray = true,
     tray_item = "apps",
     portal = screenshot_portal and "screenshot" or nil,
+    screenshot_preview = screenshot_portal and "shot-preview" or nil,
     clipboard = history_directory and { directory = history_directory } or nil,
     layers = taskbar.layers,
     surfaces = {
         apps = apps(),
         clipboard = clipboard(),
         screenshot = screenshot(),
+        ["shot-preview"] = screenshot_portal and screenshot_preview() or nil,
         workbench = workbench(),
     },
 }

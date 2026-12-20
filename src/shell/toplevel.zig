@@ -4,6 +4,7 @@ const wattle = @import("wattle_panel_window");
 const render = @import("wattle_render");
 const Shell = @import("runtime.zig");
 const Presentation = @import("presentation.zig");
+const Preview = @import("../portal/preview.zig");
 const Name = @import("../surface_name.zig");
 const Self = @This();
 const Window = wattle.Window;
@@ -18,6 +19,8 @@ pointer: ?[2]f64 = null,
 pressed: ?Presentation.Hit = null,
 focused: bool = false,
 paint_pending: bool = true,
+refresh_requested: bool = false,
+screenshot: ?Preview.Raster = null,
 ready_by: u64,
 
 /// Create a genuine toplevel on the shell's existing display.
@@ -38,6 +41,14 @@ pub fn open(allocator: std.mem.Allocator, display: *Window.Display, renderer: *r
 pub fn close(self: *Self) void {
     self.surface.destroy() catch |err| std.log.warn("window retirement: {t}", .{err});
     self.presentation.resetPainters();
+    if (self.screenshot) |raster| raster.deinit();
+}
+
+/// Transfer the new screenshot into this exact window, retiring the previous pixels.
+pub fn setScreenshot(self: *Self, raster: Preview.Raster) void {
+    if (self.screenshot) |previous| previous.deinit();
+    self.screenshot = raster;
+    self.refresh_requested = true;
 }
 
 fn compose(self: *Self, vm: *Shell.Runtime, names: []const Name) !void {
@@ -47,6 +58,7 @@ fn compose(self: *Self, vm: *Shell.Runtime, names: []const Name) !void {
         .height = extent.height,
         .keyboard_focused = self.focused,
         .visible_windows = names,
+        .screenshot_size = if (self.screenshot) |raster| raster.original else null,
     }) catch |err| {
         std.log.warn("Lua window view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
         return err;
@@ -62,6 +74,11 @@ fn paint(self: *Self, frame: Window.Frame) !void {
         .search_focused = false,
         .draft = null,
         .visible_image = null,
+        .screenshot = if (self.screenshot) |raster| .{
+            .bytes = raster.pixels,
+            .width = raster.size.width,
+            .height = raster.size.height,
+        } else null,
         .tray_snapshot = null,
         .app_icons = null,
         .open_submenu = null,
@@ -81,7 +98,8 @@ fn hover(self: *Self, point: ?[2]f64) void {
 /// Draw and dispatch only to the exact window; false means retire this window.
 pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []const Name, names_changed: bool, now: u64) !bool {
     if (self.surface.closed or (self.surface.presents == 0 and now >= self.ready_by)) return false;
-    var dirty = names_changed;
+    var dirty = names_changed or self.refresh_requested;
+    self.refresh_requested = false;
     if (self.surface.logical) |extent| {
         if (!std.meta.eql(self.extent, @as(?Window.Extent, extent))) {
             self.extent = extent;

@@ -5,7 +5,9 @@ const posix = std.posix;
 const Self = @This();
 
 /// Exact command packet names admitted on the same-UID session socket.
-pub const Command = union(enum) { rotate, status, reload, popup_toggle, surface_toggle: SurfaceName };
+pub const Command = union(enum) { rotate, status, reload, popup_toggle, surface_toggle: SurfaceName, screenshot_preview: Screenshot.Id };
+const Screenshot = @import("portal/capture.zig");
+const preview_prefix = "screenshot_preview:";
 const SurfaceName = @import("surface_name.zig");
 const surface_prefix = "surface_toggle:";
 const capacity = 1024;
@@ -20,6 +22,7 @@ listener: posix.fd_t = -1,
 client: posix.fd_t = -1,
 deadline: ?u64 = null,
 pending: bool = false,
+generation: u64 = 0,
 
 fn address(signature: []const u8) !Address {
     const prefix = "wayspot-resident:";
@@ -163,7 +166,7 @@ fn respondError(self: *Self, name: []const u8) void {
 /// Advances one accept and one request packet using the monotonic millisecond tick.
 /// A returned command owns the reply until completion, expiry or disconnection.
 pub fn advance(self: *Self, now: u64) !?Command {
-    var bytes: [32]u8 = undefined;
+    var bytes: [preview_prefix.len + @sizeOf(Screenshot.Id)]u8 = undefined;
     const packet = try self.advancePacket(now, &bytes) orelse return null;
     if (std.mem.eql(u8, packet, "rotate")) return .rotate;
     if (std.mem.eql(u8, packet, "status")) return .status;
@@ -172,6 +175,11 @@ pub fn advance(self: *Self, now: u64) !?Command {
     if (std.mem.startsWith(u8, packet, surface_prefix)) {
         if (SurfaceName.parse(packet[surface_prefix.len..])) |name| {
             return .{ .surface_toggle = name };
+        } else |_| {}
+    }
+    if (std.mem.startsWith(u8, packet, preview_prefix)) {
+        if (Screenshot.parseId(packet[preview_prefix.len..])) |id| {
+            return .{ .screenshot_preview = id };
         } else |_| {}
     }
     self.respondError("ControlRequestInvalid");
@@ -204,6 +212,10 @@ pub fn advancePacket(self: *Self, now: u64, bytes: []u8) !?[]const u8 {
             if (self.client >= 0) {
                 rejectBusy(accepted);
             } else {
+                self.generation = std.math.add(u64, self.generation, 1) catch {
+                    closeFd(accepted);
+                    return error.ControlGenerationExhausted;
+                };
                 self.client = accepted;
                 self.deadline = now + request_timeout_ms;
             }
@@ -277,11 +289,12 @@ pub fn call(
     command: Command,
     buffer: *[capacity]u8,
 ) ![]const u8 {
-    var request: [32]u8 = undefined;
-    const packet = if (command == .surface_toggle)
-        try std.fmt.bufPrint(&request, "{s}{s}", .{ surface_prefix, command.surface_toggle.slice() })
-    else
-        @tagName(command);
+    var request: [preview_prefix.len + @sizeOf(Screenshot.Id)]u8 = undefined;
+    const packet = switch (command) {
+        .surface_toggle => |name| try std.fmt.bufPrint(&request, "{s}{s}", .{ surface_prefix, name.slice() }),
+        .screenshot_preview => |id| try std.fmt.bufPrint(&request, "{s}{s}", .{ preview_prefix, id }),
+        else => @tagName(command),
+    };
     const fd = try beginCall(signature, packet);
     defer closeFd(fd);
     const started = std.Io.Clock.awake.now(io);

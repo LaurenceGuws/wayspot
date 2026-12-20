@@ -427,7 +427,7 @@ pub const Node = struct {
     len: usize = 0,
     action: ?Action = null,
     secondary_menu: ?u32 = null,
-    image: ?union(enum) { tray: u32, app: u32, clipboard: u64, control: Icons.Name } = null,
+    image: ?union(enum) { tray: u32, app: u32, clipboard: u64, screenshot, control: Icons.Name } = null,
 };
 
 /// Bounded, validated geometry shared by painting and hit testing.
@@ -561,6 +561,10 @@ pub const Frame = struct {
                 } else if (eq(key, "clipboard_image")) {
                     if (node.image != null) return error.MultipleImageSources;
                     node.image = .{ .clipboard = std.math.cast(u64, entry.value.integer() orelse return error.ExpectedInteger) orelse return error.ViewValueBounds };
+                } else if (eq(key, "screenshot_image")) {
+                    if (node.image != null) return error.MultipleImageSources;
+                    if (!(entry.value.boolean() orelse return error.ExpectedBoolean)) return error.ViewValueBounds;
+                    node.image = .screenshot;
                 } else if (eq(key, "app_image")) {
                     if (node.image != null) return error.MultipleImageSources;
                     node.image = .{ .app = try number(entry.value, std.math.maxInt(u32)) };
@@ -795,6 +799,7 @@ pub const ViewState = struct {
     popup_visible: bool = false,
     active_surface: ?SurfaceName = null,
     visible_windows: []const SurfaceName = &.{},
+    screenshot_size: ?Render.Extent = null,
     transient: bool = false,
     notification_count: ?u8 = null,
     portal_request: ?*const Portal.View = null,
@@ -877,6 +882,7 @@ pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Fram
         }
         try out.writeByte('}');
     }
+    if (state.screenshot_size) |size| try out.print(",screenshot_size={{width={d},height={d}}}", .{ size.width, size.height });
     if (state.keyboard_mode) |mode| {
         try out.writeAll(",keyboard_mode=");
         try literal(&out, mode);

@@ -27,6 +27,7 @@ const Self = @This();
 const Shell = @import("runtime.zig");
 const Portal = @import("../portal/request.zig");
 const PortalCapture = @import("../portal/capture.zig");
+const ScreenshotPreview = @import("../portal/preview.zig");
 const Toplevel = @import("toplevel.zig");
 const Presentation = @import("presentation.zig");
 const Hit = Presentation.Hit;
@@ -753,6 +754,41 @@ fn toggleWindow(self: *Self, name: SurfaceName, spec: Shell.Toplevel, now: u64) 
     }
     const slot = empty orelse return error.WindowLimit;
     slot.* = try Toplevel.open(self.allocator, self.display, self.renderer, name, spec, now);
+}
+
+/// Exact window occurrence and its prior commit count before accepting new pixels.
+pub const PreviewFrame = struct { surface: u64, before: u64 };
+
+/// Show only a completed raster in the profile's named toplevel. Success takes ownership.
+pub fn showScreenshot(self: *Self, name: SurfaceName, raster: ScreenshotPreview.Raster, now: u64) !PreviewFrame {
+    if (!self.mounted or self.staging) return error.LayerNotReady;
+    var empty: ?*?Toplevel = null;
+    for (&self.windows) |*slot| {
+        if (slot.*) |*window| {
+            if (!window.surface.closed and same(window.name.slice(), name.slice())) {
+                window.setScreenshot(raster);
+                return .{ .surface = window.surface.surface.stamp, .before = window.surface.presents };
+            }
+        } else if (empty == null) empty = slot;
+    }
+    const slot = empty orelse return error.WindowLimit;
+    for (self.surfaces) |spec| {
+        if (spec.role != .window or !same(spec.name.slice(), name.slice())) continue;
+        var window = try Toplevel.open(self.allocator, self.display, self.renderer, name, spec.role.window, now);
+        window.setScreenshot(raster);
+        slot.* = window;
+        return .{ .surface = window.surface.surface.stamp, .before = 0 };
+    }
+    return error.ScreenshotPreviewUnavailable;
+}
+
+/// Confirm the first commit containing the installed screenshot, not an older frame.
+pub fn screenshotPresented(self: *const Self, frame: PreviewFrame) !bool {
+    for (&self.windows) |*slot| if (slot.*) |*window| {
+        if (!window.surface.closed and window.surface.surface.stamp == frame.surface)
+            return window.surface.presents > frame.before;
+    };
+    return error.ScreenshotPreviewClosed;
 }
 
 fn turnWindows(self: *Self, now: u64) void {

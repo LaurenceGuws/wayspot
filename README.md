@@ -27,6 +27,7 @@ wayspot org.gnome.Nautilus.desktop  # Launch an exact desktop ID, if installed
 wayspot resident                # Start the configured services in the foreground
 wayspot resident status         # Inspect the resident for this Wayland session
 wayspot screenshot              # Choose a window or screen through the desktop portal
+wayspot screenshot --preview    # Also show the completed PNG in the configured window
 wayspot surface toggle apps     # Toggle a named surface from the Lua profile
 wayspot popup toggle            # Toggle an authored bar-anchored popup
 wayspot notifications history   # Print retained notifications
@@ -253,6 +254,14 @@ It imports built-in modules by the capability they expose:
   the actual pointer press to the compositor for those grabs. Use
   `wattle.surface.size()` for the current logical size, not the starting size.
   Try `wayspot surface toggle workbench` with Canary1.
+
+  Canary1 also defines a Screenshot Preview toplevel when its Screenshot
+  backend is enabled. `wayspot screenshot --preview` prints the same URI,
+  then opens the preview for that exact resident export. Ordinary portal
+  callers and plain `wayspot screenshot` don't open a preview. The
+  `screenshot_preview` profile field names the window, and
+  `wayspot.screenshot.image()` supplies a render-only image handle and its
+  original dimensions. It does not give Lua a filesystem path.
 - Layers and popups accept `border = { width = 1, color = 0x394961 }`. The width is
   in logical pixels and the rim follows the surface's corner shape.
 - `wattle.layout` supplies rows and columns.

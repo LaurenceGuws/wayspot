@@ -1,6 +1,7 @@
 -- Built-in capabilities and the profile module loader are the authored shell boundary.
 local declarations, declaration_count
 local in_window_view = false
+local screenshot_source
 local max_declarations = 32
 
 local function copy(from)
@@ -281,7 +282,9 @@ local modules = {
             node.action = nil
             local source = assert(spec.source, "image requires a supplied source")
             if type(source) == "table" then
-                if source.clipboard then
+                if source == screenshot_source then
+                    node.screenshot_image = source
+                elseif source.clipboard then
                     node.clipboard_image = source.clipboard
                 else
                     node.app_image = assert(source.app, "unknown image source")
@@ -290,6 +293,12 @@ local modules = {
                 node.image = source
             end
             return node
+        end,
+    },
+    ["wayspot.screenshot"] = {
+        image = function()
+            if not extent or not extent.screenshot_size then return nil end
+            return screenshot_source, extent.screenshot_size.width, extent.screenshot_size.height
         end,
     },
     ["wayspot.apps"] = {
@@ -539,16 +548,18 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         inner_w, inner_h = width - left - right, height - top - bottom
         assert(inner_w > 0 and inner_h > 0, "padding consumes the node")
     end
-    if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image or node.control_icon or node.search_field then
+    if node.text or node.fill or node.action or node.image or node.app_image or node.clipboard_image or node.screenshot_image or node.control_icon or node.search_field then
         assert(action_available(node.action) and action_available(node.secondary), "action must come from a Wayspot module")
         assert(not node.image or needs_tray, "tray image source must come from the live tray")
         assert(not node.app_image or app_image_allowed, "application image source must come from a Wayspot module")
         assert(not node.clipboard_image or node.clipboard_image == clipboard_image_allowed, "clipboard image source must come from the selected preview")
+        assert(not node.screenshot_image or (screenshot_source ~= nil and node.screenshot_image == screenshot_source),
+               "screenshot image source must come from this window")
         assert(#frame < 64, "view has more than 64 painted nodes")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset, control_icon = node.control_icon,
             text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
-            hover = node.hover, expanded_fill = node.expanded_fill, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or private_portal_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image,
+            hover = node.hover, expanded_fill = node.expanded_fill, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or private_portal_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image, screenshot_image = node.screenshot_image and true,
         }
     end
     if node.child then
@@ -669,12 +680,13 @@ local function wrap(spec, window_view)
         input, extent, needs_snowman, needs_notifications, needs_tray = frame.desktop, frame, false, false, false
         frame.icon_set, frame.icon_requests = {}, {}
         app_image_allowed, clipboard_image_allowed = false, nil
+        screenshot_source = frame.screenshot_size and {} or nil
         local tree = view()
         input, extent = nil, nil
         local nodes = {}
         in_window_view = window_view == true
         resolve(tree, 0, 0, frame.width, frame.height, nodes, 0)
-        in_window_view = false
+        screenshot_source, in_window_view = nil, false
         tray_context, portal_context = nil, nil
         return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, notification_icon_requested = frame.needs_notification_icon or false,

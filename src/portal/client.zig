@@ -7,7 +7,7 @@ const request_interface = "org.freedesktop.portal.Request";
 const response_rule = "type='signal',sender='" ++ frontend ++ "',interface='" ++ request_interface ++ "',member='Response'";
 
 /// Open the same Window/Screen picker an application would use; print its URI.
-pub fn screenshot(init: std.process.Init) !void {
+pub fn screenshot(init: std.process.Init, preview: bool) !void {
     const bus = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse return error.SessionBusUnavailable;
     defer dbus.dbus_connection_unref(bus);
     defer dbus.dbus_connection_close(bus);
@@ -60,6 +60,11 @@ pub fn screenshot(init: std.process.Init) !void {
             const out = std.Io.File.stdout();
             try out.writeStreamingAll(init.io, uri);
             try out.writeStreamingAll(init.io, "\n");
+            if (preview) {
+                const runtime = init.environ_map.get("XDG_RUNTIME_DIR") orelse return error.RuntimeDirectoryMissing;
+                const id = try @import("capture.zig").previewId(runtime, uri);
+                try @import("../resident.zig").request(init, .{ .screenshot_preview = id });
+            }
             return;
         }
     }
