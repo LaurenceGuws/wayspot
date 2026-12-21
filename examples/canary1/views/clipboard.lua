@@ -274,13 +274,12 @@ return function()
                 header = query ~= "" and "No matching clips" or "Clipboard history is empty"
             end
             local refused = status == "edit_refused" or status == "refused"
-            local search_width = math.min(272, inner_w // 2)
-            local heading = layout.row { height = title_height, gap = space.gap, children = {
-                text.new { grow = 1, style = style.label, text = header or "Clipboard history",
-                    color = refused and palette.warning_text or palette.heading, overflow = "ellipsis" },
-                searching and theme.search_box(search_width, title_height, "Search copied text…")
-                    or text.new { width = search_width, text_align = "right", color = palette.muted,
-                        text = "/  Search", padding = 0 },
+            local heading = layout.row { height = title_height, gap = space.pane_gap, children = {
+                searching and theme.search_box(list_width, title_height, "Search copied text…")
+                    or text.new { width = list_width, style = style.label, color = palette.muted,
+                        text = "Search copied text  [/]", overflow = "ellipsis" },
+                header and text.new { grow = 1, padding = 0, text_align = "right", text = header,
+                    color = refused and palette.warning_text or palette.muted, overflow = "ellipsis" },
             } }
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
                 or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"

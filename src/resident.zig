@@ -2220,7 +2220,18 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     // Both search modes use the same strip, inset seam, and first row.
     try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "f", .control = true })) == .redraw);
     const search = try Shell.render(&vm, layer, state);
-    try t.expect(search.search_field);
+    try t.expect(!initial.search_field and search.search_field);
+    for (initial.nodes[0..initial.count]) |node| {
+        try t.expect(!std.mem.eql(u8, node.bytes[0..node.len], "Clipboard history"));
+        if (std.mem.eql(u8, node.bytes[0..node.len], "Search copied text  [/]"))
+            try t.expectEqual(@as([4]u32, .{ 12, 6, 272, 34 }), .{ node.x, node.y, node.width, node.height });
+    }
+    for (search.nodes[0..search.count]) |node| {
+        if (node.action != null and node.action.? == .search_caret) {
+            try t.expectEqual(@as([4]u32, .{ 12, 6, 272, 34 }), .{ node.x, node.y, node.width, node.height });
+            break;
+        }
+    } else return error.MissingClipboardSearchField;
     for ([_]*const Shell.Frame{ &initial, &search }) |frame| {
         const painted = frame.nodes[0..frame.count];
         for (painted) |node| {
