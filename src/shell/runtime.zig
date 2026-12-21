@@ -4,7 +4,10 @@ const Lua = @import("lua_mod");
 const Render = @import("wattle_render");
 const Icons = @import("wattle_icons");
 /// Static control icons admitted by the shell’s Lua module.
-pub const ControlIcons = Icons.Catalog(&.{ .lucide_layout_grid, .lucide_clipboard, .lucide_bell });
+pub const ControlIcons = Icons.Catalog(&.{
+    .lucide_layout_grid, .lucide_clipboard, .lucide_bell,      .lucide_x,
+    .wattle_video,       .wattle_stop,      .wattle_hourglass,
+});
 /// Exact raster sizes available to the shell’s CPU painter.
 pub const control_icon_sizes = Icons.sizes;
 const RowLayout = @import("wattle_ui").RowLayout;
