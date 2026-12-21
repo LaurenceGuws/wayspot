@@ -449,7 +449,7 @@ deadline: ?u64 = null,
 startup_deadline: ?u64,
 
 /// Open one Wattle connection for all Lua layers.
-pub fn open(init: std.process.Init, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer, now: u64) !*Self {
+pub fn open(init: std.process.Init, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer, now: u64, output_capture: bool) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
     const surface_limit: u32 = Shell.max_layers + max_windows + TrayFeedModule.menu_levels + @as(u32, @intFromBool(banner != null));
@@ -466,6 +466,7 @@ pub fn open(init: std.process.Init, vm: *Shell.Runtime, plan: ?Shell.Plan, surfa
         .max_side = max_surface_side,
         .max_buffer_bytes = max_surface_bytes,
         .mapped_bytes = 96 * 1024 * 1024,
+        .output_capture = output_capture,
         .seat_name = "seat0",
         .compose_locale = "C.UTF-8",
         .clipboard = true,
@@ -753,6 +754,38 @@ pub fn closePortalPrompt(self: *Self) void {
         overlay.panel.portal_request = null;
         overlay.retire = true;
     }
+}
+
+/// Close only the effect owned by this portal route.
+pub fn closePortalPromptFor(self: *Self, purpose: Portal.Purpose) void {
+    if (self.portal_prompt) |prompt| if (prompt.request.purpose == purpose) self.closePortalPrompt();
+}
+
+/// Join an enabled Snowman output to its one live Wattle occurrence.
+pub fn castTarget(self: *const Self, output: u64) ?@import("../portal/cast_session.zig").Output {
+    if (self.watch < 0) return null;
+    const report = self.latest_report orelse return null;
+    const screens = report.captureScreens();
+    const entry = for (screens.rows()) |row| {
+        if (row.id == output) break row;
+    } else return null;
+    var result: ?@import("../portal/cast_session.zig").Output = null;
+    for (self.display.outputSnapshot()) |slot| {
+        const info = slot orelse continue;
+        if (!same(info.name, entry.name())) continue;
+        if (result != null) return null;
+        const logical = info.logical orelse return null;
+        const pixels = info.pixels orelse return null;
+        result = .{ .incarnation = report.project(info.name).incarnation, .target = .{
+            .output = output,
+            .occurrence = @backingInt(info.id),
+            .origin = .{ logical.x, logical.y },
+            .logical = .{ .width = logical.width, .height = logical.height },
+            .pixels = .{ .width = pixels.width, .height = pixels.height },
+            .scale = info.scale,
+        } };
+    }
+    return result;
 }
 
 /// Replace the picker with a selector on the exact user-selected output.
@@ -3074,7 +3107,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     if (panel.config.on_key != null and panel.keyboard == .idle) {
                         try self.requestKeyboard(panel, target.keyboard_capture, now);
                     }
-                } else if (target == .portal_region or target == .portal_region_capture) {
+                } else if (target == .portal_screen or target == .portal_cancel or target == .portal_region or target == .portal_region_capture) {
+                    // The portal owns picker teardown. Screen capture still
+                    // waits for the compositor to acknowledge its destruction.
                     self.sendAction(panel, target, now);
                 } else if (panel.keyboard == .focused) {
                     if (self.popupPanel(panel) != null) {

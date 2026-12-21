@@ -29,7 +29,7 @@ pub const Service = struct {
 
     /// Cancel the prompt and in-flight still before closing D-Bus.
     pub fn close(self: *Service, io: std.Io, panel: ?*LayerSurface) void {
-        if (panel) |layer| layer.closePortalPrompt();
+        if (panel) |layer| layer.closePortalPromptFor(.screenshot);
         if (self.capture) |*capture| capture.finish(io, false);
         self.bus.close();
     }
@@ -73,7 +73,7 @@ pub const Service = struct {
         const ticket = if (self.bus.request.view()) |request| request.ticket else null;
         if (self.prompt != null and self.prompt != ticket) {
             self.prompt = null;
-            if (panel) |layer| layer.closePortalPrompt();
+            if (panel) |layer| layer.closePortalPromptFor(.screenshot);
         }
         if (self.capture) |*capture| {
             if (!capture.retiring and (ticket != capture.ticket or now >= capture.deadline)) {

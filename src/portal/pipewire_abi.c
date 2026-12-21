@@ -17,6 +17,11 @@ struct pw_stream *wayspot_pw_source(struct pw_main_loop *loop, const char *name,
     return pw_stream_new_simple(pw_main_loop_get_loop(loop), name, properties, events, data);
 }
 
+int wayspot_pw_fd(struct pw_main_loop *loop)
+{
+    return pw_loop_get_fd(pw_main_loop_get_loop(loop));
+}
+
 int wayspot_pw_iterate(struct pw_main_loop *loop, int timeout_ms)
 {
     return pw_loop_iterate(pw_main_loop_get_loop(loop), timeout_ms);

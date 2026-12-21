@@ -952,7 +952,7 @@ pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Fram
         });
     }
     if (state.portal_request) |request| {
-        try out.print(",portal_request={{ticket={d},target='{t}',phase='{t}',area_enabled={},app_id=", .{ request.ticket, request.target, request.phase, request.area_enabled });
+        try out.print(",portal_request={{ticket={d},target='{t}',phase='{t}',purpose='{t}',area_enabled={},app_id=", .{ request.ticket, request.target, request.phase, request.purpose, request.area_enabled });
         try literal(&out, request.appId());
         var app_label: [80]u8 = undefined;
         try out.writeAll(",app_label=");

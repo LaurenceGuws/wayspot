@@ -36,12 +36,16 @@ pub fn permits(requested: Target, selected: Target) bool {
 /// Consent is single-use and precedes any pixel acquisition.
 pub const Phase = enum { choosing, capturing };
 
+/// The effect owned by the caller, never chosen by Lua.
+pub const Purpose = enum { screenshot, screencast };
+
 /// Minimal, owned data for a consent view. Empty app IDs are valid for host apps.
 pub const View = struct {
     ticket: Ticket,
     phase: Phase = .choosing,
     target: Target,
     area_enabled: bool = false,
+    purpose: Purpose = .screenshot,
     app: [160]u8 = undefined,
     app_len: usize,
 

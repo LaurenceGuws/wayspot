@@ -88,6 +88,11 @@ pub const Session = struct {
         return true;
     }
 
+    /// Borrow the exact selection while waiting for the compositor fence.
+    pub fn approvedOutput(self: *const Session) ?Output {
+        return if (self.phase == .approved) self.phase.approved.output else null;
+    }
+
     /// Start a worker only after the compositor acknowledged prompt removal.
     /// The caller supplies the current output inventory entry, never a fallback.
     pub fn afterPromptGone(self: *Session, ticket: Ticket, current: ?Output, now: u64) ?Grant {

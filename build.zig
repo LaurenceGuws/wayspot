@@ -27,6 +27,13 @@ pub fn build(b: *Build) void {
     product.addImport("wattle_data_control", clipboard);
     tests.addImport("wattle_data_control", clipboard);
     addDependencies(b, target, optimize, wattle, product, tests);
+    const native_cast = b.option(bool, "native-screencast", "Compile the opt-in Wayspot ScreenCast resident owner") orelse false;
+    const cast_proof = b.option(bool, "screencast-proof", "Build the private Wattle-to-PipeWire witnesses") orelse false;
+    const features = b.addOptions();
+    features.addOption(bool, "native_screencast", native_cast);
+    for ([_]*Build.Module{ product, tests }) |root| root.addOptions("wayspot_features", features);
+    const producer = if (native_cast or cast_proof) addPipeWire(b, target, optimize) else null;
+    if (native_cast) for ([_]*Build.Module{ product, tests }) |root| root.addImport("pipewire_source", producer.?);
 
     const Link = enum { auto, system, bundled };
     const lua_link = b.option(Link, "lua-link", "auto: compatible host system else pinned bundled; system: require it; bundled: pinned source") orelse .auto;
@@ -59,19 +66,20 @@ pub fn build(b: *Build) void {
     // Wattle's independent legacy comparison remains in its default graph.
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     addChecks(b, test_step);
-    if (b.option(bool, "screencast-proof", "Build the private Wattle-to-PipeWire witness") orelse false) {
-        addScreenCastProof(b, target, optimize, wallpaper_window, product, test_step);
-    }
+    if (cast_proof) addScreenCastProof(b, target, optimize, wallpaper_window, product, test_step, producer.?);
 }
 
-fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, window: *Build.Module, product: *Build.Module, tests: *Build.Step) void {
+fn addPipeWire(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *Build.Module {
     const translate = b.addTranslateC(.{ .root_source_file = b.path("src/portal/pipewire_abi.h"), .target = target, .optimize = optimize });
     translate.linkSystemLibrary("libpipewire-0.3", .{});
-    const abi = translate.createModule();
     const producer = rootModule(b, target, optimize, "src/portal/pipewire_source.zig");
-    producer.addImport("pipewire_c", abi);
+    producer.addImport("pipewire_c", translate.createModule());
     producer.linkSystemLibrary("libpipewire-0.3", .{});
     producer.addCSourceFile(.{ .file = b.path("src/portal/pipewire_abi.c"), .flags = &.{"-std=gnu11"} });
+    return producer;
+}
+
+fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, window: *Build.Module, product: *Build.Module, tests: *Build.Step, producer: *Build.Module) void {
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = producer })).step);
     const probe = rootModule(b, target, optimize, "src/portal/pipewire_proof.zig");
     probe.addImport("pipewire_source", producer);

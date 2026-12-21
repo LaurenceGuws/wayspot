@@ -6,6 +6,7 @@
 
 struct pw_stream *wayspot_pw_source(struct pw_main_loop *loop, const char *name,
                                    const struct pw_stream_events *events, void *data);
+int wayspot_pw_fd(struct pw_main_loop *loop);
 int wayspot_pw_iterate(struct pw_main_loop *loop, int timeout_ms);
 int wayspot_pw_connect(struct pw_stream *stream, uint32_t width, uint32_t height);
 int wayspot_pw_buffers(struct pw_stream *stream, const struct spa_pod *format,

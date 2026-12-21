@@ -49,6 +49,11 @@ pub const Service = struct {
 
     /// Acquire the backend without queueing behind an existing owner.
     pub fn open() !Service {
+        return openNamed(backend);
+    }
+
+    /// Independent route for the resident to coexist with its Screenshot owner.
+    pub fn openNamed(name: [:0]const u8) !Service {
         const connection = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse return error.SessionBusUnavailable;
         errdefer disconnect(connection);
         dbus.dbus_connection_set_exit_on_disconnect(connection, 0);
@@ -65,7 +70,7 @@ pub const Service = struct {
                 service.setOwner(codec.string(&iter));
             }
         } else |_| {}
-        if (dbus.dbus_bus_request_name(connection, backend, dbus.DBUS_NAME_FLAG_DO_NOT_QUEUE, null) != dbus.DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER)
+        if (dbus.dbus_bus_request_name(connection, name, dbus.DBUS_NAME_FLAG_DO_NOT_QUEUE, null) != dbus.DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER)
             return error.PortalNameUnavailable;
         return service;
     }

@@ -160,7 +160,7 @@ local modules = {
             local context = portal_context
             assert(context, "portal consent context missing")
             if not context.request then
-                context.request = { app_id = view.app_id, app_label = view.app_label, target = view.target, generation = view.ticket, area_enabled = view.area_enabled }
+                context.request = { app_id = view.app_id, app_label = view.app_label, target = view.target, purpose = view.purpose, generation = view.ticket, area_enabled = view.area_enabled }
                 context.ticket = view.ticket
             end
             return context.request

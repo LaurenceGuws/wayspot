@@ -6,6 +6,8 @@ const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
 const ScreenshotPreview = @import("portal/preview.zig");
 const Portal = @import("portal/root.zig").Service;
+const native_screencast = @import("wayspot_features").native_screencast;
+const NativeCast = if (native_screencast) @import("portal/cast_resident.zig").Service else void;
 const RecordingJob = @import("portal/record_job.zig");
 const Notification = @import("notifications/root.zig").Service;
 const wallpaper_service = @import("wallpaper/service.zig");
@@ -32,6 +34,8 @@ const PollSet = std.enums.EnumArray(enum {
     notifications,
     portal_bus,
     portal_child,
+    cast_bus,
+    cast_pipewire,
     screenshot_preview,
     tray,
     tray_feed,
@@ -54,6 +58,7 @@ pub const Config = struct {
     picker: bool = true,
     notifications: bool = true,
     portal: ?SurfaceName = null,
+    screencast: bool = false,
     screenshot_preview: ?SurfaceName = null,
     screenshot_region: ?SurfaceName = null,
     recording: bool = false,
@@ -164,6 +169,9 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.notifications = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "portal")) {
             config.portal = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
+        } else if (std.mem.eql(u8, key, "screencast")) {
+            config.screencast = entry.value.boolean() orelse return error.ExpectedBoolean;
+            if (config.screencast and !native_screencast) return error.ScreenCastNotCompiled;
         } else if (std.mem.eql(u8, key, "screenshot_region")) {
             config.screenshot_region = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "screenshot_preview")) {
@@ -227,6 +235,7 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             if (std.meta.eql(target, surface.name) and surface.role == .layer) break;
         } else return error.PortalRequiresNamedSurface;
     }
+    if (config.screencast and config.portal == null) return error.ScreenCastRequiresPortalPicker;
     if (config.screenshot_region) |target| {
         const picker = config.portal orelse return error.ScreenshotRegionRequiresPortal;
         if (std.mem.eql(u8, picker.slice(), target.slice())) return error.InvalidRegionLayer;
@@ -337,7 +346,7 @@ fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
 }
 
 fn sameServices(startup: Config, next: Config) bool {
-    if (startup.notifications != next.notifications or startup.tray != next.tray or startup.recording != next.recording or
+    if (startup.notifications != next.notifications or startup.tray != next.tray or startup.recording != next.recording or startup.screencast != next.screencast or
         !optionalTextEqual(if (startup.screenshot_preview) |*name| name.slice() else null, if (next.screenshot_preview) |*name| name.slice() else null) or
         !optionalTextEqual(if (startup.screenshot_region) |*name| name.slice() else null, if (next.screenshot_region) |*name| name.slice() else null) or
         !std.meta.eql(startup.portal, next.portal) or !std.meta.eql(startup.tray_item, next.tray_item) or !std.mem.eql(u8, startup.icon_theme, next.icon_theme)) return false;
@@ -384,7 +393,7 @@ const Reload = struct {
                 self.reuse_layers = try current.reloadViews(&self.vm, plan, config.surfaces, config.notification_banner);
                 if (self.reuse_layers) return self;
             }
-            const candidate = try LayerSurface.open(init, &self.vm, plan, config.surfaces, config.notification_banner, now(init.io));
+            const candidate = try LayerSurface.open(init, &self.vm, plan, config.surfaces, config.notification_banner, now(init.io), config.screencast);
             candidate.staging = true;
             candidate.portal_region_name = config.screenshot_region;
             self.layer = candidate;
@@ -476,7 +485,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     defer if (active_profile) |profile| profile.deinit(init.gpa);
     var config_generation: u64 = 1;
     var reload_error: ?[]const u8 = null;
-    var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, &vm, layer_plan, config.surfaces, config.notification_banner, now(init.io)) catch |err| blk: {
+    var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, &vm, layer_plan, config.surfaces, config.notification_banner, now(init.io), config.screencast) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
@@ -495,6 +504,13 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         };
     } else null;
     defer if (portal) |*service| service.close(init.io, layer);
+    var screencast: if (native_screencast) ?NativeCast else void = if (native_screencast)
+        (if (config.screencast and layer != null) NativeCast.open(config.portal.?) catch |err| blk: {
+            std.log.warn("ScreenCast portal unavailable: {t}", .{err});
+            break :blk null;
+        } else null)
+    else {};
+    defer if (native_screencast) if (screencast) |*service| service.close(layer);
     if (layer) |panel| if (app_icons) |*cache| {
         panel.app_icons = cache;
     };
@@ -515,6 +531,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     std.log.info("WAYSPOT | powered by Zig | Startup: {d} µs (resident entry -> event loop)", .{startup_us});
     while (true) {
         const tick = now(init.io);
+        if (native_screencast) if (screencast) |*service| service.advance(init, layer, tick) catch |err| {
+            std.log.warn("ScreenCast route retired: {t}", .{err});
+            service.close(layer);
+            screencast = null;
+        };
         if (portal) |*service| service.advance(init, layer, tick) catch |err| {
             std.log.warn("portal retired: {t}", .{err});
             service.close(init.io, layer);
@@ -830,6 +851,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 shorten(&timeout, if (panel.screenCaptureReady(pending_start.barrier)) 0 else pending_start.expires -| time);
             } else record_start = null;
         }
+        if (native_screencast) if (screencast) |*service| if (service.wake(time)) |ms| shorten(&timeout, ms);
         if (portal) |*service| {
             if (service.bus_ready or service.child_ready) shorten(&timeout, 0);
             if (service.wake()) |end| shorten(&timeout, end -| time);
@@ -885,12 +907,21 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             portal = null;
             break :blk pollFd(-1);
         } else pollFd(-1);
+        const cast_bus = if (native_screencast) (if (screencast) |*service| service.busPoll() catch |err| blk: {
+            std.log.warn("ScreenCast socket retired: {t}", .{err});
+            service.close(layer);
+            screencast = null;
+            break :blk pollFd(-1);
+        } else pollFd(-1)) else pollFd(-1);
+        const cast_pipewire = if (native_screencast) (if (screencast) |*service| pollFd(service.pipewireFd()) else pollFd(-1)) else pollFd(-1);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
             .client = pollFd(control.client),
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
             .portal_bus = portal_bus,
+            .cast_bus = cast_bus,
+            .cast_pipewire = cast_pipewire,
             .portal_child = pollFd(if (portal) |*service| service.childFd() else -1),
             .screenshot_preview = pollFd(preview.fd),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
@@ -918,6 +949,9 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             service.bus_ready = service.bus_ready or fds.get(.portal_bus).revents != 0;
             service.child_ready = service.child_ready or fds.get(.portal_child).revents != 0;
         }
+        if (native_screencast) if (screencast) |*service| {
+            service.bus_ready = service.bus_ready or fds.get(.cast_bus).revents != 0;
+        };
         preview_ready = fds.get(.screenshot_preview).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;

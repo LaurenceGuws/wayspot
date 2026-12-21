@@ -6,6 +6,8 @@ const Self = @This();
 
 /// One bounded packed BGRx raster, negotiated without implicit transforms.
 pub const Extent = struct { width: u32, height: u32 };
+/// Byte order of already approved capture pixels, not a negotiated media type.
+pub const Packing = enum { bgrx, rgb };
 const max_side = 4096;
 const max_bytes = 40 * 1024 * 1024;
 
@@ -54,6 +56,11 @@ pub fn close(self: *Self) void {
     self.* = undefined;
 }
 
+/// Borrow the PipeWire loop descriptor for the resident reactor.
+pub fn fd(self: *const Self) i32 {
+    return c.wayspot_pw_fd(self.loop);
+}
+
 /// Drive one producer turn before rechecking the caller's stop/deadline.
 pub fn advance(self: *Self, timeout_ms: u16) !void {
     const result = c.wayspot_pw_iterate(self.loop, timeout_ms);
@@ -83,10 +90,16 @@ pub fn streaming(self: *const Self) bool {
 
 /// Refresh the single full frame. The capture mapping may immediately retire.
 pub fn offer(self: *Self, bytes: []const u8, stride: usize, presentation_ns: u64) !void {
-    if (stride != self.stride or bytes.len != self.latest.len) return error.PipeWireFrameLayout;
+    return self.offerPacked(bytes, stride, presentation_ns, .bgrx);
+}
+
+/// Copy one complete packed raster, converting RGB888 only when advertised.
+pub fn offerPacked(self: *Self, bytes: []const u8, stride: usize, presentation_ns: u64, packing: Packing) !void {
+    const expected_stride = if (packing == .bgrx) self.stride else self.extent.width * 3;
+    if (stride != expected_stride or bytes.len != @as(usize, expected_stride) * self.extent.height) return error.PipeWireFrameLayout;
     const time = std.math.cast(i64, presentation_ns) orelse return error.PipeWireFrameTime;
     if (self.time) |prior| if (time <= prior) return error.PipeWireFrameTime;
-    @memcpy(self.latest, bytes);
+    if (packing == .bgrx) @memcpy(self.latest, bytes) else expandRgb(self.latest, bytes);
     self.time = time;
 }
 
@@ -164,6 +177,20 @@ fn reject(self: *Self, buffer: *c.pw_buffer) void {
     self.failure = true;
     if (c.pw_stream_return_buffer(self.stream.?, buffer) < 0)
         std.log.warn("PipeWire rejected buffer could not be returned", .{});
+}
+
+fn expandRgb(dest: []u8, source: []const u8) void {
+    std.debug.assert(dest.len % 4 == 0 and dest.len / 4 * 3 == source.len);
+    for (0..dest.len / 4) |i| {
+        const rgb = source[i * 3 ..][0..3];
+        dest[i * 4 ..][0..4].* = .{ rgb[2], rgb[1], rgb[0], 255 };
+    }
+}
+
+test "packed RGB bytes expand to BGRx with no uninitialized spare channel" {
+    var pixels: [8]u8 = undefined;
+    expandRgb(&pixels, &.{ 48, 64, 191, 22, 190, 84 });
+    try std.testing.expectEqualSlices(u8, &.{ 191, 64, 48, 255, 84, 190, 22, 255 }, &pixels);
 }
 
 test "packed raster bounds reject zero and over-budget shapes" {

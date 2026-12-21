@@ -29,7 +29,7 @@ local function choices(label, rows, caption, action, offset)
 end
 
 return function()
-    local offset, maximum, latest = 0, 0, nil
+    local offset, maximum, latest, latest_purpose = 0, 0, nil, nil
     return layer.new {
         edge = "center", level = "overlay",
         width = 552, height = 300,
@@ -50,9 +50,10 @@ return function()
                 latest = nil
                 return text.new { text = "No screenshot request", fill = palette.surface }
             end
-            if latest ~= request.generation then
-                latest, offset = request.generation, 0
+            if latest ~= request.generation or latest_purpose ~= request.purpose then
+                latest, latest_purpose, offset = request.generation, request.purpose, 0
             end
+            local sharing = request.purpose == "screencast"
             local app = request.app_id == "" and "A desktop application" or request.app_label
             local columns = {}
             maximum = 0
@@ -78,8 +79,8 @@ return function()
             local body = layout.column {
                 padding = inset, gap = 6, fill = palette.surface,
                 children = {
-                    text.new { height = 26, text = "Share a screenshot", color = palette.heading, text_align = "left" },
-                    text.new { height = 24, text = app .. " is asking for a screenshot.", color = palette.subheading, text_align = "left", overflow = "ellipsis" },
+                    text.new { height = 26, text = sharing and "Share a screen" or "Share a screenshot", color = palette.heading, text_align = "left" },
+                    text.new { height = 24, text = app .. (sharing and " is asking to share a screen." or " is asking for a screenshot."), color = palette.subheading, text_align = "left", overflow = "ellipsis" },
                     layout.row { height = 174, gap = 10, children = columns },
                     button.new { height = 30, style = theme.styles.button, text = "Cancel", action = portal.cancel(request) },
                 },
