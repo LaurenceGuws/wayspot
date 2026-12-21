@@ -60,11 +60,11 @@ pub fn build(b: *Build) void {
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     addChecks(b, test_step);
     if (b.option(bool, "screencast-proof", "Build the private Wattle-to-PipeWire witness") orelse false) {
-        addScreenCastProof(b, target, optimize, wallpaper_window, test_step);
+        addScreenCastProof(b, target, optimize, wallpaper_window, product, test_step);
     }
 }
 
-fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, window: *Build.Module, tests: *Build.Step) void {
+fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, window: *Build.Module, product: *Build.Module, tests: *Build.Step) void {
     const translate = b.addTranslateC(.{ .root_source_file = b.path("src/portal/pipewire_abi.h"), .target = target, .optimize = optimize });
     translate.linkSystemLibrary("libpipewire-0.3", .{});
     const abi = translate.createModule();
@@ -82,7 +82,20 @@ fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.bui
         .use_llvm = true,
         .use_lld = false,
     });
-    b.step("screencast-proof-build", "Install only the opt-in ScreenCast witness").dependOn(&b.addInstallArtifact(artifact, .{}).step);
+    const proof_step = b.step("screencast-proof-build", "Install only the opt-in ScreenCast witnesses");
+    proof_step.dependOn(&b.addInstallArtifact(artifact, .{}).step);
+    const portal = rootModule(b, target, optimize, "src/cast_portal_proof.zig");
+    portal.addImport("pipewire_source", producer);
+    portal.addImport("wattle_window", window);
+    portal.addImport("wattle_render", product.import_table.get("wattle_render").?);
+    portal.addImport("dbus_c", product.import_table.get("dbus_c").?);
+    portal.linkSystemLibrary("dbus-1", .{});
+    proof_step.dependOn(&b.addInstallArtifact(b.addExecutable(.{
+        .name = "wayspot-cast-portal-proof",
+        .root_module = portal,
+        .use_llvm = true,
+        .use_lld = false,
+    }), .{}).step);
 }
 
 fn rootModule(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, path: []const u8) *Build.Module {
