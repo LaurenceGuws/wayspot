@@ -52,6 +52,8 @@ const Panel = struct {
     config: Shell.Layer,
     output: [96]u8 = undefined,
     output_len: usize,
+    output_id: ?Window.OutputId = null,
+    plan_vm: ?*Shell.Runtime = null,
     surface: *Window.Surface,
     presentation: Presentation,
     search: SearchField = .{},
@@ -309,6 +311,12 @@ const Panel = struct {
         panel.visible_image = null;
         panel.surface.destroy() catch |err| std.log.warn("layer surface retirement: {t}", .{err});
         panel.presentation.resetPainters();
+        panel.releasePlan();
+    }
+
+    fn releasePlan(panel: *Panel) void {
+        if (panel.plan_vm) |vm| panel.config.release(panel.allocator, &vm.vm);
+        panel.plan_vm = null;
     }
 };
 
@@ -320,6 +328,7 @@ const Popup = struct {
     children: [TrayFeedModule.menu_levels - 1]*Panel = undefined,
     depth: usize = 0,
     pending: ?struct { level: i32, generation: u64, row: render.Rect } = null,
+    previous_plan: ?struct { vm: *Shell.Runtime, spec: Shell.Layer } = null,
 
     fn active(live: *Popup) *Panel {
         return if (live.depth == 0) &live.panel else live.children[live.depth - 1];
@@ -339,6 +348,7 @@ const Popup = struct {
     fn close(live: *Popup, allocator: std.mem.Allocator) void {
         while (live.depth != 0) live.closeChild(allocator);
         live.panel.close();
+        if (live.previous_plan) |owned| owned.spec.release(allocator, &owned.vm.vm);
     }
 };
 
@@ -379,7 +389,6 @@ const WindowNames = struct {
 };
 
 allocator: std.mem.Allocator,
-arena: std.mem.Allocator,
 plan: ?Shell.Plan,
 surfaces: []const Shell.NamedSurface,
 windows: [max_windows]?Toplevel = @splat(null),
@@ -399,6 +408,7 @@ panels: [Shell.max_layers]?Panel = @splat(null),
 popup: ?Popup = null,
 next_tray_popup: ?TrayPopupIntent = null,
 mounted: bool = false,
+output_ids: [Window.output_capacity]?Window.OutputId = @splat(null),
 staging: bool = false,
 notifications: ?*const Notification = null,
 notification_count: ?u8 = null,
@@ -419,6 +429,7 @@ tray_watcher: ?*TrayWatcher = null,
 endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 watch_attempted: bool = false,
+latest_report: ?Snowman.Report = null,
 receipt: i32 = -1,
 receipt_target: Snowman.Target = undefined,
 paste: ?SearchPaste = null,
@@ -433,7 +444,7 @@ deadline: ?u64 = null,
 startup_deadline: ?u64,
 
 /// Open one Wattle connection for all Lua layers.
-pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer, now: u64) !*Self {
+pub fn open(init: std.process.Init, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer, now: u64) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
     const surface_limit: u32 = Shell.max_layers + max_windows + TrayFeedModule.menu_levels + @as(u32, @intFromBool(banner != null));
@@ -443,7 +454,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
         .max_total_texture_bytes = 32 * 1024 * 1024,
     } });
     errdefer renderer.deinit();
-    self.* = .{ .allocator = init.gpa, .arena = arena, .environment = init.environ_map, .plan = plan, .surfaces = surfaces, .banner_spec = banner, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
+    self.* = .{ .allocator = init.gpa, .environment = init.environ_map, .plan = plan, .surfaces = surfaces, .banner_spec = banner, .vm = vm, .domain = wattle.Domain.init(1), .renderer = renderer, .startup_deadline = now + 3000 };
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
         .surfaces = surface_limit,
         .buffers_per_surface = 3,
@@ -460,6 +471,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
 /// Retire each surface before closing their shared display and feed.
 pub fn close(self: *Self) void {
     Snowman.close(self.watch);
+    if (self.latest_report) |report| report.deinit();
     Snowman.close(self.receipt);
     self.cancelPlacement();
     self.closeClipboardRequest();
@@ -516,27 +528,30 @@ fn sameRole(before: Shell.Layer, after: Shell.Layer) bool {
 
 /// A view-only reload keeps the mapped roles and their exclusive zones. Compose
 /// all replacements against current output data before publishing any of them.
-pub fn reloadViews(self: *Self, arena: std.mem.Allocator, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer) !bool {
+pub fn reloadViews(self: *Self, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer) !bool {
     if (!self.mounted or (banner != null) != (self.banner_spec != null)) return false;
-    const layers = (try self.resolveLayers(plan, arena, vm)) orelse return false;
+    const layers = (try self.resolveLayers(plan, vm)) orelse return false;
+    const owned = if (plan) |value| value == .outputs else false;
+    var committed = false;
+    defer if (owned and !committed) {
+        for (layers.items[0..layers.count]) |spec| spec.release(self.allocator, &vm.vm);
+    };
     const Change = struct { panel: *Panel, spec: Shell.Layer, frame: Shell.Frame };
     const changes = try self.allocator.alloc(Change, layers.count + @as(usize, @intFromBool(self.banner != null)));
     defer self.allocator.free(changes);
     var count: usize = 0;
-    for (&self.panels, 0..) |*slot, i| {
-        if (i >= layers.count) {
-            if (slot.* != null) return false;
-            continue;
-        }
-        const panel = if (slot.*) |*value| value else return false;
-        const spec = layers.items[i];
-        if (panel.surface.closed or panel.surface.presents == 0 or
-            !sameRole(panel.config, spec) or !same(panel.output[0..panel.output_len], spec.output orelse
-            self.firstOutput() orelse return false)) return false;
+    for (&self.panels) |*slot| {
+        const panel = if (slot.*) |*value| value else continue;
+        const spec = for (layers.items[0..layers.count]) |desired| {
+            const name = desired.output orelse self.firstOutput() orelse return false;
+            if (same(panel.output[0..panel.output_len], name)) break desired;
+        } else return false;
+        if (panel.surface.closed or panel.surface.presents == 0 or !sameRole(panel.config, spec)) return false;
         changes[count].panel = panel;
         changes[count].spec = spec;
         count += 1;
     }
+    if (count != layers.count) return false;
     if (self.banner) |panel| {
         const spec = banner orelse return false;
         if (panel.surface.closed or panel.surface.presents == 0 or !sameRole(panel.config, spec)) return false;
@@ -575,7 +590,9 @@ pub fn reloadViews(self: *Self, arena: std.mem.Allocator, vm: *Shell.Runtime, pl
     for (changes[0..count]) |*change| {
         const panel = change.panel;
         if (!optionalTextEqual(panel.config.monospace_font, change.spec.monospace_font)) panel.presentation.resetPainters();
+        panel.releasePlan();
         panel.config = change.spec;
+        if (owned and panel != self.banner) panel.plan_vm = vm;
         panel.view = change.frame;
         panel.search_active = change.frame.search_field;
         panel.pressed = null;
@@ -585,7 +602,7 @@ pub fn reloadViews(self: *Self, arena: std.mem.Allocator, vm: *Shell.Runtime, pl
         panel.surface.invalidate();
     }
     self.vm = vm;
-    self.arena = arena;
+    committed = true;
     self.plan = plan;
     self.surfaces = surfaces;
     self.banner_spec = banner;
@@ -1096,7 +1113,7 @@ pub fn observe(self: *Self) !void {
     var buffer: [Snowman.max_reply]u8 = undefined;
     const bytes = (try Snowman.receive(self.watch, &buffer)) orelse return;
     const report = try Snowman.Report.init(self.allocator, bytes);
-    defer report.deinit();
+    errdefer report.deinit();
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         const current = report.project(panel.output[0..panel.output_len]);
         if (panel.snapshot) |*previous| {
@@ -1120,6 +1137,8 @@ pub fn observe(self: *Self) !void {
         self.refreshTransient(panel);
     };
     if (self.popup) |*live| if (live.active().view.snowman) self.refreshPopup();
+    if (self.latest_report) |previous| previous.deinit();
+    self.latest_report = report;
 }
 
 fn popupPanel(self: *Self, parent: *Panel) ?*Panel {
@@ -1349,6 +1368,8 @@ pub fn setTray(self: *Self, watcher: ?*TrayWatcher, feed: ?*TrayFeed) void {
 /// Lose the optional feed without losing any Wattle surfaces.
 pub fn snowmanUnavailable(self: *Self) void {
     Snowman.close(self.watch);
+    if (self.latest_report) |report| report.deinit();
+    self.latest_report = null;
     Snowman.close(self.receipt);
     self.watch = -1;
     self.receipt = -1;
@@ -1883,7 +1904,7 @@ pub fn wait(self: *const Self, now: u64) ?u64 {
     return if (timeout) |end| end -| now else null;
 }
 
-fn resolveLayers(self: *Self, plan: ?Shell.Plan, arena: std.mem.Allocator, vm: *Shell.Runtime) !?Shell.Layers {
+fn resolveLayers(self: *Self, plan: ?Shell.Plan, vm: *Shell.Runtime) !?Shell.Layers {
     var outputs: [Window.output_capacity]Shell.Output = undefined;
     var count: usize = 0;
     for (self.display.outputSnapshot()) |slot| {
@@ -1909,7 +1930,7 @@ fn resolveLayers(self: *Self, plan: ?Shell.Plan, arena: std.mem.Allocator, vm: *
             layers.items[0] = spec;
             break :blk layers;
         },
-        .outputs => |factory| try Shell.plan(vm, arena, factory, outputs[0..count]),
+        .outputs => |factory| try Shell.plan(vm, self.allocator, factory, outputs[0..count]),
     };
 }
 
@@ -1960,14 +1981,99 @@ fn layerRole(spec: Shell.Layer, namespace: [:0]const u8) @FieldType(Window.Role,
     };
 }
 
+fn outputIds(self: *const Self) [Window.output_capacity]?Window.OutputId {
+    var ids: [Window.output_capacity]?Window.OutputId = @splat(null);
+    for (self.display.outputSnapshot(), &ids) |slot, *id| if (slot) |output| {
+        if (output.name.len != 0 and output.name.len <= 96) id.* = output.id;
+    };
+    return ids;
+}
+
+fn findPanel(self: *Self, id: Window.OutputId) ?*Panel {
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.output_id == id) return panel;
+    };
+    return null;
+}
+
+fn retirePanel(self: *Self, slot: *?Panel) void {
+    const panel = &slot.*.?;
+    if (self.popupPanel(panel) != null) self.closePopup();
+    panel.close();
+    slot.* = null;
+}
+
 fn mount(self: *Self) !bool {
-    const layers = (try self.resolveLayers(self.plan, self.arena, self.vm)) orelse return false;
+    self.output_ids = self.outputIds();
+    return self.syncPanels();
+}
+
+fn syncPanels(self: *Self) !bool {
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.surface.closed or (panel.output_id != null and
+            std.mem.indexOfScalar(?Window.OutputId, &self.output_ids, panel.output_id) == null))
+            self.retirePanel(slot);
+    };
+
+    const layers = (try self.resolveLayers(self.plan, self.vm)) orelse return false;
+    const owned = if (self.plan) |value| value == .outputs else false;
+    var adopted: [Shell.max_layers]bool = @splat(false);
+    defer if (owned) {
+        for (layers.items[0..layers.count], adopted[0..layers.count]) |spec, live| {
+            if (!live) spec.release(self.allocator, &self.vm.vm);
+        }
+    };
+
     const default_output = self.firstOutput() orelse return false;
-    for (layers.items[0..layers.count], 0..) |spec, i| {
+    const snapshot = self.display.outputSnapshot();
+    var ids: [Shell.max_layers]Window.OutputId = undefined;
+    for (layers.items[0..layers.count], ids[0..layers.count]) |spec, *id| {
+        const name = spec.output orelse default_output;
+        id.* = for (snapshot) |entry| {
+            const output = entry orelse continue;
+            if (same(output.name, name)) break output.id;
+        } else return error.LayerOutputMissing;
+    }
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.output_id) |id| if (std.mem.indexOfScalar(Window.OutputId, ids[0..layers.count], id) == null) {
+            self.retirePanel(slot);
+        };
+    };
+    for (layers.items[0..layers.count], ids[0..layers.count], adopted[0..layers.count]) |spec, id, *live| {
+        if (self.findPanel(id)) |existing| {
+            if (sameRole(existing.config, spec)) {
+                if (!owned) continue;
+                if (!optionalTextEqual(existing.config.monospace_font, spec.monospace_font))
+                    existing.presentation.resetPainters();
+                if (self.popup) |*popup| {
+                    if (popup.parent == existing and popup.previous_plan == null) {
+                        if (existing.plan_vm) |vm| {
+                            popup.previous_plan = .{ .vm = vm, .spec = existing.config };
+                            existing.plan_vm = null;
+                        }
+                    }
+                }
+                existing.releasePlan();
+                existing.config = spec;
+                existing.plan_vm = self.vm;
+                existing.refresh(self.vm);
+                live.* = true;
+                continue;
+            }
+            for (&self.panels) |*slot| if (slot.*) |*panel| {
+                if (panel == existing) {
+                    self.retirePanel(slot);
+                    break;
+                }
+            };
+        }
         const name = spec.output orelse default_output;
         const output = self.display.outputNamed(name) orelse return error.LayerOutputMissing;
         var role = layerRole(spec, "wayspot-shell");
         role.output = output;
+        const slot = for (&self.panels) |*slot| {
+            if (slot.* == null) break slot;
+        } else return error.LayerLimit;
         const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer = role });
         var panel: Panel = .{
             .allocator = self.allocator,
@@ -1975,6 +2081,9 @@ fn mount(self: *Self) !bool {
             .surface = surface,
             .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
             .output_len = name.len,
+            .output_id = id,
+            .plan_vm = if (owned) self.vm else null,
+            .snapshot = if (self.latest_report) |report| report.project(name) else null,
             .notifications = self.notifications,
             .apps = self.apps,
             .catalogue = self.catalogue,
@@ -1983,7 +2092,8 @@ fn mount(self: *Self) !bool {
             .tray_feed = if (self.tray_snapshot != null) self.tray_feed else null,
         };
         @memcpy(panel.output[0..name.len], name);
-        self.panels[i] = panel;
+        slot.* = panel;
+        live.* = true;
     }
     return true;
 }
@@ -2006,6 +2116,13 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
             std.log.info("search paste unavailable: {t}", .{err});
             break :blk null;
         };
+    }
+    if (self.mounted and !self.staging) {
+        const current = self.outputIds();
+        if (!std.meta.eql(current, self.output_ids)) {
+            self.output_ids = current;
+            if (self.syncPanels()) |_| {} else |err| std.log.warn("Lua output reconciliation rejected: {t}", .{err});
+        }
     }
     if (self.startup_deadline) |end| {
         if (self.mounted) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
@@ -2043,9 +2160,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         self.turnPanel(panel, now) catch |err| switch (err) {
             error.LayerClosed => {
                 if (self.staging) return err;
-                if (self.popupPanel(panel) != null) self.closePopup();
-                panel.close();
-                slot.* = null;
+                self.retirePanel(slot);
             },
             else => return err,
         };

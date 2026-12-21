@@ -377,10 +377,10 @@ const Reload = struct {
         const plan = layerPlan(config);
         if (plan != null or config.surfaces.len != 0 or (config.notifications and config.notification_banner != null)) {
             if (active) |current| {
-                self.reuse_layers = try current.reloadViews(self.arena.allocator(), &self.vm, plan, config.surfaces, config.notification_banner);
+                self.reuse_layers = try current.reloadViews(&self.vm, plan, config.surfaces, config.notification_banner);
                 if (self.reuse_layers) return self;
             }
-            const candidate = try LayerSurface.open(init, self.arena.allocator(), &self.vm, plan, config.surfaces, config.notification_banner, now(init.io));
+            const candidate = try LayerSurface.open(init, &self.vm, plan, config.surfaces, config.notification_banner, now(init.io));
             candidate.staging = true;
             candidate.portal_region_name = config.screenshot_region;
             self.layer = candidate;
@@ -467,7 +467,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     defer if (active_profile) |profile| profile.deinit(init.gpa);
     var config_generation: u64 = 1;
     var reload_error: ?[]const u8 = null;
-    var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, arena.allocator(), &vm, layer_plan, config.surfaces, config.notification_banner, now(init.io)) catch |err| blk: {
+    var layer: ?*LayerSurface = if (needs_display) LayerSurface.open(init, &vm, layer_plan, config.surfaces, config.notification_banner, now(init.io)) catch |err| blk: {
         std.log.warn("layer unavailable: {t}", .{err});
         break :blk null;
     } else null;
@@ -1302,6 +1302,28 @@ test "Lua output factory fits two named layers and views see configured logical 
     try t.expectEqualStrings("left:1264", first.nodes[0].bytes[0..first.nodes[0].len]);
     try t.expectEqualStrings("right:1008", second.nodes[0].bytes[0..second.nodes[0].len]);
     try t.expectEqual(1008, second.nodes[0].width);
+    for (layers.items[0..layers.count]) |spec| spec.release(arena.allocator(), &vm.vm);
+    var healthy: ?Shell.Layer = null;
+    defer if (healthy) |spec| spec.release(t.allocator, &vm.vm);
+    const output_sets = [_][]const Shell.Output{
+        &.{ .{ .name = "DP-1" }, .{ .name = "HDMI-A-1" } },
+        &.{.{ .name = "HDMI-A-1" }},
+        &.{},
+        &.{ .{ .name = "HDMI-A-1" }, .{ .name = "DP-1" } },
+    };
+    for (0..128) |cycle| {
+        const outputs = output_sets[cycle % output_sets.len];
+        const candidate = try Shell.plan(&vm, t.allocator, config.layers.?, outputs);
+        defer for (candidate.items[0..candidate.count], 0..) |spec, index| {
+            if (cycle != 0 or index != 1) spec.release(t.allocator, &vm.vm);
+        };
+        if (cycle == 0) healthy = candidate.items[1];
+        try t.expectEqual(outputs.len, candidate.count);
+        for (candidate.items[0..candidate.count], outputs) |spec, output|
+            try t.expectEqualStrings(output.name, spec.output.?);
+        const frame = try Shell.renderSized(&vm, healthy.?, 1008, 44, null);
+        try t.expectEqualStrings("HDMI-A-1:1008", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    }
 }
 
 test "Lua key can return the same focus target as a painted button" {

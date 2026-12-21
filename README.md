@@ -127,6 +127,8 @@ own the overlays. Apps and Clipboard can be toggled without clicking a bar:
 The bar uses the theme's continuous corner shape. Its `margin` sets the
 gap at the output edges, and `reserve_gap` adds space between the bar and
 windows that respect the workspace's usable area.
+When an output disconnects or returns, the resident reevaluates the output
+factory without reloading the profile. Unchanged layer roles stay mapped.
 
 The workspace island shows the current workspace on that output and occupied
 workspaces, in numeric order. Click `…` (or right-click the bar) to reveal empty

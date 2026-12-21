@@ -102,6 +102,12 @@ pub const Popup = struct {
         var on_key: ?Lua.Callback = null;
         var on_scroll: ?Lua.Callback = null;
         var key_repeat: Repeat = .off;
+        errdefer {
+            releaseCallback(vm, view);
+            releaseCallback(vm, on_key);
+            releaseCallback(vm, on_scroll);
+            releaseCallback(vm, height_for_rows);
+        }
         var fields = try value.table();
         defer fields.deinit();
         while (fields.next()) |entry| {
@@ -134,6 +140,13 @@ pub const Popup = struct {
         const h = height orelse return error.PopupConfig;
         if (w == 0 or h == 0 or @as(u64, w) * h > 512 * 1024) return error.PopupConfig;
         return .{ .width = w, .height = h, .gap = gap, .radius = radius, .corner_style = corner_style, .border = border, .height_for_rows = height_for_rows, .view = view orelse return error.PopupConfig, .on_key = on_key orelse return error.PopupConfig, .on_scroll = on_scroll, .key_repeat = key_repeat };
+    }
+
+    fn release(self: Popup, vm: *Lua) void {
+        releaseCallback(vm, self.view);
+        releaseCallback(vm, self.on_key);
+        releaseCallback(vm, self.on_scroll);
+        releaseCallback(vm, self.height_for_rows);
     }
 
     /// Root and nested menus keep the same paint options on every resize.
@@ -246,6 +259,10 @@ pub const Layer = struct {
     pub fn parse(allocator: std.mem.Allocator, vm: *Lua, value: Lua.Value) !Layer {
         var config: Layer = .{ .view = undefined };
         var has_render = false;
+        errdefer {
+            if (has_render) releaseCallback(vm, config.view);
+            config.releaseFields(allocator, vm);
+        }
         var fields = try value.table();
         defer fields.deinit();
         while (fields.next()) |entry| {
@@ -312,6 +329,20 @@ pub const Layer = struct {
             (config.fill_width and !horizontal) or (config.fill_height and horizontal))
             return error.LayerConfig;
         return config;
+    }
+
+    fn releaseFields(self: Layer, allocator: std.mem.Allocator, vm: *Lua) void {
+        if (self.output) |name| allocator.free(name);
+        if (self.monospace_font) |font| allocator.free(font);
+        releaseCallback(vm, self.on_key);
+        releaseCallback(vm, self.on_scroll);
+        if (self.popup) |popup| popup.release(vm);
+    }
+
+    /// Release a factory result after all surfaces borrowing it have retired.
+    pub fn release(self: Layer, allocator: std.mem.Allocator, vm: *Lua) void {
+        self.releaseFields(allocator, vm);
+        releaseCallback(vm, self.view);
     }
 };
 
@@ -666,7 +697,10 @@ pub const Runtime = struct {
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = max_layers * 7 + max_surfaces * 3 + 3 }, .{
+        // A topology turn can own old and candidate layer declarations together.
+        // One open popup may also borrow its parent's previous declaration.
+        const callback_limit = (2 * max_layers + 1) * 7 + max_surfaces * 3 + 3;
+        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = callback_limit }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -706,6 +740,10 @@ pub const Runtime = struct {
 
 /// Bounded number of simultaneously mounted Lua layers.
 pub const max_layers = 8;
+
+fn releaseCallback(vm: *Lua, callback: ?Lua.Callback) void {
+    if (callback) |owned| vm.release(owned) catch |err| std.log.warn("Lua callback retirement: {t}", .{err});
+}
 
 /// Startup surface declaration, either one layer or a Lua output factory.
 pub const Plan = union(enum) {
@@ -749,10 +787,12 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
     defer vm.discardResult();
     const value = try vm.callWithResult(factory, 100_000);
     var layers: Layers = .{};
+    errdefer for (layers.items[0..layers.count]) |spec| spec.release(allocator, vm);
     var entries = try value.array(max_layers);
     defer entries.deinit();
     while (entries.next()) |entry| {
         const spec = try Layer.parse(allocator, vm, entry);
+        errdefer spec.release(allocator, vm);
         const name = spec.output orelse return error.LayerOutputRequired;
         for (layers.items[0..layers.count]) |earlier| {
             if (eq(name, earlier.output.?)) return error.DuplicateLayerOutput;
