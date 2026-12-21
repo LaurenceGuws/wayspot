@@ -25,6 +25,7 @@ const posix = std.posix;
 const Self = @This();
 
 const Shell = @import("runtime.zig");
+const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
 const PortalCapture = @import("../portal/capture.zig");
 const ScreenshotPreview = @import("../portal/preview.zig");
@@ -102,6 +103,9 @@ const Panel = struct {
     windows: WindowNames = .{},
     portal_request: ?Portal.View = null,
     portal_screens: Snowman.CaptureScreens = .{},
+    region: ?Region.Drag = null,
+    view_crop: ?Region.Crop = null,
+    painted_crop: ?Region.Crop = null,
     standalone: bool = false,
     keyboard: enum { idle, requesting, focused, releasing } = .idle,
     keyboard_deadline: ?u64 = null,
@@ -144,6 +148,7 @@ const Panel = struct {
                 .visible_windows = panel.windows.items[0..panel.windows.len],
                 .portal_request = if (panel.portal_request) |*request| request else null,
                 .portal_screens = panel.portal_screens.rows(),
+                .portal_region = if (panel.region) |*drag| drag else null,
                 .transient = panel.standalone or panel.popup_visible and panel.clipboard != null,
                 .keyboard_mode = if (focused) if (panel.keyboard_mode) |*mode| mode.text() else null else null,
                 .notification_count = if (panel.notifications) |service| service.activeCount() else null,
@@ -232,6 +237,7 @@ const Panel = struct {
             panel.search_focused = focused;
             panel.view_extent = extent;
             panel.view = frame;
+            panel.view_crop = if (panel.region) |*drag| drag.crop() else null;
             if (panel.app_icons) |icons| if (panel.catalogue) |catalogue| {
                 for (frame.icon_requests[0..frame.icon_count]) |*desktop_id| {
                     if (catalogue.iconName(desktop_id.text())) |name| {
@@ -376,8 +382,9 @@ surfaces: []const Shell.NamedSurface,
 windows: [max_windows]?Toplevel = @splat(null),
 window_names: WindowNames = .{},
 overlay: ?Overlay = null,
+portal_region_name: ?SurfaceName = null,
 portal_prompt: ?struct { name: SurfaceName, request: Portal.View } = null,
-portal_intent: ?union(enum) { approve: PortalCapture.Selection, cancel: Portal.Ticket } = null,
+portal_intent: ?union(enum) { approve: PortalCapture.Selection, cancel: Portal.Ticket, begin_region: struct { ticket: Portal.Ticket, output: u64 } } = null,
 next_surface: ?Invocation = null,
 placement: ?Placement = null,
 environment: *const std.process.Environ.Map,
@@ -438,7 +445,7 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
         .surfaces = surface_limit,
         .buffers_per_surface = 3,
         .max_side = 8192,
-        .max_buffer_bytes = 16 * 1024 * 1024,
+        .max_buffer_bytes = 40 * 1024 * 1024,
         .mapped_bytes = 96 * 1024 * 1024,
         .seat_name = "seat0",
         .compose_locale = "C.UTF-8",
@@ -496,6 +503,7 @@ pub fn reloadReady(self: *const Self) bool {
 
 fn sameRole(before: Shell.Layer, after: Shell.Layer) bool {
     return before.edge == after.edge and before.level == after.level and before.alignment == after.alignment and
+        before.cover_output == after.cover_output and before.transparent == after.transparent and
         before.width == after.width and before.height == after.height and
         before.fill_width == after.fill_width and before.fill_height == after.fill_height and
         before.margin == after.margin and before.reserve == after.reserve and
@@ -721,6 +729,63 @@ pub fn closePortalPrompt(self: *Self) void {
     }
 }
 
+/// Replace the picker with a selector on the exact user-selected output.
+pub fn openPortalRegion(self: *Self, name: SurfaceName, request: Portal.View, output: u64, now: u64) !void {
+    const live = if (self.overlay) |*value| value else return error.SurfaceUnavailable;
+    const active = self.portal_prompt orelse return error.SurfaceUnavailable;
+    if (active.request.ticket != request.ticket or live.panel.region != null) return error.SurfaceUnavailable;
+    const snapshot = live.panel.snapshot orelse return error.LayerOutputMissing;
+    const entry = for (live.panel.portal_screens.rows()) |row| {
+        if (row.id == output) break row;
+    } else return error.LayerOutputMissing;
+    const spec = self.namedLayer(name) orelse return error.SurfaceUnavailable;
+    if (!spec.cover_output or !spec.transparent or spec.level != .overlay or spec.on_key == null or spec.output != null)
+        return error.InvalidRegionLayer;
+    const info = for (self.display.outputSnapshot()) |slot| {
+        const item = slot orelse continue;
+        if (same(item.name, entry.name())) break item;
+    } else return error.LayerOutputMissing;
+    const logical = info.logical orelse return error.LayerOutputMissing;
+    const pixels = info.pixels orelse return error.LayerOutputMissing;
+    if (logical.width == 0 or logical.height == 0 or pixels.width == 0 or pixels.height == 0 or
+        logical.width > 8192 or logical.height > 8192 or pixels.width > 8192 or pixels.height > 8192)
+        return error.LayerOutputMissing;
+    const target: Region.Target = .{
+        .output = output,
+        .occurrence = @backingInt(info.id),
+        .origin = .{ logical.x, logical.y },
+        .logical = .{ .width = logical.width, .height = logical.height },
+        .pixels = .{ .width = pixels.width, .height = pixels.height },
+        .scale = info.scale,
+    };
+    const bound_output = self.display.outputNamed(entry.name()) orelse return error.LayerOutputMissing;
+    var role = layerRole(spec, "wayspot-region");
+    role.output = bound_output;
+    // Retire the picker on the same connection before mapping the selector.
+    live.panel.close();
+    self.overlay = null;
+    self.portal_prompt = .{ .name = name, .request = request };
+    errdefer self.portal_prompt = null;
+    const surface = try Window.Surface.create(self.display, .{ .width = logical.width, .height = logical.height }, .{ .layer = role });
+    self.installOverlay(name, spec, surface, entry.name(), now);
+    self.overlay.?.panel.region = .{ .target = target };
+    self.overlay.?.panel.snapshot = snapshot;
+}
+
+/// Refuse a crop after topology, mode or scale has changed.
+pub fn regionStillCurrent(self: *const Self, target: Region.Target) bool {
+    for (self.display.outputSnapshot()) |slot| {
+        const info = slot orelse continue;
+        if (@backingInt(info.id) != target.occurrence) continue;
+        const logical = info.logical orelse return false;
+        const pixels = info.pixels orelse return false;
+        return info.scale == target.scale and logical.x == target.origin[0] and logical.y == target.origin[1] and
+            logical.width == target.logical.width and logical.height == target.logical.height and
+            pixels.width == target.pixels.width and pixels.height == target.pixels.height;
+    }
+    return false;
+}
+
 /// Fence overlay destruction before a separate screenshot connection can submit Capture.
 pub fn screenCaptureBarrier(self: *Self) !?u64 {
     if (self.overlay != null) return null;
@@ -819,6 +884,9 @@ fn turnWindows(self: *Self, now: u64) void {
 }
 
 fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
+    if (self.portal_region_name) |name| {
+        if (same(name.slice(), invocation.name.slice())) return error.RegionRequiresConsent;
+    }
     for (self.surfaces) |spec| {
         if (spec.role == .window and same(spec.name.slice(), invocation.name.slice()))
             return self.toggleWindow(spec.name, spec.role.window, now);
@@ -928,6 +996,10 @@ fn openOverlay(self: *Self, invocation: Invocation, spec: Shell.Layer, now: u64)
         role.margin = .{ at.y, 0, 0, at.x };
     }
     const surface = try Window.Surface.create(self.display, .{ .width = spec.width, .height = spec.height }, .{ .layer = role });
+    self.installOverlay(name, spec, surface, target, now);
+}
+
+fn installOverlay(self: *Self, name: SurfaceName, spec: Shell.Layer, surface: *Window.Surface, target: []const u8, now: u64) void {
     self.overlay = .{ .name = name, .ready_by = now + 3000, .panel = .{
         .allocator = self.allocator,
         .config = spec,
@@ -954,14 +1026,21 @@ fn updateOpenSurface(self: *Self, name: ?SurfaceName) void {
 fn turnOverlay(self: *Self, now: u64) !void {
     if (self.overlay) |*live| {
         const panel = &live.panel;
+        if (panel.region) |*drag| {
+            if (!self.regionStillCurrent(drag.target)) live.retire = true;
+            if (panel.surface.logical) |extent| {
+                if (extent.width != drag.target.logical.width or extent.height != drag.target.logical.height) live.retire = true;
+            }
+        }
         if (!live.retire and !panel.surface.closed) {
             if (panel.surface.logical) |extent| {
                 if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
                     panel.extent = extent;
                     self.refreshTransient(panel);
+                    if (panel.region != null and panel.view_extent == null) live.retire = true;
                 }
             }
-            self.turnPanel(panel, now) catch |err| switch (err) {
+            if (!live.retire) self.turnPanel(panel, now) catch |err| switch (err) {
                 error.LayerClosed => live.retire = true,
                 else => return err,
             };
@@ -1755,6 +1834,9 @@ fn armRepeat(self: *Self, event: wattle.input.Event, now: u64) !void {
 
 /// Next bounded startup or action wait, or immediate queued input.
 pub fn wait(self: *const Self, now: u64) ?u64 {
+    // Consent can be a key on an already-painted rectangle: no invalidation
+    // or round trip is otherwise required to wake the portal owner.
+    if (self.portal_intent != null) return 0;
     var timeout: ?u64 = self.startup_deadline orelse self.deadline;
     if (self.clipboard_deadline) |end| timeout = @min(timeout orelse end, end);
     if (self.placement) |pending| timeout = @min(timeout orelse pending.deadline, pending.deadline);
@@ -1830,10 +1912,10 @@ fn layerRole(spec: Shell.Layer, namespace: [:0]const u8) @FieldType(Window.Role,
     const horizontal = spec.edge == .top or spec.edge == .bottom;
     const vertical = spec.edge == .left or spec.edge == .right;
     const anchor: @FieldType(@FieldType(Window.Role, "layer"), "anchor") = .{
-        .top = spec.edge == .top or spec.fill_height or (vertical and spec.alignment == .start),
-        .right = spec.edge == .right or spec.fill_width or (horizontal and spec.alignment == .end),
-        .bottom = spec.edge == .bottom or spec.fill_height or (vertical and spec.alignment == .end),
-        .left = spec.edge == .left or spec.fill_width or (horizontal and spec.alignment == .start),
+        .top = spec.cover_output or spec.edge == .top or spec.fill_height or (vertical and spec.alignment == .start),
+        .right = spec.cover_output or spec.edge == .right or spec.fill_width or (horizontal and spec.alignment == .end),
+        .bottom = spec.cover_output or spec.edge == .bottom or spec.fill_height or (vertical and spec.alignment == .end),
+        .left = spec.cover_output or spec.edge == .left or spec.fill_width or (horizontal and spec.alignment == .start),
     };
     const margin: i32 = @intCast(spec.margin);
     return .{
@@ -1846,11 +1928,11 @@ fn layerRole(spec: Shell.Layer, namespace: [:0]const u8) @FieldType(Window.Role,
         },
         .anchor = anchor,
         // Layer-shell adds the anchored outer margin to the zone itself.
-        .exclusive_zone = if (spec.reserve) if (spec.edge) |edge| @intCast(spec.reserve_gap + switch (edge) {
+        .exclusive_zone = if (spec.cover_output) -1 else if (spec.reserve) if (spec.edge) |edge| @intCast(spec.reserve_gap + switch (edge) {
             .top, .bottom => spec.height,
             .left, .right => spec.width,
         }) else 0 else 0,
-        .alpha = spec.hasFrameFinish(),
+        .alpha = spec.transparent or spec.hasFrameFinish(),
         .keyboard = .none,
         .keyboard_mutable = spec.on_key != null or spec.popup != null,
         .margin = .{
@@ -1859,8 +1941,8 @@ fn layerRole(spec: Shell.Layer, namespace: [:0]const u8) @FieldType(Window.Role,
             if (anchor.bottom) margin else 0,
             if (anchor.left) margin else 0,
         },
-        .fill_width = spec.fill_width,
-        .fill_height = spec.fill_height,
+        .fill_width = spec.cover_output or spec.fill_width,
+        .fill_height = spec.cover_output or spec.fill_height,
     };
 }
 
@@ -2054,6 +2136,22 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             const snapshot = if (panel.snapshot) |*value| value else return;
             if (!panel.portal_screens.contains(choice.output)) return;
             self.portal_intent = .{ .approve = .{ .ticket = choice.ticket, .source = .{ .output = choice.output }, .incarnation = snapshot.incarnation } };
+        },
+        .portal_region => |choice| {
+            const request = panel.portal_request orelse return;
+            if (request.ticket != choice.ticket or !request.area_enabled or !Portal.permits(request.target, .area) or
+                panel.region != null or self.portal_intent != null or !panel.portal_screens.contains(choice.output)) return;
+            self.portal_intent = .{ .begin_region = .{ .ticket = choice.ticket, .output = choice.output } };
+        },
+        .portal_region_capture => |ticket| {
+            const request = panel.portal_request orelse return;
+            if (request.ticket != ticket or !request.area_enabled or !Portal.permits(request.target, .area) or self.portal_intent != null) return;
+            const drag = if (panel.region) |*value| value else return;
+            const crop = drag.crop() orelse return;
+            const painted = panel.painted_crop orelse return;
+            if (!std.meta.eql(crop, painted) or !self.regionStillCurrent(crop.target)) return;
+            const snapshot = panel.snapshot orelse return;
+            self.portal_intent = .{ .approve = .{ .ticket = ticket, .source = .{ .region = crop }, .incarnation = snapshot.incarnation } };
         },
         .portal_cancel => |ticket| {
             const request = panel.portal_request orelse return;
@@ -2528,6 +2626,7 @@ fn afterPresent(self: *Self, view: *Panel, keyboard: *Panel, now: u64) !void {
     view.presentation.present();
     view.viewport_unpainted = false;
     view.painted_preview = view.view.clipboard_preview;
+    view.painted_crop = view.view_crop;
     const pending = keyboard.after_paint orelse return;
     if (view.awaitsPaintedPreview(pending.action)) return;
     keyboard.after_paint = null;
@@ -2590,7 +2689,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
         switch (event.input.value) {
             .keyboard_enter => if (panel.keyboard == .requesting) {
                 panel.keyboard = .focused;
-                panel.keyboard_deadline = now + 15000;
+                panel.keyboard_deadline = if (panel.region != null) null else now +| 15000;
                 if (self.popupPanel(panel) != null) self.refreshPopup() else panel.refresh(self.vm);
             },
             .keyboard_leave => if (panel.keyboard != .idle) {
@@ -2665,7 +2764,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 }
                 if ((key.pressed or key.compose_consumed) and !repeatable and input.len == 0 and !shortcut_press) continue;
                 const handler = view.config.on_key orelse continue;
-                panel.keyboard_deadline = now + 15000;
+                panel.keyboard_deadline = if (panel.region != null) null else now +| 15000;
                 const effect = Shell.onKey(self.vm, handler, authored) catch |err| {
                     std.log.warn("Lua layer key rejected: {t} {s}", .{ err, self.vm.vm.lastDiagnostic() });
                     try self.leaveKeyboard(panel, null, now);
@@ -2692,7 +2791,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         if (view.viewport_unpainted) continue;
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
                         if (view.presentation.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
-                            if (target == .tray_navigate) {
+                            if (target == .tray_navigate or target == .portal_region_capture) {
                                 self.sendAction(view, target, now);
                                 continue;
                             }
@@ -2706,12 +2805,21 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 }
             },
             .pointer_enter => |ent| panel.movePointer(.{ ent.at.x.toDouble(), ent.at.y.toDouble() }),
-            .motion => |motion| panel.movePointer(.{ motion.at.x.toDouble(), motion.at.y.toDouble() }),
+            .motion => |motion| {
+                const x = motion.at.x.toDouble();
+                const y = motion.at.y.toDouble();
+                panel.movePointer(.{ x, y });
+                if (panel.region) |*drag| if (drag.move(x, y)) {
+                    panel.keyboard_deadline = null;
+                    panel.refresh(self.vm);
+                };
+            },
             .pointer_leave => {
                 panel.pressed = null;
                 panel.right_pressed = false;
                 panel.secondary_pressed = null;
                 panel.movePointer(null);
+                if (panel.region) |*drag| if (drag.abandon()) panel.refresh(self.vm);
             },
             .axis => |axis| if (axis.axis == .vertical_scroll) self.scrollViewport(panel, panel, axis.value.toDouble(), now),
             .button => |button| {
@@ -2747,6 +2855,24 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 }
                 if (button.code != 272) continue;
                 const hit = panel.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
+                if (panel.region) |*drag| {
+                    if (panel.keyboard != .focused) continue;
+                    const x = button.at.x.toDouble();
+                    const y = button.at.y.toDouble();
+                    if (!button.pressed and drag.held) {
+                        drag.release(x, y);
+                        panel.keyboard_deadline = null;
+                        panel.refresh(self.vm);
+                        continue;
+                    }
+                    if (button.pressed and hit == null) {
+                        panel.pressed = null;
+                        drag.begin(x, y);
+                        panel.keyboard_deadline = null;
+                        panel.refresh(self.vm);
+                        continue;
+                    }
+                }
                 if (button.pressed) {
                     panel.pressed = hit;
                     continue;
@@ -2790,6 +2916,8 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     if (panel.config.on_key != null and panel.keyboard == .idle) {
                         try self.requestKeyboard(panel, target.keyboard_capture, now);
                     }
+                } else if (target == .portal_region or target == .portal_region_capture) {
+                    self.sendAction(panel, target, now);
                 } else if (panel.keyboard == .focused) {
                     if (self.popupPanel(panel) != null) {
                         try self.leaveKeyboard(panel, null, now);
@@ -2820,6 +2948,7 @@ fn paint(panel: *Panel, frame: Window.Frame) !void {
             .corner_style = panel.config.corner_style,
             .border = panel.config.border,
         } else null,
+        .transparent = panel.config.transparent,
         .monospace_font = panel.config.monospace_font,
         .view = &panel.view,
         .search = &panel.search_frame,

@@ -15,7 +15,7 @@ pub const Target = enum(u32) {
     active_window = 8,
 };
 
-/// Only the two complete, exact-source screenshot modes are advertised.
+/// Always-available exact-source modes, even without a Region selector.
 pub const available_targets: u32 = @backingInt(Target.screen) | @backingInt(Target.window);
 
 /// Unknown or unimplemented wire flags aren't usable as individual targets.
@@ -23,6 +23,7 @@ pub fn explicitTarget(value: u32) ?Target {
     return switch (value) {
         @backingInt(Target.screen) => .screen,
         @backingInt(Target.window) => .window,
+        @backingInt(Target.area) => .area,
         else => null,
     };
 }
@@ -40,6 +41,7 @@ pub const View = struct {
     ticket: Ticket,
     phase: Phase = .choosing,
     target: Target,
+    area_enabled: bool = false,
     app: [160]u8 = undefined,
     app_len: usize,
 
@@ -150,5 +152,6 @@ test "a strict window request cannot turn into a screen" {
     try std.testing.expect(permits(.choose, .window));
     try std.testing.expect(permits(.choose, .screen));
     try std.testing.expect(explicitTarget(available_targets) == null);
-    try std.testing.expect(explicitTarget(@backingInt(Target.area)) == null);
+    try std.testing.expectEqual(Target.area, explicitTarget(@backingInt(Target.area)).?);
+    try std.testing.expect(!permits(.window, .area));
 }

@@ -54,6 +54,7 @@ pub const Config = struct {
     notifications: bool = true,
     portal: ?SurfaceName = null,
     screenshot_preview: ?SurfaceName = null,
+    screenshot_region: ?SurfaceName = null,
     tray: bool = true,
     tray_item: ?SurfaceName = null,
     icon_theme: []const u8 = "hicolor",
@@ -161,6 +162,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.notifications = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "portal")) {
             config.portal = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
+        } else if (std.mem.eql(u8, key, "screenshot_region")) {
+            config.screenshot_region = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "screenshot_preview")) {
             config.screenshot_preview = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "tray")) {
@@ -219,6 +222,17 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
         for (config.surfaces) |surface| {
             if (std.meta.eql(target, surface.name) and surface.role == .layer) break;
         } else return error.PortalRequiresNamedSurface;
+    }
+    if (config.screenshot_region) |target| {
+        const picker = config.portal orelse return error.ScreenshotRegionRequiresPortal;
+        if (std.mem.eql(u8, picker.slice(), target.slice())) return error.InvalidRegionLayer;
+        for (config.surfaces) |surface| {
+            if (!std.mem.eql(u8, target.slice(), surface.name.slice()) or surface.role != .layer) continue;
+            const layer = surface.role.layer;
+            if (!layer.cover_output or !layer.transparent or layer.level != .overlay or layer.on_key == null or layer.output != null)
+                return error.InvalidRegionLayer;
+            break;
+        } else return error.InvalidRegionLayer;
     }
     if (config.screenshot_preview) |target| {
         if (config.portal == null) return error.ScreenshotPreviewRequiresPortal;
@@ -321,6 +335,7 @@ fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
 fn sameServices(startup: Config, next: Config) bool {
     if (startup.notifications != next.notifications or startup.tray != next.tray or
         !optionalTextEqual(if (startup.screenshot_preview) |*name| name.slice() else null, if (next.screenshot_preview) |*name| name.slice() else null) or
+        !optionalTextEqual(if (startup.screenshot_region) |*name| name.slice() else null, if (next.screenshot_region) |*name| name.slice() else null) or
         !std.meta.eql(startup.portal, next.portal) or !std.meta.eql(startup.tray_item, next.tray_item) or !std.mem.eql(u8, startup.icon_theme, next.icon_theme)) return false;
     if (startup.clipboard) |before| {
         const after = next.clipboard orelse return false;
@@ -367,6 +382,7 @@ const Reload = struct {
             }
             const candidate = try LayerSurface.open(init, self.arena.allocator(), &self.vm, plan, config.surfaces, config.notification_banner, now(init.io));
             candidate.staging = true;
+            candidate.portal_region_name = config.screenshot_region;
             self.layer = candidate;
         }
         return self;
@@ -461,9 +477,10 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         panel.clipboard_images = &clipboard.images;
     };
     defer if (layer) |panel| panel.close();
+    if (layer) |panel| panel.portal_region_name = config.screenshot_region;
     var portal: ?Portal = if (config.portal) |surface| blk: {
         if (layer == null) break :blk null;
-        break :blk Portal.open(surface) catch |err| failed: {
+        break :blk Portal.open(surface, config.screenshot_region) catch |err| failed: {
             std.log.warn("portal unavailable: {t}", .{err});
             break :failed null;
         };

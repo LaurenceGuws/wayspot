@@ -29,17 +29,18 @@ pub const Service = struct {
     connection: *dbus.DBusConnection,
     owner_bytes: [255:0]u8 = @splat(0),
     request: Request = .{},
+    area_enabled: bool = false,
     pending: ?*dbus.DBusMessage = null,
     pending_path: ?[:0]const u8 = null,
 
     /// Register the backend without queuing behind another resident.
-    pub fn open() !Service {
+    pub fn open(area_enabled: bool) !Service {
         const connection = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse return error.SessionBusUnavailable;
         errdefer disconnect(connection);
         dbus.dbus_connection_set_exit_on_disconnect(connection, 0);
         dbus.dbus_connection_set_max_message_size(connection, 64 * 1024);
         dbus.dbus_connection_set_max_message_unix_fds(connection, 0);
-        var self: Service = .{ .connection = connection };
+        var self: Service = .{ .connection = connection, .area_enabled = area_enabled };
         const match = try self.daemonCall("AddMatch", owner_rule) orelse return error.PortalBusMatch;
         dbus.dbus_message_unref(match);
         try self.findOwner();
@@ -152,11 +153,13 @@ pub const Service = struct {
         if (!method(message, screenshot_interface, "Screenshot"))
             return self.fail(message, dbus.DBUS_ERROR_UNKNOWN_METHOD);
         const args = decode(message) catch return self.fail(message, dbus.DBUS_ERROR_INVALID_ARGS);
+        if (args.target == .area and !self.area_enabled) return self.fail(message, dbus.DBUS_ERROR_INVALID_ARGS);
         if (!available or self.request.view() != null)
             return self.response(message, 2, null);
         const ticket = self.request.begin(args.app, args.target orelse .choose, now) catch
             return self.response(message, 2, null);
         std.debug.assert(ticket != 0);
+        self.request.current.?.area_enabled = self.area_enabled;
         self.pending = dbus.dbus_message_ref(message);
         self.pending_path = args.path;
     }
@@ -197,6 +200,10 @@ pub const Service = struct {
         }
     }
 
+    fn availableTargets(self: *const Service) u32 {
+        return Consent.available_targets | if (self.area_enabled) @backingInt(Consent.Target.area) else 0;
+    }
+
     fn properties(self: *Service, message: *dbus.DBusMessage) !void {
         const all = method(message, properties_interface, "GetAll");
         const signature: [:0]const u8 = if (all) "s" else "ss";
@@ -211,13 +218,13 @@ pub const Service = struct {
         if (all) {
             var entries = try openContainer(&iter, dbus.DBUS_TYPE_ARRAY, "{sv}");
             try property(&entries, "version", 3);
-            try property(&entries, "AvailableTargets", Consent.available_targets);
+            try property(&entries, "AvailableTargets", self.availableTargets());
             try closeContainer(&iter, &entries);
         } else {
             if (dbus.dbus_message_iter_next(&args) == 0) return error.InvalidPortalMessage;
             const key = string(&args);
             const value: u32 = if (std.mem.eql(u8, key, "version")) 3 else if (std.mem.eql(u8, key, "AvailableTargets"))
-                Consent.available_targets
+                self.availableTargets()
             else
                 return self.fail(message, dbus.DBUS_ERROR_UNKNOWN_PROPERTY);
             try variantU32(&iter, value);

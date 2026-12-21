@@ -87,6 +87,7 @@ const command_tree: G.Command = .{
             } },
         } },
         .{ .name = "screenshot", .description = "Choose a window or screen and print its screenshot URI", .action = .screenshot, .delimiter = .forbidden, .options = &.{
+            .{ .name = "region", .description = "Choose a rectangle on one monitor instead of a window or screen" },
             .{ .name = "preview", .description = "Also open the completed screenshot in the configured Wayspot preview window" },
         } },
         .{ .name = "clipboard", .description = "Capture private clipboard history", .require_child = true, .children = &.{
@@ -252,7 +253,7 @@ noinline fn perform(init: std.process.Init, call: G.Invocation, argv: []const []
     switch (call.action) {
         .open_app => return runApplications(init, argv, false),
         .list_apps => return runApplications(init, argv[1..], true),
-        .screenshot => try @import("portal/client.zig").screenshot(init, call.option("preview") != null),
+        .screenshot => try @import("portal/client.zig").screenshot(init, call.option("preview") != null, call.option("region") != null),
         .completion => try writeShell(init, call.argument(0).?.asEnum(Shell).?),
         .clipboard_watch => try runClipboard(init, call.argument(0).?.text, if (call.argument(1)) |value| value.text else "{}"),
         .resident => try resident.run(init, if (call.argument(0)) |arg| arg.text else null),

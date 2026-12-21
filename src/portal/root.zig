@@ -11,6 +11,7 @@ const Name = @import("../surface_name.zig");
 pub const Service = struct {
     bus: Bus,
     surface: Name,
+    region_surface: ?Name,
     capture: ?Capture = null,
     screen: ?struct { selection: Screenshot.Selection, deadline: u64, barrier: ?u64 = null } = null,
     prompt: ?Ticket = null,
@@ -22,8 +23,8 @@ pub const Service = struct {
     exported: usize = 0,
 
     /// Bind the Screenshot interface to one authored consent surface.
-    pub fn open(surface: Name) !Service {
-        return .{ .bus = try Bus.open(), .surface = surface };
+    pub fn open(surface: Name, region_surface: ?Name) !Service {
+        return .{ .bus = try Bus.open(region_surface != null), .surface = surface, .region_surface = region_surface };
     }
 
     /// Cancel the prompt and in-flight still before closing D-Bus.
@@ -130,6 +131,10 @@ pub const Service = struct {
             if (!layer.screenCaptureReady(screen.barrier.?)) return;
             const selection = screen.selection;
             self.screen = null;
+            if (selection.source == .region and !layer.regionStillCurrent(selection.source.region.target)) {
+                if (!try self.bus.deny(selection.ticket, true)) return error.PortalRequestMissing;
+                return;
+            }
             try self.startCapture(init, layer, selection, now);
             return;
         }
@@ -151,6 +156,17 @@ pub const Service = struct {
         if (layer.portal_intent) |intent| {
             layer.portal_intent = null;
             switch (intent) {
+                .begin_region => |choice| {
+                    if (choice.ticket != pending.ticket) return;
+                    const name = self.region_surface orelse return error.PortalRequestMissing;
+                    layer.openPortalRegion(name, pending.*, choice.output, now) catch |err| {
+                        std.log.info("region selector refused: {t}", .{err});
+                        if (!try self.bus.deny(choice.ticket, true)) return error.PortalRequestMissing;
+                        self.prompt = null;
+                        layer.closePortalPrompt();
+                    };
+                    return;
+                },
                 .cancel => |id| {
                     if (!try self.bus.deny(id, false)) return error.PortalRequestMissing;
                 },
@@ -158,7 +174,7 @@ pub const Service = struct {
                     if (!self.bus.approve(selection.ticket, now)) return;
                     switch (selection.source) {
                         .window => try self.startCapture(init, layer, selection, now),
-                        .output => self.screen = .{ .selection = selection, .deadline = now +| 1500 },
+                        .output, .region => self.screen = .{ .selection = selection, .deadline = now +| 1500 },
                     }
                 },
             }

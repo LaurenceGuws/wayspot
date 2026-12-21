@@ -56,17 +56,23 @@ return function()
             local app = request.app_id == "" and "A desktop application" or request.app_label
             local columns = {}
             maximum = 0
-            if request.target ~= "screen" then
+            if request.target == "choose" or request.target == "window" then
                 local rows = windows.list() or {}
                 maximum = math.max(maximum, #rows - slots)
                 columns[#columns + 1] = choices("Window", rows, function(row) return row.title end,
                     function(row) return portal.approve(request, row.id) end, offset)
             end
-            if request.target ~= "window" then
+            if request.target == "choose" or request.target == "screen" then
                 local rows = portal.screens()
                 maximum = math.max(maximum, #rows - slots)
                 columns[#columns + 1] = choices("Screen", rows, function(row) return row.name end,
                     function(row) return portal.screen(request, row.id) end, offset)
+            end
+            if request.area_enabled and (request.target == "choose" or request.target == "area") then
+                local rows = portal.screens()
+                maximum = math.max(maximum, #rows - slots)
+                columns[#columns + 1] = choices("Region", rows, function(row) return row.name end,
+                    function(row) return portal.region(request, row.id) end, offset)
             end
             local inset = space.inset + 2
             local body = layout.column {

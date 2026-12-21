@@ -28,6 +28,7 @@ wayspot resident                # Start the configured services in the foregroun
 wayspot resident status         # Inspect the resident for this Wayland session
 wayspot screenshot              # Choose a window or screen through the desktop portal
 wayspot screenshot --preview    # Also show the completed PNG in the configured window
+wayspot screenshot --region     # Select a rectangle on one monitor, where enabled
 wayspot surface toggle apps     # Toggle a named surface from the Lua profile
 wayspot popup toggle            # Toggle an authored bar-anchored popup
 wayspot notifications history   # Print retained notifications
@@ -262,6 +263,12 @@ It imports built-in modules by the capability they expose:
   `screenshot_preview` profile field names the window, and
   `wayspot.screenshot.image()` supplies a render-only image handle and its
   original dimensions. It does not give Lua a filesystem path.
+
+  Region needs a Snowman CLI that supports pixel crops for output capture.
+  Enable Canary1's `screenshot_regions` only when that CLI is available. Select
+  the monitor, drag a rectangle, and press Enter or click Capture. Esc cancels.
+  Only whole pixels inside the selection are saved, after the overlay has
+  retired. Region composes with `--preview`.
 - Layers and popups accept `border = { width = 1, color = 0x394961 }`. The width is
   in logical pixels and the rim follows the surface's corner shape.
 - `wattle.layout` supplies rows and columns.

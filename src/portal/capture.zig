@@ -1,6 +1,7 @@
 //! Produce one private PNG from a user-selected, exact Snowman source.
 const std = @import("std");
 const endpoint = @import("../snowman.zig").Endpoint;
+const Region = @import("region.zig");
 const Ticket = @import("request.zig").Ticket;
 const linux = std.os.linux;
 
@@ -47,7 +48,7 @@ pub fn previewId(runtime: []const u8, uri: []const u8) !Id {
 }
 
 /// Exact Window or Screen capture ID, resolved only from the receipt.
-pub const Source = union(enum) { window: u64, output: u64 };
+pub const Source = union(enum) { window: u64, output: u64, region: Region.Crop };
 
 /// The exact source in the compositor incarnation shown by the consent surface.
 pub const Selection = struct {
@@ -93,13 +94,25 @@ pub const Capture = struct {
         var id: [20]u8 = undefined;
         const source_id = try std.fmt.bufPrint(&id, "{d}", .{switch (selected.source) {
             .window, .output => |value| value,
+            .region => |region| region.target.output,
         }});
-        // The command implements exclusive 0600 file creation and verifies the
-        // compositor incarnation. Lua cannot provide argv, file paths or PIDs.
         const command = init.environ_map.get("WAYSPOT_SNOWMAN") orelse "/usr/local/bin/snowman";
         if (!std.fs.path.isAbsolute(command)) return error.InvalidSnowmanPath;
+        var argv: [13][]const u8 = undefined;
+        argv[0..10].* = .{ command, "--socket", peer.path[0..peer.path_len], "--expect-incarnation", &selected.incarnation, "capture", if (selected.source == .window) "window" else "output", source_id, "--file", path };
+        var region_text: [64]u8 = undefined;
+        var extent_text: [32]u8 = undefined;
+        var argc: usize = 10;
+        if (selected.source == .region) {
+            const region = selected.source.region;
+            const box = region.pixels;
+            argv[10] = try std.fmt.bufPrint(&region_text, "--region={d},{d},{d},{d}", .{ box.x, box.y, box.width, box.height });
+            argv[11] = try std.fmt.bufPrint(&extent_text, "--extent={d},{d}", .{ region.target.pixels.width, region.target.pixels.height });
+            argc = 12;
+        }
+        // The exact compositor and exclusive 0600 export remain Snowman's responsibility.
         result.child = try std.process.spawn(init.io, .{
-            .argv = &.{ command, "--socket", peer.path[0..peer.path_len], "--expect-incarnation", &selected.incarnation, "capture", @tagName(selected.source), source_id, "--file", path },
+            .argv = argv[0..argc],
             .environ_map = init.environ_map,
             .stdin = .ignore,
             .stdout = .ignore,

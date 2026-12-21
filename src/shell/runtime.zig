@@ -16,6 +16,7 @@ const ClipboardList = @import("../clipboard/list.zig");
 const ClipboardDraft = @import("../clipboard/draft.zig");
 const ClipboardEditor = @import("../clipboard/editor.zig");
 const Preview = @import("../clipboard/preview.zig");
+const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
 const Notice = @import("../notifications/history.zig").Presentation;
 
@@ -189,6 +190,8 @@ pub const Layer = struct {
     output: ?[]const u8 = null,
     monospace_font: ?[]const u8 = null,
     edge: ?Edge = .bottom,
+    cover_output: bool = false,
+    transparent: bool = false,
     level: enum { background, bottom, top, overlay } = .top,
     alignment: enum { start, center, end } = .center,
     width: u32 = 928,
@@ -271,6 +274,10 @@ pub const Layer = struct {
                 config.level = std.meta.stringToEnum(@FieldType(Layer, "level"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerConfig;
             } else if (eq(key, "align")) {
                 config.alignment = std.meta.stringToEnum(@FieldType(Layer, "alignment"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerConfig;
+            } else if (eq(key, "cover_output")) {
+                config.cover_output = entry.value.boolean() orelse return error.ExpectedBoolean;
+            } else if (eq(key, "transparent")) {
+                config.transparent = entry.value.boolean() orelse return error.ExpectedBoolean;
             } else if (eq(key, "reserve")) {
                 config.reserve = entry.value.boolean() orelse return error.ExpectedBoolean;
             } else if (eq(key, "reserve_gap")) {
@@ -294,6 +301,8 @@ pub const Layer = struct {
                 config.margin = try number(entry.value, 64);
             } else return error.UnknownField;
         }
+        if (config.cover_output and config.edge != null) return error.LayerConfig;
+        if (config.transparent and config.hasFrameFinish()) return error.LayerConfig;
         const horizontal = config.edge == .top or config.edge == .bottom;
         if (config.edge == null and (config.reserve or config.margin != 0 or config.alignment != .center or
             config.fill_width or config.fill_height or config.popup != null)) return error.LayerConfig;
@@ -379,6 +388,8 @@ pub const Action = union(enum) {
     notification_dismiss: u64,
     portal_approve: struct { ticket: Portal.Ticket, window: u64 },
     portal_screen: struct { ticket: Portal.Ticket, output: u64 },
+    portal_region: struct { ticket: Portal.Ticket, output: u64 },
+    portal_region_capture: Portal.Ticket,
     portal_cancel: Portal.Ticket,
     app_launch: AppId,
     keyboard_capture: Capture,
@@ -804,6 +815,7 @@ pub const ViewState = struct {
     notification_count: ?u8 = null,
     portal_request: ?*const Portal.View = null,
     portal_screens: []const Snowman.CaptureScreens.Entry = &.{},
+    portal_region: ?*const Region.Drag = null,
     active_notification: ?*const Notice = null,
     notification_icon: ?u32 = null,
     tray: ?*const Tray.Snapshot = null,
@@ -887,8 +899,13 @@ pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Fram
         try out.writeAll(",keyboard_mode=");
         try literal(&out, mode);
     }
+    if (state.portal_region) |drag| {
+        if (drag.box()) |box| try out.print(",portal_region={{x={d},y={d},width={d},height={d},ready={}}}", .{
+            box.x, box.y, box.width, box.height, drag.crop() != null,
+        });
+    }
     if (state.portal_request) |request| {
-        try out.print(",portal_request={{ticket={d},target='{t}',phase='{t}',app_id=", .{ request.ticket, request.target, request.phase });
+        try out.print(",portal_request={{ticket={d},target='{t}',phase='{t}',area_enabled={},app_id=", .{ request.ticket, request.target, request.phase, request.area_enabled });
         try literal(&out, request.appId());
         var app_label: [80]u8 = undefined;
         try out.writeAll(",app_label=");
@@ -1149,7 +1166,7 @@ fn menuRow(value: ?i32) !i32 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, portal_approve, portal_screen, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -1215,6 +1232,8 @@ fn action(value: Lua.Value) !Action {
         .notification_dismiss => .{ .notification_dismiss = target },
         .portal_approve => .{ .portal_approve = .{ .ticket = generation orelse return error.ViewAction, .window = target } },
         .portal_screen => .{ .portal_screen = .{ .ticket = generation orelse return error.ViewAction, .output = target } },
+        .portal_region => .{ .portal_region = .{ .ticket = generation orelse return error.ViewAction, .output = target } },
+        .portal_region_capture => .{ .portal_region_capture = generation orelse return error.ViewAction },
         .portal_cancel => .{ .portal_cancel = generation orelse return error.ViewAction },
         .app_launch => .{ .app_launch = desktop_id orelse return error.ViewAction },
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },

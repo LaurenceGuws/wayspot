@@ -7,7 +7,7 @@ const request_interface = "org.freedesktop.portal.Request";
 const response_rule = "type='signal',sender='" ++ frontend ++ "',interface='" ++ request_interface ++ "',member='Response'";
 
 /// Open the same Window/Screen picker an application would use; print its URI.
-pub fn screenshot(init: std.process.Init, preview: bool) !void {
+pub fn screenshot(init: std.process.Init, preview: bool, region: bool) !void {
     const bus = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse return error.SessionBusUnavailable;
     defer dbus.dbus_connection_unref(bus);
     defer dbus.dbus_connection_close(bus);
@@ -29,6 +29,15 @@ pub fn screenshot(init: std.process.Init, preview: bool) !void {
     if (dbus.dbus_message_iter_append_basic(&variant, dbus.DBUS_TYPE_BOOLEAN, &enabled) == 0) return error.OutOfMemory;
     try end(&option, &variant);
     try end(&options, &option);
+    if (region) {
+        var target = try open(&options, dbus.DBUS_TYPE_DICT_ENTRY, null);
+        try appendString(&target, "target");
+        var value = try open(&target, dbus.DBUS_TYPE_VARIANT, "u");
+        const area: u32 = @backingInt(@import("request.zig").Target.area);
+        if (dbus.dbus_message_iter_append_basic(&value, dbus.DBUS_TYPE_UINT32, &area) == 0) return error.OutOfMemory;
+        try end(&target, &value);
+        try end(&options, &target);
+    }
     try end(&args, &options);
     const reply = dbus.dbus_connection_send_with_reply_and_block(bus, call, 3000, null) orelse return error.ScreenshotPortalUnavailable;
     defer dbus.dbus_message_unref(reply);

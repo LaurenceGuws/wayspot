@@ -39,6 +39,7 @@ pub const FrameStyle = struct {
 /// Borrowed inputs for one paint; the caller retains all view and service state.
 pub const Scene = struct {
     frame_style: ?FrameStyle = null,
+    transparent: bool = false,
     monospace_font: ?[]const u8 = null,
     view: *const Shell.Frame,
     search: *const SearchField,
@@ -342,14 +343,19 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
     // An alpha surface owns the whole configured viewport, including the
     // last fractional-scale pixel. This also covers square bordered layers.
     const finish_frame = scene.frame_style != null;
-    const viewport: render.Viewport = if (finish_frame or scene.popup_gutter != null) .{
+    const viewport: render.Viewport = if (finish_frame or scene.transparent or scene.popup_gutter != null) .{
         .logical = logical,
         .physical = .{ .x = 0, .y = 0, .width = target.width_px, .height = target.height_px },
     } else try render.Viewport.fit(target, logical);
+    var backing_rects: [64]render.Rect = undefined;
+    var opaque_count: usize = 0;
+    const physical: render.Extent = .{ .width = target.width_px, .height = target.height_px };
+    const transparent_geometry = if (scene.transparent) try render.Geometry.root(physical, viewport) else null;
+    if (scene.transparent) @memset(frame.pixels, 0);
     const pass = try self.renderer.begin(target, viewport);
     var painting = true;
     errdefer if (painting) pass.abort() catch |err| std.log.warn("layer paint retirement: {t}", .{err});
-    try pass.clear(rgb(0x10131e));
+    if (!scene.transparent) try pass.clear(rgb(0x10131e));
     const canvas = try pass.canvas();
     self.staged.count = 0;
     const draft = scene.draft;
@@ -373,6 +379,22 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
         const expanded = if (node.action) |action| action == .tray_navigate and
             action.tray_navigate.direction == .child and scene.open_submenu == action.tray_navigate.direction.child else false;
         const background = if (expanded) node.expanded_fill orelse node.fill else if (hovered) node.hover orelse node.fill else node.fill;
+        if (transparent_geometry) |geometry| {
+            // The CPU painter writes XRGB. Record opaque backing from the same
+            // rectangles instead of treating any RGB value as a transparency key.
+            const area = (try geometry.project(physical, render.FractionalRect.fromRect(rect))) orelse continue;
+            if (background != null and node.radius == 0 and node.fill_opacity == 255) {
+                std.debug.assert(opaque_count < backing_rects.len);
+                backing_rects[opaque_count] = area;
+                opaque_count += 1;
+            } else if (background != null or node.len != 0 or node.image != null or node.action != null) {
+                for (backing_rects[0..opaque_count]) |backing| {
+                    if (area.x >= backing.x and area.y >= backing.y and
+                        @as(i64, area.x) + area.width <= @as(i64, backing.x) + backing.width and
+                        @as(i64, area.y) + area.height <= @as(i64, backing.y) + backing.height) break;
+                } else return error.TransparentContentNeedsBacking;
+            }
+        }
         if (background) |fill| try child.roundedRect(
             render.FractionalRect.fromRect(.{ .x = 0, .y = 0, .width = node.width, .height = node.height }),
             .{ .radius = @floatFromInt(@min(node.radius, @min(node.width, node.height) / 2)), .corner_style = node.corner_style, .color = rgb(fill), .opacity = node.fill_opacity },
@@ -495,6 +517,16 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
     }
     try pass.end();
     painting = false;
+    if (scene.transparent) {
+        const stride = frame.layout.stride / @sizeOf(u32);
+        for (backing_rects[0..opaque_count]) |area| {
+            const left: usize = @intCast(area.x);
+            const top: usize = @intCast(area.y);
+            for (top..top + area.height) |y| {
+                for (frame.pixels[y * stride + left ..][0..area.width]) |*pixel| pixel.* |= 0xff000000;
+            }
+        }
+    }
     const body_viewport: render.Viewport = if (scene.popup_gutter != null) blk: {
         const extent: render.Extent = .{ .width = target.width_px, .height = target.height_px };
         const geometry = try render.Geometry.root(extent, viewport);
