@@ -10,6 +10,7 @@ local windows = require("snowman.windows")
 local focus = require("snowman.focus")
 local notifications = require("wayspot.notifications")
 local tray = require("wayspot.tray")
+local recording = require("wayspot.recording")
 local popup = require("wattle.popup")
 local image = require("wattle.image")
 local icon = require("wattle.icon")
@@ -63,12 +64,15 @@ local function taskbar(output)
             local icon_width, button_width, workspace_width = 38, 36, 58
             local inner_width = width - 2 * padding
             local alerts_width = 48
-            local show_clipboard = inner_width >= 2 * button_width + gap
-            local show_alerts = inner_width >= 2 * button_width + alerts_width + 2 * gap
-            local right_width = (show_clipboard and button_width or 0) + (show_alerts and alerts_width + gap or 0)
+            local rec = recording.status()
+            local capture_width = rec and inner_width >= 130 and math.min(inner_width - 54, 119) or 0
+            local capture_space = capture_width > 0 and capture_width + gap or 0
+            local show_clipboard = inner_width - capture_space >= 2 * button_width + gap
+            local show_alerts = inner_width - capture_space >= 2 * button_width + alerts_width + 2 * gap
+            local right_width = capture_width + (capture_width > 0 and (show_alerts or show_clipboard) and gap or 0) + (show_clipboard and button_width or 0) + (show_alerts and alerts_width + gap or 0)
             -- A frame admits 64 painted nodes. Allow up to 19 for the bar,
             -- launchers, alerts and three window chips, and two per tray item.
-            local island_nodes = 64 - 19
+            local island_nodes = 64 - 19 - (capture_width > 0 and 1 or 0)
             local limit = show_clipboard and math.max(0, (inner_width - button_width - gap - right_width) // (icon_width + gap)) or 0
             limit = math.min(limit, (island_nodes - 2) // 2)
             for i = 1, math.min(limit, #(items or {})) do
@@ -127,6 +131,30 @@ local function taskbar(output)
                     width = alerts_width, style = style.shell_chip,
                     fill = 0x232d3f, color = palette.shell_text, children = rows,
                 }
+            end
+
+            if capture_width > 0 then
+                local phase = rec.phase
+                local active = phase == "recording"
+                local label = active and string.format("Stop %d:%02d", rec.seconds // 60, rec.seconds % 60)
+                    or phase == "choosing" and "Cancel"
+                    or phase == "saving" and "Saving…"
+                    or phase == "saved" and "Saved"
+                    or phase == "failed" and "Record failed" or "Capture"
+                local action
+                if active or phase == "choosing" then
+                    action = recording.stop()
+                elseif phase ~= "saving" then
+                    action = surface.toggle("capture", { gap = bar_gap, align = "end" })
+                end
+                right[#right + 1] = action and button.new {
+                    width = capture_width, style = style.shell_chip,
+                    fill = active and palette.warning or palette.shell_action,
+                    hover = active and palette.warning_hover or palette.shell_hover,
+                    color = active and palette.warning_text or palette.shell_text,
+                    text = label, action = action,
+                } or text.new { width = capture_width, style = style.shell_chip,
+                    fill = palette.shell_tile, color = palette.shell_text, text = label }
             end
 
             local workspace_list, workspace_status = workspaces.list()

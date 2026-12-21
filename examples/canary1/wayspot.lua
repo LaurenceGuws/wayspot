@@ -5,6 +5,7 @@ local notification = require("views.notification")
 local screenshot = require("views.screenshot")
 local screenshot_region = require("views.screenshot_region")
 local screenshot_preview = require("views.screenshot_preview")
+local capture = require("views.capture")
 local workbench = require("views.workbench")
 
 -- Set an absolute path to an existing owner-only directory to opt in.
@@ -16,6 +17,7 @@ local screenshot_regions = false
 
 return {
     notifications = true,
+    recording = true,
     notification_banner = notification,
     tray = true,
     tray_item = "apps",
@@ -26,6 +28,7 @@ return {
     layers = taskbar.layers,
     surfaces = {
         apps = apps(),
+        capture = capture(),
         clipboard = clipboard(),
         screenshot = screenshot(),
         ["shot-region"] = screenshot_portal and screenshot_regions and screenshot_region() or nil,

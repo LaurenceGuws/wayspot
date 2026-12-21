@@ -17,7 +17,7 @@ const Client = struct {
     bus: *dbus.DBusConnection,
     owner: [:0]const u8,
     io: std.Io,
-    stop_fd: posix.fd_t,
+    control: Control,
 
     fn send(self: Client, call: *dbus.DBusMessage, timeout: c_int) !*dbus.DBusMessage {
         const reply = dbus.dbus_connection_send_with_reply_and_block(self.bus, call, timeout, null) orelse
@@ -45,9 +45,9 @@ const Client = struct {
             std.log.debug("close pending ScreenCast request: {t}", .{err});
         const began = std.Io.Clock.awake.now(self.io);
         while (began.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds() < 60_000) {
-            var stopped = [_]posix.pollfd{.{ .fd = self.stop_fd, .events = posix.POLL.IN, .revents = 0 }};
+            var stopped = [_]posix.pollfd{.{ .fd = self.control.fd, .events = posix.POLL.IN, .revents = 0 }};
             if (try posix.poll(&stopped, 0) != 0) {
-                try Stop.consume(self.io, self.stop_fd);
+                try self.control.consume(self.io);
                 return null;
             }
             if (dbus.dbus_connection_read_write(self.bus, 50) == 0) return error.ScreenCastPortalUnavailable;
@@ -206,14 +206,43 @@ fn openRemote(client: Client, session: [:0]const u8) !posix.fd_t {
     return fd;
 }
 
-/// Ctrl+C before the first frame cancels without a file. Once recording,
-/// Stop retires input, closes the exact session, then finalizes the clip.
+/// The synchronous portal worker reports phase, not shell or terminal state.
+pub const Phase = enum(u8) { choosing, recording, saving };
+/// Stop source and optional resident phase notification.
+pub const Control = struct {
+    fd: posix.fd_t,
+    phase: ?*std.atomic.Value(Phase) = null,
+
+    fn consume(self: Control, io: std.Io) !void {
+        if (self.phase == null) try Stop.consume(io, self.fd);
+        // A resident job uses a one-shot eventfd that is retired after join.
+    }
+
+    fn publish(self: Control, io: std.Io, state: Phase) !void {
+        if (self.phase) |phase| {
+            phase.store(state, .release);
+        } else if (state == .recording) {
+            try std.Io.File.stderr().writeStreamingAll(io, "Recording. Press Ctrl+C to stop.\n");
+        }
+    }
+};
+
+/// Foreground record/stop entry point. Print only the finalized path.
 pub fn record(init: std.process.Init, output_path: []const u8, cursor: CursorMode) !void {
+    const stop = try Stop.open();
+    defer stop.close();
+    if (try run(init, output_path, cursor, .{ .fd = stop.fd })) {
+        const out = std.Io.File.stdout();
+        try out.writeStreamingAll(init.io, output_path);
+        try out.writeStreamingAll(init.io, "\n");
+    }
+}
+
+/// Record from exactly one portal-approved source; return false on cancellation.
+pub fn run(init: std.process.Init, output_path: []const u8, cursor: CursorMode, control: Control) !bool {
     if (!std.fs.path.isAbsolute(output_path) or !Recording.validName(std.fs.path.basename(output_path)))
         return error.RecordingDestinationInvalid;
     const directory = std.fs.path.dirname(output_path) orelse return error.RecordingDestinationInvalid;
-    const stop = try Stop.open();
-    defer stop.close();
     const bus = dbus.dbus_bus_get_private(dbus.DBUS_BUS_SESSION, null) orelse return error.SessionBusUnavailable;
     defer dbus.dbus_connection_unref(bus);
     defer dbus.dbus_connection_close(bus);
@@ -245,7 +274,7 @@ pub fn record(init: std.process.Init, output_path: []const u8, cursor: CursorMod
     const session_token = try std.fmt.bufPrintSentinel(&session_token_buf, "wayspot_{s}", .{&hex}, 0);
     var session_buf: [192]u8 = undefined;
     const session = try std.fmt.bufPrintSentinel(&session_buf, desktop ++ "/session/{s}/{s}", .{ peer, session_token }, 0);
-    const client: Client = .{ .bus = bus, .owner = owner, .io = init.io, .stop_fd = stop.fd };
+    const client: Client = .{ .bus = bus, .owner = owner, .io = init.io, .control = control };
     var created = false;
     defer if (created) client.close(session, session_iface) catch |err|
         std.log.debug("close ScreenCast session: {t}", .{err});
@@ -257,7 +286,7 @@ pub fn record(init: std.process.Init, output_path: []const u8, cursor: CursorMod
         const request_path = try std.fmt.bufPrintSentinel(&request_buf, desktop ++ "/request/{s}/{s}", .{ peer, token }, 0);
         const call = try method.call(owner, session, token, session_token, if (method == .SelectSources) cursor else null);
         defer dbus.dbus_message_unref(call);
-        const response = try client.request(call, request_path) orelse return;
+        const response = try client.request(call, request_path) orelse return false;
         defer dbus.dbus_message_unref(response);
         if (method == .CreateSession) {
             var field = try responseField(response, "session_handle");
@@ -279,12 +308,11 @@ pub fn record(init: std.process.Init, output_path: []const u8, cursor: CursorMod
     var bus_fd: c_int = -1;
     if (dbus.dbus_connection_get_unix_fd(bus, &bus_fd) == 0 or bus_fd < 0) return error.SessionBusUnavailable;
     var watches = [_]posix.pollfd{
-        .{ .fd = stop.fd, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = control.fd, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = bus_fd, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = worker.sourceFd() orelse return error.RecordingDescriptor, .events = posix.POLL.IN, .revents = 0 },
     };
     const began = std.Io.Clock.awake.now(init.io);
-    const stderr = std.Io.File.stderr();
     while (true) {
         // zig-audit: acknowledge discard
         // reason: Both timeout and source readiness advance the recording clock.
@@ -293,21 +321,19 @@ pub fn record(init: std.process.Init, output_path: []const u8, cursor: CursorMod
         try client.sessionAlive(session);
         const interrupted = watches[0].revents != 0;
         if (interrupted or worker.atLimit(now)) {
-            if (interrupted) try Stop.consume(init.io, stop.fd);
+            if (interrupted) try control.consume(init.io);
+            if (worker.started != null) try control.publish(init.io, .saving);
             try worker.beginStop(now);
             try client.close(session, session_iface);
             created = false;
-            if (worker.started == null) return;
+            if (worker.started == null) return false;
             const result = try worker.finish();
             std.debug.assert(result.frames > 0);
-            const out = std.Io.File.stdout();
-            try out.writeStreamingAll(init.io, output_path);
-            try out.writeStreamingAll(init.io, "\n");
-            return;
+            return true;
         }
         if (watches[2].revents != 0) {
             const first = worker.started == null;
-            if (try worker.advance() and first) try stderr.writeStreamingAll(init.io, "Recording. Press Ctrl+C to stop.\n");
+            if (try worker.advance() and first) try control.publish(init.io, .recording);
         }
         if (worker.started == null and began.durationTo(now).toMilliseconds() >= 5000) return error.RecordingFirstFrameTimedOut;
         try worker.sample(std.Io.Clock.awake.now(init.io));

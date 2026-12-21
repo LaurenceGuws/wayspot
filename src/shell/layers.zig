@@ -28,6 +28,7 @@ const Shell = @import("runtime.zig");
 const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
 const PortalCapture = @import("../portal/capture.zig");
+const Recording = @import("../portal/record_job.zig");
 const ScreenshotPreview = @import("../portal/preview.zig");
 const Toplevel = @import("toplevel.zig");
 const Presentation = @import("presentation.zig");
@@ -107,6 +108,7 @@ const Panel = struct {
     active_surface: ?SurfaceName = null,
     windows: WindowNames = .{},
     portal_request: ?Portal.View = null,
+    recording: ?Recording.View = null,
     portal_screens: Snowman.CaptureScreens = .{},
     region: ?Region.Drag = null,
     view_crop: ?Region.Crop = null,
@@ -151,6 +153,7 @@ const Panel = struct {
                 .popup_visible = panel.popup_visible,
                 .active_surface = panel.active_surface,
                 .visible_windows = panel.windows.items[0..panel.windows.len],
+                .recording = panel.recording,
                 .portal_request = if (panel.portal_request) |*request| request else null,
                 .portal_screens = panel.portal_screens.rows(),
                 .portal_region = if (panel.region) |*drag| drag else null,
@@ -395,6 +398,8 @@ windows: [max_windows]?Toplevel = @splat(null),
 window_names: WindowNames = .{},
 overlay: ?Overlay = null,
 portal_region_name: ?SurfaceName = null,
+recording: ?Recording.View = null,
+recording_intent: ?Recording.Intent = null,
 portal_prompt: ?struct { name: SurfaceName, request: Portal.View } = null,
 portal_intent: ?union(enum) { approve: PortalCapture.Selection, cancel: Portal.Ticket, begin_region: struct { ticket: Portal.Ticket, output: u64 } } = null,
 next_surface: ?Invocation = null,
@@ -576,6 +581,7 @@ pub fn reloadViews(self: *Self, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces:
                 .extent = panel.extent,
                 .snapshot = panel.snapshot,
                 .notifications = panel.notifications,
+                .recording = panel.recording,
                 .notification_icon = panel.notification_icon,
                 .apps = panel.apps,
                 .catalogue = panel.catalogue,
@@ -1034,6 +1040,7 @@ fn installOverlay(self: *Self, name: SurfaceName, spec: Shell.Layer, surface: *W
         .output_len = target.len,
         .standalone = true,
         .active_surface = name,
+        .recording = self.recording,
         .portal_request = if (self.portal_prompt) |prompt| if (std.meta.eql(prompt.name, name)) prompt.request else null else null,
         .clipboard = .{ .base = self.clipboard_base, .session = self.clipboard_base },
     } };
@@ -1156,6 +1163,7 @@ fn refreshPopup(self: *Self) void {
     panel.snapshot = live.parent.snapshot;
     panel.keyboard = live.parent.keyboard;
     panel.notifications = self.notifications;
+    panel.recording = self.recording;
     panel.apps = self.apps;
     panel.catalogue = self.catalogue;
     panel.app_icons = self.app_icons;
@@ -1175,6 +1183,17 @@ fn closePopup(self: *Self) void {
         parent.popup_visible = false;
         if (!parent.surface.closed) parent.refresh(self.vm);
     }
+}
+
+/// Forward one resident-owned snapshot to mapped layers and styled menus.
+pub fn setRecording(self: *Self, view: ?Recording.View) void {
+    if (std.meta.eql(self.recording, view)) return;
+    self.recording = view;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.recording = view;
+        panel.refresh(self.vm);
+    };
+    if (self.overlay) |*overlay| self.refreshTransient(&overlay.panel);
 }
 
 /// Refresh count consumers on count changes and detail consumers on replacements.
@@ -1233,6 +1252,7 @@ fn turnBanner(self: *Self, now: u64) !void {
                 .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
                 .output_len = name.len,
                 .notifications = self.notifications,
+                .recording = self.recording,
                 .app_icons = self.app_icons,
             };
             @memcpy(panel.output[0..name.len], name);
@@ -1415,6 +1435,7 @@ fn activeTransient(self: *Self) ?Transient {
 
 fn refreshTransient(self: *Self, panel: *Panel) void {
     if (!panel.standalone) return self.refreshPopup();
+    panel.recording = self.recording;
     panel.notifications = self.notifications;
     panel.apps = self.apps;
     panel.catalogue = self.catalogue;
@@ -2084,6 +2105,7 @@ fn syncPanels(self: *Self) !bool {
             .output_id = id,
             .plan_vm = if (owned) self.vm else null,
             .snapshot = if (self.latest_report) |report| report.project(name) else null,
+            .recording = self.recording,
             .notifications = self.notifications,
             .apps = self.apps,
             .catalogue = self.catalogue,
@@ -2251,6 +2273,13 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         },
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
+        },
+        .recording => |action| {
+            if (self.staging or self.recording == null or self.recording_intent != null) return;
+            self.recording_intent = action;
+            if (action == .start) if (self.overlay) |*live| {
+                if (panel == &live.panel) live.retire = true;
+            };
         },
         .portal_approve => |choice| {
             const request = panel.portal_request orelse return;

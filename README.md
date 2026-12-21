@@ -46,6 +46,10 @@ monitor without audio at 30 output frames per second, up to 4K and
 10 minutes. The pointer is included by default; use `--hide-cursor` to omit it. It needs GStreamer's PipeWire and Y4M elements and FFmpeg with
 libx264. Cancellation creates no file; an existing MP4 is never overwritten.
 
+Canary1 opts in with `recording = true`. Choose Capture → Record, pick a
+monitor, then stop from the bar. The resident saves a new `wayspot-*.mp4`
+in your home directory and logs the exact path after finalization.
+
 ## Resident configuration
 
 The startup log measures resident initialization through entry into its event

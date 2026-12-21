@@ -6,6 +6,7 @@ const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
 const ScreenshotPreview = @import("portal/preview.zig");
 const Portal = @import("portal/root.zig").Service;
+const RecordingJob = @import("portal/record_job.zig");
 const Notification = @import("notifications/root.zig").Service;
 const wallpaper_service = @import("wallpaper/service.zig");
 const Wallpaper = wallpaper_service.Service;
@@ -55,6 +56,7 @@ pub const Config = struct {
     portal: ?SurfaceName = null,
     screenshot_preview: ?SurfaceName = null,
     screenshot_region: ?SurfaceName = null,
+    recording: bool = false,
     tray: bool = true,
     tray_item: ?SurfaceName = null,
     icon_theme: []const u8 = "hicolor",
@@ -166,6 +168,8 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.screenshot_region = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "screenshot_preview")) {
             config.screenshot_preview = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
+        } else if (std.mem.eql(u8, key, "recording")) {
+            config.recording = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "tray")) {
             config.tray = entry.value.boolean() orelse return error.ExpectedBoolean;
         } else if (std.mem.eql(u8, key, "tray_item")) {
@@ -333,7 +337,7 @@ fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
 }
 
 fn sameServices(startup: Config, next: Config) bool {
-    if (startup.notifications != next.notifications or startup.tray != next.tray or
+    if (startup.notifications != next.notifications or startup.tray != next.tray or startup.recording != next.recording or
         !optionalTextEqual(if (startup.screenshot_preview) |*name| name.slice() else null, if (next.screenshot_preview) |*name| name.slice() else null) or
         !optionalTextEqual(if (startup.screenshot_region) |*name| name.slice() else null, if (next.screenshot_region) |*name| name.slice() else null) or
         !std.meta.eql(startup.portal, next.portal) or !std.meta.eql(startup.tray_item, next.tray_item) or !std.mem.eql(u8, startup.icon_theme, next.icon_theme)) return false;
@@ -429,6 +433,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     }
     const stop = try Stop.open();
     defer stop.close();
+    const can_record = config.recording and @import("dbus_c").dbus_threads_init_default() != 0;
+    if (config.recording and !can_record) std.log.warn("recording disabled: cannot initialize D-Bus threading", .{});
+    var recording: RecordingJob = .{};
+    defer recording.deinit();
+    var record_start: ?struct { generation: u32, barrier: u64, expires: u64 } = null;
     const identity = try signature(init);
     var control = try Control.open(&identity);
     defer control.deinit();
@@ -691,10 +700,34 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             const watcher = if (tray) |*service| service else null;
             const feed = if (tray_feed) |*owner| owner else null;
             if (app_icons) |*cache| if (cache.advance()) panel.refreshAppIcons();
+            panel.setRecording(if (can_record) recording.view(now(init.io)) else null);
             panel.setNotifications(if (notifications) |*service| service else null);
             panel.setTray(watcher, feed);
             panel.turn(init.environ_map, now(init.io)) catch |err| retireLayer(&layer, err);
             if (layer) |mounted| {
+                if (mounted.recording_intent) |intent| {
+                    mounted.recording_intent = null;
+                    if (can_record) switch (intent) {
+                        .start => |generation| if (record_start == null and recording.worker == null) {
+                            const barrier = mounted.screenCaptureBarrier() catch |err| failed: {
+                                std.log.warn("capture menu did not retire: {t}", .{err});
+                                break :failed null;
+                            };
+                            if (barrier) |exact| record_start = .{ .generation = generation, .barrier = exact, .expires = tick + 1000 };
+                        },
+                        .stop => recording.apply(init, intent),
+                    };
+                }
+                if (record_start) |pending_start| {
+                    if (mounted.screenCaptureReady(pending_start.barrier)) {
+                        record_start = null;
+                        recording.apply(init, .{ .start = pending_start.generation });
+                    } else if (tick >= pending_start.expires) {
+                        record_start = null;
+                        std.log.warn("capture menu retirement timed out", .{});
+                    }
+                }
+                mounted.setRecording(if (can_record) recording.view(now(init.io)) else null);
                 mounted.setTray(watcher, feed);
                 if (!apps_attempted and mounted.wantsApps()) {
                     apps_attempted = true;
@@ -749,11 +782,13 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             if (ready) {
                 if (pending.layer) |panel| {
                     panel.staging = false;
+                    panel.setRecording(if (can_record) recording.view(tick) else null);
                     if (layer) |old| panel.clipboard_base = old.clipboard_base;
                     panel.clipboard_endpoint = clipboard_endpoint;
                     if (clipboard_endpoint != null) panel.clipboard_images = &clipboard.images;
                 }
                 if (!pending.reuse_layers) {
+                    record_start = null;
                     if (layer) |old| old.close();
                     layer = pending.layer;
                     pending.layer = null;
@@ -788,7 +823,13 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         };
         const time = now(init.io);
         var timeout: ?u64 = if (notification_ready or tray_ready or tray_started) 0 else null;
-        if (layer) |panel| if (panel.dismiss_generation != null) shorten(&timeout, 0);
+        if (layer) |panel| if (panel.dismiss_generation != null or panel.recording_intent != null) shorten(&timeout, 0);
+        if (recording.worker != null) shorten(&timeout, 100);
+        if (record_start) |pending_start| {
+            if (layer) |panel| {
+                shorten(&timeout, if (panel.screenCaptureReady(pending_start.barrier)) 0 else pending_start.expires -| time);
+            } else record_start = null;
+        }
         if (portal) |*service| {
             if (service.bus_ready or service.child_ready) shorten(&timeout, 0);
             if (service.wake()) |end| shorten(&timeout, end -| time);

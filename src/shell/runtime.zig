@@ -18,6 +18,7 @@ const ClipboardEditor = @import("../clipboard/editor.zig");
 const Preview = @import("../clipboard/preview.zig");
 const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
+const Recording = @import("../portal/record_job.zig");
 const Notice = @import("../notifications/history.zig").Presentation;
 
 const Applications = @import("../apps/desktop_files.zig");
@@ -417,6 +418,7 @@ pub const Action = union(enum) {
     tray_invoke: MenuTarget,
     tray_navigate: MenuNavigation,
     notification_dismiss: u64,
+    recording: Recording.Intent,
     portal_approve: struct { ticket: Portal.Ticket, window: u64 },
     portal_screen: struct { ticket: Portal.Ticket, output: u64 },
     portal_region: struct { ticket: Portal.Ticket, output: u64 },
@@ -853,6 +855,7 @@ pub const ViewState = struct {
     screenshot_size: ?Render.Extent = null,
     transient: bool = false,
     notification_count: ?u8 = null,
+    recording: ?Recording.View = null,
     portal_request: ?*const Portal.View = null,
     portal_screens: []const Snowman.CaptureScreens.Entry = &.{},
     portal_region: ?*const Region.Drag = null,
@@ -939,6 +942,7 @@ pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Fram
         try out.writeAll(",keyboard_mode=");
         try literal(&out, mode);
     }
+    if (state.recording) |recording| try out.print(",recording={{phase='{t}',generation={d},seconds={d}}}", .{ recording.phase, recording.generation, recording.seconds });
     if (state.portal_region) |drag| {
         if (drag.box()) |box| try out.print(",portal_region={{x={d},y={d},width={d},height={d},ready={}}}", .{
             box.x, box.y, box.width, box.height, drag.crop() != null,
@@ -1206,7 +1210,7 @@ fn menuRow(value: ?i32) !i32 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, recording_start, recording_stop, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -1270,6 +1274,8 @@ fn action(value: Lua.Value) !Action {
             .direction = if (tag == .tray_navigate) .{ .child = try menuRow(row) } else .back,
         } },
         .notification_dismiss => .{ .notification_dismiss = target },
+        .recording_start => .{ .recording = .{ .start = std.math.cast(u32, target) orelse return error.ViewAction } },
+        .recording_stop => .{ .recording = .{ .stop = std.math.cast(u32, target) orelse return error.ViewAction } },
         .portal_approve => .{ .portal_approve = .{ .ticket = generation orelse return error.ViewAction, .window = target } },
         .portal_screen => .{ .portal_screen = .{ .ticket = generation orelse return error.ViewAction, .output = target } },
         .portal_region => .{ .portal_region = .{ .ticket = generation orelse return error.ViewAction, .output = target } },
