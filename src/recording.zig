@@ -4,6 +4,7 @@ const linux = std.os.linux;
 const posix = std.posix;
 
 const Recording = @This();
+const frames_per_second = 30;
 const max_frames = 18_000;
 const finish_ms = 5_000;
 const partial = "capture.mp4";
@@ -12,8 +13,6 @@ const partial = "capture.mp4";
 pub const Stream = struct {
     fd: posix.fd_t,
     target: union(enum) { serial: u64, node: u32 },
-    width: u32,
-    height: u32,
 };
 
 io: std.Io,
@@ -27,22 +26,58 @@ capture: std.process.Child,
 encoder: std.process.Child,
 encoder_pidfd: posix.fd_t,
 input: posix.fd_t,
-frame: []u8,
+pixels: ?[]u8 = null,
+header: [128]u8 = undefined,
+header_len: usize = 0,
+marker: [6]u8 = undefined,
+marker_len: usize = 0,
 filled: usize = 0,
+latest: usize = 0,
+started: ?std.Io.Timestamp = null,
 frames: u32 = 0,
 phase: enum { receiving, draining, complete, failed } = .receiving,
 
-fn frameBytes(stream: Stream) !usize {
-    if (stream.fd <= posix.STDERR_FILENO or switch (stream.target) {
-        .serial => |id| id == 0,
-        .node => |id| id == 0 or id == std.math.maxInt(u32),
-    }) return error.RecordingStreamInvalid;
-    if (stream.width == 0 or stream.height == 0 or stream.width > 3840 or stream.height > 2160 or
-        stream.width % 2 != 0 or stream.height % 2 != 0) return error.RecordingExtentInvalid;
-    return @as(usize, stream.width) * stream.height * 4;
-}
+const Extent = struct {
+    width: u32,
+    height: u32,
+    chroma: enum { C420jpeg, C420mpeg2 },
 
-fn validName(name: []const u8) bool {
+    fn parse(header: []const u8) !Extent {
+        var fields = std.mem.tokenizeScalar(u8, header, ' ');
+        if (!std.mem.eql(u8, fields.next() orelse "", "YUV4MPEG2")) return error.RecordingHeaderInvalid;
+        var w: ?u32 = null;
+        var h: ?u32 = null;
+        var chroma: ?@FieldType(Extent, "chroma") = null;
+        while (fields.next()) |field| switch (field[0]) {
+            'W' => {
+                if (w != null) return error.RecordingHeaderInvalid;
+                w = std.fmt.parseInt(u32, field[1..], 10) catch return error.RecordingHeaderInvalid;
+            },
+            'H' => {
+                if (h != null) return error.RecordingHeaderInvalid;
+                h = std.fmt.parseInt(u32, field[1..], 10) catch return error.RecordingHeaderInvalid;
+            },
+            'C' => {
+                if (chroma != null) return error.RecordingHeaderInvalid;
+                chroma = std.meta.stringToEnum(@FieldType(Extent, "chroma"), field) orelse return error.RecordingHeaderInvalid;
+            },
+            'I' => if (!std.mem.eql(u8, field, "Ip")) return error.RecordingHeaderInvalid,
+            else => {},
+        };
+        const width = w orelse return error.RecordingHeaderInvalid;
+        const height = h orelse return error.RecordingHeaderInvalid;
+        if (width == 0 or height == 0 or width > 3840 or height > 2160 or
+            width % 2 != 0 or height % 2 != 0) return error.RecordingExtentInvalid;
+        return .{ .width = width, .height = height, .chroma = chroma orelse return error.RecordingHeaderInvalid };
+    }
+
+    fn bytes(self: Extent) usize {
+        return @as(usize, self.width) * self.height * 3 / 2;
+    }
+};
+
+/// Whether a basename can be used for a new MP4 export.
+pub fn validName(name: []const u8) bool {
     return name.len > ".mp4".len and name.len <= 128 and name[0] != '.' and
         std.mem.endsWith(u8, name, ".mp4") and std.mem.indexOfAny(u8, name, "/\\\x00\r\n") == null;
 }
@@ -80,14 +115,15 @@ fn setNonblocking(fd: posix.fd_t) !void {
 /// is created until the encoder exits successfully after an explicit Stop.
 pub fn start(io: std.Io, allocator: std.mem.Allocator, stream: Stream, destination: []const u8, name: []const u8) !Recording {
     if (!std.fs.path.isAbsolute(destination) or !validName(name)) return error.RecordingDestinationInvalid;
-    const size_bytes = try frameBytes(stream);
+    if (stream.fd <= posix.STDERR_FILENO or switch (stream.target) {
+        .serial => |id| id == 0,
+        .node => |id| id == 0 or id == std.math.maxInt(u32),
+    }) return error.RecordingStreamInvalid;
     // Only the capture exec inherits this descriptor. In particular,
     // the encoder must not keep the approved portal remote alive.
     const flags = linux.fcntl(stream.fd, linux.F.GETFD, 0);
     if (linux.errno(flags) != .SUCCESS or flags & linux.FD_CLOEXEC == 0)
         return error.RecordingDescriptor;
-    const frame = try allocator.alloc(u8, size_bytes);
-    errdefer allocator.free(frame);
     const directory = try std.Io.Dir.openDirAbsolute(io, destination, .{ .follow_symlinks = false });
     errdefer directory.close(io);
     var random: [16]u8 = undefined;
@@ -112,10 +148,8 @@ pub fn start(io: std.Io, allocator: std.mem.Allocator, stream: Stream, destinati
     const child_input: std.Io.File = .{ .handle = sockets[0], .flags = .{ .nonblocking = false } };
     defer child_input.close(io);
     errdefer closeFd(io, sockets[1]);
-    var size_buf: [24]u8 = undefined;
-    const size = try std.fmt.bufPrint(&size_buf, "{d}x{d}", .{ stream.width, stream.height });
     var encoder = try std.process.spawn(io, .{
-        .argv = &.{ "/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-n", "-xerror", "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", size, "-framerate", "30", "-i", "pipe:0", "-an", "-filter_threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-maxrate", "16M", "-bufsize", "32M", "-pix_fmt", "yuv420p", partial },
+        .argv = &.{ "/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-n", "-xerror", "-f", "yuv4mpegpipe", "-i", "pipe:0", "-an", "-filter_threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-maxrate", "16M", "-bufsize", "32M", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", partial },
         .cwd = .{ .dir = staging },
         .stdin = .{ .file = child_input },
         .stdout = .ignore,
@@ -128,16 +162,14 @@ pub fn start(io: std.Io, allocator: std.mem.Allocator, stream: Stream, destinati
 
     var remote_buf: [32]u8 = undefined;
     var target_buf: [44]u8 = undefined;
-    var caps_buf: [96]u8 = undefined;
     const remote = try std.fmt.bufPrint(&remote_buf, "fd={d}", .{stream.fd});
     const target = switch (stream.target) {
         .serial => |id| try std.fmt.bufPrint(&target_buf, "target-object={d}", .{id}),
         .node => |id| try std.fmt.bufPrint(&target_buf, "path={d}", .{id}),
     };
-    const caps = try std.fmt.bufPrint(&caps_buf, "video/x-raw,format=RGBA,width={d},height={d}", .{ stream.width, stream.height });
     const source: std.Io.File = .{ .handle = stream.fd, .flags = .{ .nonblocking = false } };
     var capture = try std.process.spawn(io, .{
-        .argv = &.{ "/usr/bin/gst-launch-1.0", "-q", "pipewiresrc", remote, target, "always-copy=true", "!", "video/x-raw", "!", "videoconvert", "!", caps, "!", "fdsink", "fd=1", "sync=false", "async=false", "enable-last-sample=false" },
+        .argv = &.{ "/usr/bin/gst-launch-1.0", "-q", "pipewiresrc", remote, target, "always-copy=true", "!", "video/x-raw", "!", "videoconvert", "!", "video/x-raw,format=I420,interlace-mode=progressive,colorimetry=bt709", "!", "y4menc", "!", "fdsink", "fd=1", "sync=false", "async=false", "enable-last-sample=false" },
         .inherit_files = &.{source},
         .stdin = .ignore,
         .stdout = .pipe,
@@ -155,7 +187,6 @@ pub fn start(io: std.Io, allocator: std.mem.Allocator, stream: Stream, destinati
         .encoder = encoder,
         .encoder_pidfd = encoder_pidfd,
         .input = sockets[1],
-        .frame = frame,
     };
     @memcpy(self.name[0..name.len], name);
     return self;
@@ -167,40 +198,92 @@ pub fn sourceFd(self: *const Recording) ?posix.fd_t {
     return if (self.capture.stdout) |file| file.handle else null;
 }
 
-/// Admit at most one complete frame. Stdout fragments stay in bounded memory
-/// and are discarded, never sent to the encoder, if Stop lands mid-frame.
+/// Read at most one complete source frame. The PipeWire consumer writes its
+/// negotiated raster in the header; the portal's logical size is not a raster.
 pub fn advance(self: *Recording) !bool {
     if (self.phase != .receiving) return error.RecordingNotReceiving;
-    if (self.frames >= max_frames) return error.RecordingFrameLimit;
     errdefer self.phase = .failed;
     const fd = self.sourceFd() orelse return error.RecordingDescriptor;
+    if (self.pixels == null) {
+        while (self.header_len < self.header.len) {
+            const read = try readSource(fd, self.header[self.header_len..][0..1]);
+            if (read == 0) return false;
+            if (self.header[self.header_len] == '\n') break;
+            self.header_len += read;
+        } else return error.RecordingHeaderInvalid;
+        const extent = try Extent.parse(self.header[0..self.header_len]);
+        self.pixels = try self.allocator.alloc(u8, 2 * extent.bytes());
+        var out: [96]u8 = undefined;
+        const header = try std.fmt.bufPrint(&out, "YUV4MPEG2 W{d} H{d} F{d}:1 Ip A1:1 {t}\n", .{ extent.width, extent.height, frames_per_second, extent.chroma });
+        try self.send(header);
+    }
+    if (self.marker_len < self.marker.len) {
+        self.marker_len += try readSource(fd, self.marker[self.marker_len..]);
+        if (self.marker_len < self.marker.len) return false;
+        if (!std.mem.eql(u8, &self.marker, "FRAME\n")) return error.RecordingHeaderInvalid;
+    }
+    const pixels = self.pixels.?;
+    const frame_len = pixels.len / 2;
+    const next = self.latest ^ 1;
+    const incoming = pixels[next * frame_len ..][0..frame_len];
+    self.filled += try readSource(fd, incoming[self.filled..]);
+    if (self.filled < frame_len) return false;
+    const now = std.Io.Clock.awake.now(self.io);
+    if (self.started == null) self.started = now else try self.sample(now);
+    self.latest = next;
+    self.filled = 0;
+    self.marker_len = 0;
+    return true;
+}
+
+fn readSource(fd: posix.fd_t, buffer: []u8) !usize {
     while (true) {
-        const buffer = self.frame[self.filled..];
         const n = linux.read(fd, buffer.ptr, buffer.len);
         switch (linux.errno(n)) {
-            .SUCCESS => {
-                if (n == 0) return error.RecordingStreamEnded;
-                self.filled += n;
-                if (self.filled != self.frame.len) return false;
-                try self.sendFrame();
-                self.filled = 0;
-                self.frames += 1;
-                return true;
-            },
-            .AGAIN => return false,
+            .SUCCESS => return if (n == 0) error.RecordingStreamEnded else n,
+            .AGAIN => return 0,
             .INTR => continue,
             else => return error.RecordingReadFailed,
         }
     }
 }
 
-fn sendFrame(self: *Recording) !void {
+/// Sample the most recent complete picture on a fixed-rate monotonic timeline.
+/// Preserve elapsed time on static desktops without guessing the source rate.
+pub fn sample(self: *Recording, now: std.Io.Timestamp) !void {
+    if (self.phase != .receiving) return error.RecordingNotReceiving;
+    const started = self.started orelse return;
+    errdefer self.phase = .failed;
+    const elapsed = started.durationTo(now).toNanoseconds();
+    const target = @min(sampleCount(elapsed), max_frames);
+    if (target <= self.frames) return;
+    if (target - self.frames > 2 * frames_per_second) return error.RecordingEncoderStalled;
+    const pixels = self.pixels.?;
+    const frame_len = pixels.len / 2;
+    const latest = pixels[self.latest * frame_len ..][0..frame_len];
+    while (self.frames < target) : (self.frames += 1) {
+        try self.send("FRAME\n");
+        try self.send(latest);
+    }
+}
+
+/// Whether the bounded video timeline has reached its automatic Stop.
+pub fn atLimit(self: *const Recording, now: std.Io.Timestamp) bool {
+    const started = self.started orelse return false;
+    return started.durationTo(now).toNanoseconds() >= (max_frames / frames_per_second) * std.time.ns_per_s;
+}
+
+fn sampleCount(elapsed: i96) i96 {
+    return @divFloor(@max(elapsed, 0) * frames_per_second + std.time.ns_per_s - 1, std.time.ns_per_s);
+}
+
+fn send(self: *Recording, payload: []const u8) !void {
     var offset: usize = 0;
     const began = std.Io.Clock.awake.now(self.io);
-    while (offset < self.frame.len) {
+    while (offset < payload.len) {
         if (began.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds() >= 2000)
             return error.RecordingEncoderStalled;
-        const bytes = self.frame[offset..];
+        const bytes = payload[offset..];
         const n = linux.sendto(self.input, bytes.ptr, bytes.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
         switch (linux.errno(n)) {
             .SUCCESS => {
@@ -221,10 +304,11 @@ fn sendFrame(self: *Recording) !void {
 
 /// Stop admission, reap the capture child, and send EOF after the last whole
 /// frame. The caller now closes the exact public portal session before finish.
-pub fn beginStop(self: *Recording) !void {
+pub fn beginStop(self: *Recording, at: std.Io.Timestamp) !void {
     if (self.phase != .receiving) return error.RecordingNotReceiving;
-    self.phase = .draining;
     retire(&self.capture, self.io);
+    try self.sample(at);
+    self.phase = .draining;
     closeFd(self.io, self.input);
     self.input = -1;
 }
@@ -268,22 +352,23 @@ pub fn deinit(self: *Recording) void {
     self.staging.close(self.io);
     self.directory.deleteDir(self.io, &self.stage_name) catch |err| std.log.warn("recording stage retirement: {t}", .{err});
     self.directory.close(self.io);
-    self.allocator.free(self.frame);
+    if (self.pixels) |pixels| self.allocator.free(pixels);
     self.* = undefined;
 }
 
-test "video admission bounds size and requires an exact portal stream" {
-    const approved: Stream = .{ .fd = 3, .target = .{ .serial = 42 }, .width = 3840, .height = 2160 };
-    try std.testing.expectEqual(@as(usize, 33_177_600), try frameBytes(approved));
-    var invalid = approved;
-    invalid.width = 3841;
-    try std.testing.expectError(error.RecordingExtentInvalid, frameBytes(invalid));
-    invalid = approved;
-    invalid.height = 721;
-    try std.testing.expectError(error.RecordingExtentInvalid, frameBytes(invalid));
-    invalid = approved;
-    invalid.target = .{ .node = std.math.maxInt(u32) };
-    try std.testing.expectError(error.RecordingStreamInvalid, frameBytes(invalid));
+test "capture raster comes from the negotiated packed Y4M header" {
+    const raster = try Extent.parse("YUV4MPEG2 C420jpeg W3840 H2160 Ip F0:1 A1:1");
+    try std.testing.expectEqual(@as(usize, 12_441_600), raster.bytes());
+    try std.testing.expectError(error.RecordingExtentInvalid, Extent.parse("YUV4MPEG2 W3841 H2160 Ip C420jpeg"));
+    try std.testing.expectError(error.RecordingHeaderInvalid, Extent.parse("YUV4MPEG2 W1280 W720 H720 Ip C420jpeg"));
+    try std.testing.expectError(error.RecordingHeaderInvalid, Extent.parse("YUV4MPEG2 W1280 H720 It C420jpeg"));
+}
+
+test "recording duration includes idle intervals within one sample" {
+    try std.testing.expectEqual(@as(i96, 0), sampleCount(0));
+    try std.testing.expectEqual(@as(i96, 1), sampleCount(1));
+    try std.testing.expectEqual(@as(i96, 30), sampleCount(std.time.ns_per_s));
+    try std.testing.expectEqual(@as(i96, 31), sampleCount(std.time.ns_per_s + 1));
 }
 
 test "recording output is an explicit MP4 basename" {

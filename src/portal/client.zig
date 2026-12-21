@@ -1,6 +1,7 @@
 //! One-shot shell entrypoint. The installed portal still owns the request.
 const std = @import("std");
 const dbus = @import("dbus_c");
+const codec = @import("dbus_codec.zig");
 const frontend = "org.freedesktop.portal.Desktop";
 const path = "/org/freedesktop/portal/desktop";
 const request_interface = "org.freedesktop.portal.Request";
@@ -14,42 +15,48 @@ pub fn screenshot(init: std.process.Init, preview: bool, region: bool) !void {
     dbus.dbus_connection_set_exit_on_disconnect(bus, 0);
     dbus.dbus_connection_set_max_message_size(bus, 64 * 1024);
     dbus.dbus_connection_set_max_message_unix_fds(bus, 0);
-    const subscribed = try daemonStringCall(bus, "AddMatch", response_rule);
+    const subscribed = codec.daemonStringCall(bus, "AddMatch", response_rule) catch |err| switch (err) {
+        error.PortalBusCallFailed => return error.ScreenshotPortalUnavailable,
+        else => return err,
+    };
     dbus.dbus_message_unref(subscribed);
     const call = dbus.dbus_message_new_method_call(frontend, path, "org.freedesktop.portal.Screenshot", "Screenshot") orelse return error.OutOfMemory;
     defer dbus.dbus_message_unref(call);
     var args: dbus.DBusMessageIter = undefined;
     dbus.dbus_message_iter_init_append(call, &args);
-    try appendString(&args, "");
-    var options = try open(&args, dbus.DBUS_TYPE_ARRAY, "{sv}");
-    var option = try open(&options, dbus.DBUS_TYPE_DICT_ENTRY, null);
-    try appendString(&option, "interactive");
-    var variant = try open(&option, dbus.DBUS_TYPE_VARIANT, "b");
+    try codec.appendString(&args, "");
+    var options = try codec.open(&args, dbus.DBUS_TYPE_ARRAY, "{sv}");
+    var option = try codec.open(&options, dbus.DBUS_TYPE_DICT_ENTRY, null);
+    try codec.appendString(&option, "interactive");
+    var variant = try codec.open(&option, dbus.DBUS_TYPE_VARIANT, "b");
     const enabled: dbus.dbus_bool_t = 1;
     if (dbus.dbus_message_iter_append_basic(&variant, dbus.DBUS_TYPE_BOOLEAN, &enabled) == 0) return error.OutOfMemory;
-    try end(&option, &variant);
-    try end(&options, &option);
+    try codec.end(&option, &variant);
+    try codec.end(&options, &option);
     if (region) {
-        var target = try open(&options, dbus.DBUS_TYPE_DICT_ENTRY, null);
-        try appendString(&target, "target");
-        var value = try open(&target, dbus.DBUS_TYPE_VARIANT, "u");
+        var target = try codec.open(&options, dbus.DBUS_TYPE_DICT_ENTRY, null);
+        try codec.appendString(&target, "target");
+        var value = try codec.open(&target, dbus.DBUS_TYPE_VARIANT, "u");
         const area: u32 = @backingInt(@import("request.zig").Target.area);
         if (dbus.dbus_message_iter_append_basic(&value, dbus.DBUS_TYPE_UINT32, &area) == 0) return error.OutOfMemory;
-        try end(&target, &value);
-        try end(&options, &target);
+        try codec.end(&target, &value);
+        try codec.end(&options, &target);
     }
-    try end(&args, &options);
+    try codec.end(&args, &options);
     const reply = dbus.dbus_connection_send_with_reply_and_block(bus, call, 3000, null) orelse return error.ScreenshotPortalUnavailable;
     defer dbus.dbus_message_unref(reply);
     if (dbus.dbus_message_has_signature(reply, "o") == 0 or dbus.dbus_message_iter_init(reply, &args) == 0)
         return error.InvalidScreenshotReply;
-    const handle = string(&args);
+    const handle = codec.string(&args);
     if (!std.mem.startsWith(u8, handle, path ++ "/request/")) return error.InvalidScreenshotReply;
-    const sender = try daemonStringCall(bus, "GetNameOwner", frontend);
+    const sender = codec.daemonStringCall(bus, "GetNameOwner", frontend) catch |err| switch (err) {
+        error.PortalBusCallFailed => return error.ScreenshotPortalUnavailable,
+        else => return err,
+    };
     defer dbus.dbus_message_unref(sender);
     if (dbus.dbus_message_has_signature(sender, "s") == 0 or dbus.dbus_message_iter_init(sender, &args) == 0)
         return error.InvalidScreenshotReply;
-    const owner = string(&args);
+    const owner = codec.string(&args);
     const started = std.Io.Clock.awake.now(init.io);
     while (started.durationTo(std.Io.Clock.awake.now(init.io)).toMilliseconds() < 62_000) {
         if (dbus.dbus_connection_read_write(bus, 200) == 0) return error.ScreenshotPortalUnavailable;
@@ -89,52 +96,16 @@ fn findUri(args: *dbus.DBusMessageIter) ?[:0]const u8 {
     while (dbus.dbus_message_iter_get_arg_type(&fields) == dbus.DBUS_TYPE_DICT_ENTRY) {
         var entry: dbus.DBusMessageIter = undefined;
         dbus.dbus_message_iter_recurse(&fields, &entry);
-        if (std.mem.eql(u8, string(&entry), "uri")) {
+        if (std.mem.eql(u8, codec.string(&entry), "uri")) {
             if (dbus.dbus_message_iter_next(&entry) == 0) return null;
             var variant: dbus.DBusMessageIter = undefined;
             dbus.dbus_message_iter_recurse(&entry, &variant);
             if (dbus.dbus_message_iter_get_arg_type(&variant) != dbus.DBUS_TYPE_STRING) return null;
-            const uri = string(&variant);
+            const uri = codec.string(&variant);
             if (!std.mem.startsWith(u8, uri, "file:///") or std.mem.indexOfAny(u8, uri, "\r\n") != null) return null;
             return uri;
         }
         if (dbus.dbus_message_iter_next(&fields) == 0) break;
     }
     return null;
-}
-
-fn daemonStringCall(bus: *dbus.DBusConnection, member: [:0]const u8, value: [:0]const u8) !*dbus.DBusMessage {
-    const call = dbus.dbus_message_new_method_call(dbus.DBUS_SERVICE_DBUS, dbus.DBUS_PATH_DBUS, dbus.DBUS_INTERFACE_DBUS, member) orelse return error.OutOfMemory;
-    defer dbus.dbus_message_unref(call);
-    var args: dbus.DBusMessageIter = undefined;
-    dbus.dbus_message_iter_init_append(call, &args);
-    try appendString(&args, value);
-    return dbus.dbus_connection_send_with_reply_and_block(bus, call, 2000, null) orelse error.ScreenshotPortalUnavailable;
-}
-
-fn string(iter: *dbus.DBusMessageIter) [:0]const u8 {
-    var ptr: [*:0]const u8 = undefined;
-    // zig-audit: acknowledge ptr_cast
-    // reason: The checked libdbus string/object path ABI writes one borrowed pointer.
-    dbus.dbus_message_iter_get_basic(iter, @ptrCast(&ptr));
-    return std.mem.span(ptr);
-}
-
-fn appendString(iter: *dbus.DBusMessageIter, value: [:0]const u8) !void {
-    const ptr = value.ptr;
-    // zig-audit: acknowledge ptr_cast
-    // reason: libdbus copies the string through a pointer to its NUL-terminated pointer.
-    if (dbus.dbus_message_iter_append_basic(iter, dbus.DBUS_TYPE_STRING, @ptrCast(&ptr)) == 0)
-        return error.OutOfMemory;
-}
-
-fn open(parent: *dbus.DBusMessageIter, kind: c_int, signature: ?[:0]const u8) !dbus.DBusMessageIter {
-    var inner: dbus.DBusMessageIter = undefined;
-    if (dbus.dbus_message_iter_open_container(parent, kind, if (signature) |value| value.ptr else null, &inner) == 0)
-        return error.OutOfMemory;
-    return inner;
-}
-
-fn end(parent: *dbus.DBusMessageIter, inner: *dbus.DBusMessageIter) !void {
-    if (dbus.dbus_message_iter_close_container(parent, inner) == 0) return error.OutOfMemory;
 }

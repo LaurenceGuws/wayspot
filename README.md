@@ -29,6 +29,7 @@ wayspot resident status         # Inspect the resident for this Wayland session
 wayspot screenshot              # Choose a window or screen through the desktop portal
 wayspot screenshot --preview    # Also show the completed PNG in the configured window
 wayspot screenshot --region     # Select a rectangle on one monitor, where enabled
+wayspot record "$HOME/clip.mp4"  # Choose a monitor and press Ctrl+C to save
 wayspot surface toggle apps     # Toggle a named surface from the Lua profile
 wayspot popup toggle            # Toggle an authored bar-anchored popup
 wayspot notifications history   # Print retained notifications
@@ -39,6 +40,11 @@ wayspot help clipboard watch    # Show capture options
 Use the resident or run `notifications`, `tray`, or `wallpaper DIRECTORY`
 individually. Don't start a second owner for a service already running in the
 same session.
+
+Recording uses the desktop's ScreenCast portal for consent. It captures one
+monitor without audio or cursor at 30 output frames per second, up to 4K and
+10 minutes. It needs GStreamer's PipeWire and Y4M elements and FFmpeg with
+libx264. Cancellation creates no file; an existing MP4 is never overwritten.
 
 ## Resident configuration
 
