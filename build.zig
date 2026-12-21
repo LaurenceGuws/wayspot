@@ -59,6 +59,30 @@ pub fn build(b: *Build) void {
     // Wattle's independent legacy comparison remains in its default graph.
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     addChecks(b, test_step);
+    if (b.option(bool, "screencast-proof", "Build the private Wattle-to-PipeWire witness") orelse false) {
+        addScreenCastProof(b, target, optimize, wallpaper_window, test_step);
+    }
+}
+
+fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, window: *Build.Module, tests: *Build.Step) void {
+    const translate = b.addTranslateC(.{ .root_source_file = b.path("src/portal/pipewire_abi.h"), .target = target, .optimize = optimize });
+    translate.linkSystemLibrary("libpipewire-0.3", .{});
+    const abi = translate.createModule();
+    const producer = rootModule(b, target, optimize, "src/portal/pipewire_source.zig");
+    producer.addImport("pipewire_c", abi);
+    producer.linkSystemLibrary("libpipewire-0.3", .{});
+    producer.addCSourceFile(.{ .file = b.path("src/portal/pipewire_abi.c"), .flags = &.{"-std=gnu11"} });
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = producer })).step);
+    const probe = rootModule(b, target, optimize, "src/portal/pipewire_proof.zig");
+    probe.addImport("pipewire_source", producer);
+    probe.addImport("wattle_window", window);
+    const artifact = b.addExecutable(.{
+        .name = "wayspot-screencast-proof",
+        .root_module = probe,
+        .use_llvm = true,
+        .use_lld = false,
+    });
+    b.step("screencast-proof-build", "Install only the opt-in ScreenCast witness").dependOn(&b.addInstallArtifact(artifact, .{}).step);
 }
 
 fn rootModule(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, path: []const u8) *Build.Module {
