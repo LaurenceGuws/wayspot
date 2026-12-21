@@ -4,6 +4,8 @@ local field = require("wattle.field")
 local keyboard = require("wattle.keyboard")
 local image = require("wattle.image")
 local layer = require("wattle.layer")
+local surface = require("wattle.surface")
+local viewport = require("wattle.viewport")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
 local scroll_thumb = require("views.scroll_thumb")
@@ -188,44 +190,35 @@ local function preview_pane(entry, height)
 end
 
 return function()
-    local selected, first, slots, total = 1, 1, 0, 0
+    local selected, slots, total = 1, 0, 0
     local entries, window_first, last_slots = {}, 1, 0
-    local session, generation, previous_query
-    local searching, wheel_remainder = false, 0
+    local view_range = viewport.new()
+    local previous_query
+    local searching = false
 
     local function entry_at(index)
         return entries[index - window_first + 1]
     end
 
     local function fit_view()
-        local requested = math.max(selected - slots + 1, math.min(first, selected))
-        local start, count = layout.row_range(total, slots, requested)
-        first = start
+        local first, count = view_range.reveal(selected)
         selected = math.max(first, math.min(selected, first + math.max(1, count) - 1))
-        return count
+        return first
     end
 
     local function history_scroll(delta)
-        if slots == 0 or total <= slots then return false end
-        local units_per_row = 15
-        if wheel_remainder * delta < 0 then wheel_remainder = 0 end
-        local distance = wheel_remainder + delta
-        local steps = (distance < 0 and -1 or 1) * math.floor(math.abs(distance) / units_per_row)
-        local next_first, count = layout.row_range(total, slots, first + steps)
-        wheel_remainder = next_first == first + steps and distance - steps * units_per_row or 0
-        if next_first == first then return false end
-        first = next_first
+        if slots == 0 or view_range.scroll(delta) == 0 then return false end
+        local first, count = view_range.range()
         selected = math.max(first, math.min(selected, first + count - 1))
         return true
     end
 
-    return layer.new {
+    return layer.new(theme.floating_options {
         edge = "center", level = "overlay",
         width = 684, height = 426, monospace_font = theme.monospace_font, key_repeat = "text",
-        radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
         on_scroll = history_scroll,
         view = function()
-            local width, height = layer.size()
+            local width, height = surface.size()
             local inner_w, inner_h = width - 2 * space.inset, height - 2 * space.inset
             if inner_w < 180 or inner_h < 96 then
                 slots = 0
@@ -233,35 +226,35 @@ return function()
             end
             local query = searching and field.text() or ""
             if query ~= previous_query then
-                previous_query, selected, first, total, wheel_remainder = query, 1, 1, 0, 0
+                previous_query, selected, total = query, 1, 0
+                view_range.reset()
             end
             local list_height = inner_h - (title_height + space.rows) * (searching and 2 or 1)
             slots = layout.row_capacity(list_height, row_height, space.rows)
+            local first = view_range.fit(total, slots)
             if slots > 0 and last_slots > 0 and slots ~= last_slots then
-                first = math.max(1, selected - slots + 1)
+                first = view_range.reveal(selected, "end")
             end
             last_slots = slots
-            local rows_in_window, status, preferred, window = clipboard.list(query, first, slots)
-            if window and (session ~= window.session or window.reset and generation ~= window.generation) then
-                session = window.session
-                selected = window.first + (preferred or 1) - 1
-                first, wheel_remainder = 1, 0
-                total = window.total
-                fit_view()
-                rows_in_window, status, preferred, window = clipboard.list(query, first, slots)
+            local page = clipboard.list(query, first, slots)
+            if page.preferred then
+                selected = page.preferred
+                view_range.reset()
+                view_range.fit(page.total, slots)
+                first = fit_view()
+                page = clipboard.list(query, first, slots)
             end
-            if window then
-                generation, window_first, total = window.generation, window.first, window.total
-                fit_view()
-            end
-            entries = rows_in_window or {}
+            total, window_first, entries = page.total, page.first, page.rows or {}
+            view_range.fit(total, slots)
+            first = fit_view()
+            local status = page.status
             if status == "draft_loading" or status == "draft_ready" or status == "draft_saving" or status == "draft_unconfirmed" then
                 slots = 0
                 return theme.satin(draft_pane(width, height, status), space.inset)
             end
             local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
             local header = ({
-                loading = query ~= "" and "Searching…" or "Loading clipboard history…",
+                pending = query ~= "" and "Searching…" or "Loading clipboard history…",
                 unavailable = "Clipboard history unavailable",
                 restoring = "Restoring to clipboard…",
                 refused = "Restore refused · Esc to reopen",
@@ -322,7 +315,8 @@ return function()
                 return true
             end
             if searching and key.name == "Escape" and not key.pressed then
-                searching, selected, first = false, 1, 1
+                searching, selected = false, 1
+                view_range.reset()
                 return field.clear()
             end
             if key.name == "Up" or key.name == "Down" then
@@ -349,5 +343,5 @@ return function()
                 return clipboard.edit(entry)
             end
         end,
-    }
+    })
 end

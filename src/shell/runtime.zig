@@ -480,7 +480,9 @@ pub const Node = struct {
 
 /// Bounded, validated geometry shared by painting and hit testing.
 pub const Frame = struct {
-    nodes: [64]Node = undefined,
+    /// Capacity shared with the Lua frame compiler.
+    pub const max_nodes = 64;
+    nodes: [max_nodes]Node = undefined,
     count: usize = 0,
     snowman: bool = false,
     notifications: bool = false,
@@ -926,7 +928,7 @@ pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Fram
     const vm = &runtime.vm;
     var storage: [snapshot_bytes]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try out.print("return {{width={d},height={d},keyboard_focused={},popup_visible={},transient={}", .{ state.width, state.height, state.keyboard_focused, state.popup_visible, state.transient });
+    try out.print("return {{width={d},height={d},keyboard_focused={},popup_visible={},transient={},node_limit={d}", .{ state.width, state.height, state.keyboard_focused, state.popup_visible, state.transient, Frame.max_nodes });
     try out.writeAll(",field_text=");
     try literal(&out, state.field_text);
     if (state.active_surface) |*name| {

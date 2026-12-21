@@ -2373,6 +2373,15 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
     }
 }
 
+/// Only the portal owner retires a consent surface; do not release its
+/// keyboard lease before handing the exact painted choice to that owner.
+fn portalAction(action: Shell.Action) bool {
+    return switch (action) {
+        .portal_approve, .portal_screen, .portal_region, .portal_region_capture, .portal_cancel => true,
+        else => false,
+    };
+}
+
 fn currentAction(frame: *const Shell.Frame, action: Shell.Action) bool {
     for (frame.nodes[0..frame.count]) |*node| {
         if (node.action) |candidate| if (std.meta.eql(candidate, action)) return true;
@@ -2993,6 +3002,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         if (panel.after_paint) |pending| if (pending.action == .clipboard_restore) {
                             panel.after_paint = null;
                         };
+                        // A fresh consent highlight must be presented before
+                        // Enter can authorize the newly selected target.
+                        if (view.portal_request != null) view.viewport_unpainted = true;
                         view.refresh(self.vm);
                         if (key.pressed and !key.repeated and repeatable)
                             try self.armRepeat(event.input, now);
@@ -3002,7 +3014,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                         if (view.viewport_unpainted) continue;
                         if (target == .keyboard_capture or target == .popup_toggle or target == .surface_toggle or !currentAction(&view.view, target)) continue;
                         if (view.presentation.painted.contains(target) and !view.awaitsPaintedPreview(target)) {
-                            if (target == .tray_navigate or target == .portal_region_capture) {
+                            if (target == .tray_navigate or portalAction(target)) {
                                 self.sendAction(view, target, now);
                                 continue;
                             }
@@ -3129,7 +3141,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     }
                 } else if (target == .screencast_stop) {
                     self.sendAction(panel, target, now);
-                } else if (target == .portal_screen or target == .portal_cancel or target == .portal_region or target == .portal_region_capture) {
+                } else if (portalAction(target)) {
                     // The portal owns picker teardown. Screen capture still
                     // waits for the compositor to acknowledge its destruction.
                     self.sendAction(panel, target, now);

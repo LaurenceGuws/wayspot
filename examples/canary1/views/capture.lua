@@ -8,9 +8,8 @@ local theme = require("theme")
 local palette, style = theme.palette, theme.styles
 
 return function()
-    return layer.new {
+    return layer.new(theme.floating_options {
         edge = "center", width = 288, height = 136, level = "overlay",
-        radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         on_key = function(key)
             if key.name == "Escape" and not key.pressed then return keyboard.leave() end
         end,
@@ -31,5 +30,5 @@ return function()
                 },
             }, inset)
         end,
-    }
+    })
 end

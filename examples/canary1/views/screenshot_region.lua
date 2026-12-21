@@ -1,3 +1,4 @@
+local box = require("wattle.box")
 local layer = require("wattle.layer")
 local surface = require("wattle.surface")
 local layout = require("wattle.layout")
@@ -20,10 +21,10 @@ return function()
             confirm = nil
             local request = portal.pending()
             local width = surface.size()
-            if not request or width < 250 then return text.new {} end
-            local box = portal.selection()
-            if box and box.ready then confirm = portal.capture_region(request) end
-            local guide = box and ("%d × %d  ·  Drag to reselect"):format(box.width, box.height) or "Drag to select a region"
+            if not request or width < 250 then return box.new {} end
+            local selection = portal.selection()
+            if selection and selection.ready then confirm = portal.capture_region(request) end
+            local guide = selection and ("%d × %d  ·  Drag to reselect"):format(selection.width, selection.height) or "Drag to select a region"
             local tools = layout.row {
                 width = 408, height = 36, gap = 6, fill = theme.palette.surface,
                 children = {
@@ -33,28 +34,26 @@ return function()
                     button.new { width = 76, text = "Cancel", action = portal.cancel(request), style = theme.styles.row },
                 },
             }
-            local tree = text.new {}
+            local top
             if width >= 428 then
-                tree = layout.column { children = {
-                    text.new { height = 12 },
-                    layout.row { height = 36, children = { text.new { width = (width - 408) // 2 }, tools } },
+                top = layout.column { children = {
+                    box.new { height = 12 },
+                    layout.row { height = 36, children = { box.new { width = (width - 408) // 2 }, tools } },
                 } }
             end
+            local outline = {}
             local function edge(x, y, w, h)
-                tree = layout.overlay {
-                    base = tree, x = x, y = y,
-                    decoration = text.new { width = w, height = h, fill = 0x9fe2d0 },
-                }
+                outline[#outline + 1] = { x = x, y = y, node = box.new { width = w, height = h, fill = 0x9fe2d0 } }
             end
-            if box then
-                edge(box.x, box.y, box.width, 1)
-                if box.height > 1 then edge(box.x, box.y + box.height - 1, box.width, 1) end
-                if box.height > 2 then
-                    edge(box.x, box.y + 1, 1, box.height - 2)
-                    if box.width > 1 then edge(box.x + box.width - 1, box.y + 1, 1, box.height - 2) end
+            if selection then
+                edge(selection.x, selection.y, selection.width, 1)
+                if selection.height > 1 then edge(selection.x, selection.y + selection.height - 1, selection.width, 1) end
+                if selection.height > 2 then
+                    edge(selection.x, selection.y + 1, 1, selection.height - 2)
+                    if selection.width > 1 then edge(selection.x + selection.width - 1, selection.y + 1, 1, selection.height - 2) end
                 end
             end
-            return tree
+            return layout.positioned { base = top, children = outline }
         end,
     }
 end

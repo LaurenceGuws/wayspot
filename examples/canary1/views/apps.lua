@@ -3,6 +3,8 @@ local button = require("wattle.button")
 local field = require("wattle.field")
 local keyboard = require("wattle.keyboard")
 local layer = require("wattle.layer")
+local surface = require("wattle.surface")
+local viewport = require("wattle.viewport")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
 local scroll_thumb = require("views.scroll_thumb")
@@ -12,7 +14,7 @@ local palette, space, style = theme.palette, theme.space, theme.styles
 
 return function()
     local previous_query, app_index, visible_apps = "", 1, {}
-    local first, slots, wheel_remainder = 1, 0, 0
+    local view_range = viewport.new()
     local total, window_first = 0, 1
     local shortcut_down = false
 
@@ -34,7 +36,7 @@ return function()
             if app then return apps.launch(app.id) end
             return
         end
-        if total == 0 then return end
+        if total == 0 or #visible_apps == 0 then return end
         local arrows_back = key.name == "Up"
         local arrows_forward = key.name == "Down"
         local tab = not key.pressed and (key.name == "Tab" or key.name == "ISO_Left_Tab")
@@ -45,53 +47,50 @@ return function()
     end
 
     local function launcher_scroll(delta)
-        if slots == 0 or total <= slots then return false end
-        local units_per_row = 15
-        if wheel_remainder * delta < 0 then wheel_remainder = 0 end
-        local distance = wheel_remainder + delta
-        local steps = (distance < 0 and -1 or 1) * math.floor(math.abs(distance) / units_per_row)
-        local next_first, count = layout.row_range(total, slots, first + steps)
-        wheel_remainder = next_first == first + steps and distance - steps * units_per_row or 0
-        if next_first == first then return false end
-        first = next_first
+        if view_range.scroll(delta) == 0 then return false end
+        local first, count = view_range.range()
         -- Unlike the tray, keep the current app selected until it leaves the list.
         app_index = math.max(first, math.min(app_index, first + count - 1))
         return true
     end
 
-    return layer.new {
+    return layer.new(theme.floating_options {
         edge = "center", level = "overlay",
         width = 360, height = 302,
-        radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
         on_key = launcher_key, on_scroll = launcher_scroll, key_repeat = "text",
         view = function()
-            local width, height = layer.size()
+            local width, height = surface.size()
             local inset, gap, row_height = 10, 5, 35
-            visible_apps, slots, total = {}, 0, 0
-            if width <= 2 * inset or height <= 2 * inset + 44 then return text.new { fill = palette.shell_surface } end
+            visible_apps = {}
+            if width <= 2 * inset or height <= 2 * inset + 44 then
+                view_range.fit(total, 0)
+                return text.new { fill = palette.shell_surface }
+            end
             local content_width = width - 2 * inset
             local search = theme.search_box(content_width, 40, "Search apps · Esc closes")
             local rows = { layout.row { height = inset - gap, children = {} }, search }
             local query = field.text()
             if query ~= previous_query then
-                previous_query, app_index, first, wheel_remainder = query, 1, 1, 0
+                previous_query, app_index, total = query, 1, 0
+                view_range.reset()
             end
             local list_height = height - inset - 40 - 2 * gap
             if list_height > 0 then
                 local list = layout.rows {
                     height = list_height, row_height = row_height, gap = gap,
                     children = function(capacity)
+                        view_range.fit(total, capacity)
                         if capacity == 0 then return {} end
-                        slots = capacity
-                        local requested = math.max(app_index - slots + 1, math.min(first, app_index))
-                        local results, status, page = apps.search(query, requested, slots)
-                        if not results or page.total == 0 then
-                            if status == "pending" then return {} end
+                        local requested = view_range.reveal(app_index)
+                        local page = apps.search(query, requested, capacity)
+                        total = page.total
+                        local first, count = view_range.fit(total, capacity)
+                        local results = page.rows
+                        if not results or total == 0 then
+                            if page.status == "pending" then return {} end
                             return { text.new { height = row_height, text = results and "No matching apps" or "Apps unavailable", color = palette.shell_text } }
                         end
-                        visible_apps, window_first, total = results, page.first, page.total
-                        local start, count = layout.row_range(total, slots, requested)
-                        first = start
+                        visible_apps, window_first = results, page.first
                         app_index = math.max(first, math.min(app_index, first + count - 1))
                         local children = {}
                         for i = first, first + count - 1 do
@@ -108,7 +107,8 @@ return function()
                         return children
                     end,
                 }
-                rows[#rows + 1] = scroll_thumb(list, content_width, list_height, total, slots, first)
+                local first, count = view_range.range()
+                rows[#rows + 1] = scroll_thumb(list, content_width, list_height, total, count, first)
             end
             local body = layout.row {
                 fill = palette.surface,
@@ -119,5 +119,5 @@ return function()
             }
             return theme.satin(body, inset)
         end,
-    }
+    })
 end

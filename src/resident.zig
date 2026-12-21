@@ -1790,6 +1790,36 @@ test "active notification and application reads copy data, not authority" {
     try t.expectEqualStrings("test.desktop", frame.nodes[1].action.?.app_launch.text());
 }
 
+test "viewport fits, reveals, and scrolls rows without choosing a row" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local viewport = require("wattle.viewport")
+        \\local text = require("wattle.text")
+        \\return { layer = require("wattle.layer").new { view = function()
+        \\    local v = viewport.new()
+        \\    local first, count, last = v.fit(8, 3)
+        \\    assert(first == 1 and count == 3 and last == 6)
+        \\    assert(v.scroll(6) == 0 and v.scroll(9) == 1 and v.range() == 2)
+        \\    assert(v.scroll(8) == 0 and v.scroll(-8) == 0 and v.range() == 2)
+        \\    assert(v.scroll(-7) == -1 and v.range() == 1)
+        \\    assert(v.reveal(6) == 4 and v.reveal(4, "end") == 2)
+        \\    assert(v.scroll(900) == 4 and v.range() == 6)
+        \\    assert(v.scroll(80) == 0 and v.scroll(-14) == 0 and v.scroll(-1) == -1)
+        \\    first, count = v.fit(1, 3)
+        \\    assert(first == 1 and count == 1 and v.scroll(15) == 0)
+        \\    v.reset()
+        \\    first, count = v.range()
+        \\    assert(first == 1 and count == 0)
+        \\    return text.new { text = "viewport" }
+        \\end } }
+    );
+    const frame = try Shell.render(&vm, config.layer.?, .{ .width = 150, .height = 34 });
+    try t.expectEqualStrings("viewport", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+}
+
 test "a Lua keyboard capture requests one exact catalogue query" {
     const t = std.testing;
     var vm: Shell.Runtime = undefined;
@@ -1806,8 +1836,10 @@ test "a Lua keyboard capture requests one exact catalogue query" {
         \\        if keyboard.mode() ~= "find" then
         \\            return button.new {text = "Apps", action = keyboard.capture("find")}
         \\        end
-        \\        local rows, status = apps.search(query)
-        \\        if not rows or #rows == 0 then return text.new {text = status or "empty"} end
+        \\        local page = apps.search(query)
+        \\        local rows = page.rows
+        \\        if not rows or #rows == 0 then return text.new {text = page.status} end
+        \\        assert(page.status == "ready" and page.first == 1)
         \\        return button.new {text = rows[1].name, action = apps.launch(rows[1].id)}
         \\    end,
         \\    on_key = function(key)
@@ -1920,7 +1952,10 @@ test "clipboard excerpts are available before the exact selected preview arrives
         \\local clipboard = require("wayspot.clipboard")
         \\local text = require("wattle.text")
         \\return { layer = require('wattle.layer').new { view = function()
-        \\    local copies = clipboard.list()
+        \\    local page = clipboard.list()
+        \\    assert(page.first == 1 and page.total == 2 and page.status == "ready")
+        \\    assert(page.session == nil and page.generation == nil and page.reset == nil)
+        \\    local copies = page.rows
         \\    local value, status, lines = clipboard.preview(copies[2])
         \\    if value then assert(value == "selected\nÅ" and #lines == 2 and lines[2].text == "Å") end
         \\    return text.new { text = copies[2].excerpt .. ": " .. (lines and lines[1].text or status) }
@@ -2070,6 +2105,80 @@ test "growing siblings divide leftover pixels and preserve exact paired hit geom
     try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 31, .height = 30 }));
 }
 
+test "the authored Apps and Tray use the same viewport with different wheel selection" {
+    const t = std.testing;
+    const io = t.io;
+    var files = t.tmpDir(.{});
+    defer files.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    try files.dir.createDirPath(io, "views");
+    try files.dir.writeFile(io, .{ .sub_path = "views/scroll_thumb.lua", .data = @embedFile("scroll-thumb.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "views/app_label.lua", .data = @embedFile("app-label.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "apps.lua", .data = @embedFile("apps-canary.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "tray.lua", .data = @embedFile("tray-menu-canary.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "theme.lua", .data = @embedFile("clipboard-theme.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "test.lua", .data =
+        \\local layer = require("wattle.layer")
+        \\local text = require("wattle.text")
+        \\return { layer = layer.new {
+        \\    view = function() return text.new {} end,
+        \\    popup = require("tray")(2),
+        \\}, surfaces = { apps = require("apps")() } }
+    });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try files.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(arena.allocator(), &.{ root, "test.lua" });
+    const config = try readProfile(io, arena.allocator(), &vm, path);
+    const apps = config.surfaces[0].role.layer;
+    const catalogue: []const Shell.App = &.{
+        .{ .id = "a.desktop", .name = "Alpha" },   .{ .id = "b.desktop", .name = "Beta" },
+        .{ .id = "c.desktop", .name = "Charlie" }, .{ .id = "d.desktop", .name = "Delta" },
+        .{ .id = "e.desktop", .name = "Echo" },    .{ .id = "f.desktop", .name = "Foxtrot" },
+        .{ .id = "g.desktop", .name = "Golf" },    .{ .id = "h.desktop", .name = "Hotel" },
+    };
+    const apps_state: Shell.ViewState = .{ .width = 360, .height = 302, .transient = true, .apps = catalogue };
+    try t.expect((try Shell.render(&vm, apps, apps_state)).apps);
+    try t.expect((try Shell.onKey(&vm, apps.on_key.?, .{ .name = "Up", .pressed = true })) == .redraw);
+    try t.expect((try Shell.render(&vm, apps, apps_state)).apps);
+    try t.expectEqualStrings("h.desktop", (try Shell.onKey(&vm, apps.on_key.?, .{ .name = "Return" })).activate.app_launch.text());
+    try t.expect((try Shell.onKey(&vm, apps.on_key.?, .{ .name = "Down", .pressed = true })) == .redraw);
+    try t.expect((try Shell.render(&vm, apps, apps_state)).apps);
+    try t.expect((try Shell.onKey(&vm, apps.on_key.?, .{ .name = "Down", .pressed = true })) == .redraw);
+    try t.expect((try Shell.render(&vm, apps, apps_state)).apps);
+    try t.expect(!(try Shell.onScroll(&vm, apps.on_scroll.?, 6)));
+    try t.expect(try Shell.onScroll(&vm, apps.on_scroll.?, 9));
+    try t.expect((try Shell.render(&vm, apps, apps_state)).apps);
+    // Beta is still visible, so Apps keeps that item rather than the screen slot.
+    try t.expectEqualStrings("b.desktop", (try Shell.onKey(&vm, apps.on_key.?, .{ .name = "Return" })).activate.app_launch.text());
+
+    var feed = try TrayFeed.init(1);
+    defer feed.deinit();
+    feed.open_menu = .{
+        .target = .{ .item = .{}, .path = @splat(0), .path_len = 0 },
+        .snapshot = .{ .item_id = 42, .generation = 8, .layout = .{ .count = 5 } },
+    };
+    const snapshot = &feed.open_menu.?.snapshot.?;
+    for (snapshot.layout.rows[0..5], 0..) |*row, i| {
+        row.* = .{ .id = @intCast(11 + i), .enabled = i != 1, .length = 1 };
+        row.label[0] = 'A' + @as(u8, @intCast(i));
+    }
+    const popup = config.layer.?.popup.?;
+    const tray_state: Shell.ViewState = .{ .width = 260, .height = 102, .tray_feed = &feed, .tray = &feed.snapshot };
+    try t.expect((try Shell.renderView(&vm, popup.view, tray_state)).tray);
+    try t.expectEqual(11, (try Shell.onKey(&vm, popup.on_key, .{ .name = "Return" })).activate.tray_invoke.row);
+    try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "Down", .pressed = true })) == .redraw);
+    try t.expect((try Shell.renderView(&vm, popup.view, tray_state)).tray);
+    try t.expectEqual(13, (try Shell.onKey(&vm, popup.on_key, .{ .name = "Return" })).activate.tray_invoke.row);
+    try t.expect(try Shell.onScroll(&vm, popup.on_scroll.?, 15));
+    try t.expect((try Shell.renderView(&vm, popup.view, tray_state)).tray);
+    // The same wheel movement takes the tray's highlight to the next item's slot.
+    try t.expectEqual(14, (try Shell.onKey(&vm, popup.on_key, .{ .name = "Return" })).activate.tray_invoke.row);
+}
+
 test "real clipboard view keeps selection across a smaller viewport and a new page" {
     const t = std.testing;
     const List = @import("clipboard/list.zig");
@@ -2200,4 +2309,125 @@ test "authored sharing control is absent until a stream has an exact ticket" {
     try t.expectEqual(ticket, live.nodes[0].action.?.screencast_stop);
     const stopped = try Shell.render(&vm, spec, .{ .width = 128, .height = 32 });
     try t.expect(stopped.nodes[0].action == null);
+}
+
+test "real consent picker only returns an explicitly selected live source" {
+    const t = std.testing;
+    const io = t.io;
+    var files = t.tmpDir(.{});
+    defer files.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    try files.dir.writeFile(io, .{ .sub_path = "consent.lua", .data = @embedFile("consent-canary.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "theme.lua", .data = @embedFile("clipboard-theme.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "test.lua", .data = "return {layer=require('consent')()}" });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try files.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(arena.allocator(), &.{ root, "test.lua" });
+    const spec = (try readProfile(io, arena.allocator(), &vm, path)).layer.?;
+    const callback = spec.on_key.?;
+    const Entry = @import("snowman.zig").CaptureScreens.Entry;
+    const Consent = @import("portal/request.zig");
+    var offered: Consent.View = .{ .ticket = 4, .target = .screen, .app_len = 0, .purpose = .screencast };
+    var screens: [6]Entry = undefined;
+    for (&screens, 0..) |*screen, i| {
+        screen.* = .{ .id = 20 + i, .len = 1 };
+        screen.label[0] = '0' + @as(u8, @intCast(i));
+    }
+    var frame: Shell.ViewState = .{
+        .width = 552,
+        .height = 300,
+        .transient = true,
+        .portal_request = &offered,
+        .portal_screens = &screens,
+    };
+    const enter: Shell.Key = .{ .name = "Return", .pressed = false };
+    const down: Shell.Key = .{ .name = "Down", .pressed = true };
+    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    try t.expect((try Shell.onKey(&vm, callback, enter)) == .none);
+    for (0..6) |_| {
+        try t.expect((try Shell.onKey(&vm, callback, down)) == .redraw);
+        try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    }
+    const chosen = (try Shell.onKey(&vm, callback, enter)).activate;
+    try t.expectEqual(Shell.Action{ .portal_screen = .{ .ticket = 4, .output = 25 } }, chosen);
+    frame.portal_screens = screens[0..5];
+    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    try t.expect((try Shell.onKey(&vm, callback, enter)) == .none);
+    try t.expect((try Shell.onKey(&vm, callback, down)) == .redraw);
+    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    offered.ticket += 1;
+    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    try t.expect((try Shell.onKey(&vm, callback, enter)) == .none);
+    try t.expect((try Shell.onKey(&vm, callback, .{ .name = "Escape", .pressed = false })) == .leave);
+}
+
+test "positioned decoration uses exact offsets and cannot take an input target" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layout, box = require("wattle.layout"), require("wattle.box")
+        \\return {layer = require("wattle.layer").new { view = function()
+        \\    return layout.positioned {base = box.new {fill = 0x101010}, children = {
+        \\        {x = 2, y = 3, node = box.new {width = 8, height = 5, fill = 0x202020}},
+        \\        {x = 4, y = 7, node = box.new {width = 3, height = 2, fill = 0x303030}},
+        \\    }}
+        \\end }}
+    );
+    const frame = try Shell.render(&vm, config.layer.?, .{ .width = 40, .height = 30 });
+    try t.expectEqual(3, frame.count);
+    try t.expectEqual(2, frame.nodes[1].x);
+    try t.expectEqual(3, frame.nodes[1].y);
+    try t.expectEqual(4, frame.nodes[2].x);
+    try t.expectEqual(7, frame.nodes[2].y);
+    const invalid = try parseLuaConfig(t.allocator, &vm,
+        \\local layout = require("wattle.layout")
+        \\local action = require("snowman.focus").workspace(1)
+        \\return {layer = require("wattle.layer").new { view = function()
+        \\    return layout.positioned {children = {
+        \\        {node = require("wattle.button").new {text = "no", action = action}},
+        \\    }}
+        \\end }}
+    );
+    try t.expectError(error.ScriptRejected, Shell.render(&vm, invalid.layer.?, .{ .width = 40, .height = 30 }));
+}
+
+test "drawing details spend remaining nodes atomically without evicting compact controls" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layout, box = require("wattle.layout"), require("wattle.box")
+        \\local button, focus = require("wattle.button"), require("snowman.focus")
+        \\return {layer = require("wattle.layer").new { view = function()
+        \\    local function tile(id, cost)
+        \\        local action = focus.workspace(id)
+        \\        local decoration = {}
+        \\        for i = 1, cost do decoration[i] = {node = box.new {width = 1, height = 1, fill = id}} end
+        \\        return layout.detail {
+        \\            compact = button.new {width = 1, text = tostring(id), action = action},
+        \\            preferred = button.new {
+        \\                width = 1, action = action,
+        \\                child = layout.positioned {children = decoration},
+        \\            },
+        \\        }
+        \\    end
+        \\    local children = {tile(1, 3), tile(2, 2)}
+        \\    for i = 3, 62 do children[i] = button.new {width = 1, text = ".", action = focus.workspace(i)} end
+        \\    return layout.row {children = children}
+        \\end }}
+    );
+    const frame = try Shell.render(&vm, config.layer.?, .{ .width = 80, .height = 6 });
+    try t.expectEqual(Shell.Frame.max_nodes, frame.count);
+    try t.expectEqualStrings("1", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectEqual(1, frame.nodes[1].x);
+    try t.expectEqual(0, frame.nodes[1].len);
+    try t.expectEqual(61, frame.nodes[frame.count - 1].x);
+    try t.expectEqual(62, frame.nodes[frame.count - 1].action.?.focus.id);
 }

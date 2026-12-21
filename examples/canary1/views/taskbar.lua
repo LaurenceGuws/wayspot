@@ -1,5 +1,6 @@
 local outputs = require("wattle.outputs")
 local layer = require("wattle.layer")
+local box = require("wattle.box")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
 local button = require("wattle.button")
@@ -23,6 +24,14 @@ local theme = require("theme")
 local palette, space, style = theme.palette, theme.space, theme.styles
 
 local previous_key, next_key = "Left", "Right"
+
+-- The compact control always works; a rich label only changes its artwork.
+local function rich_button(spec, child)
+    local compact = button.new(spec)
+    if not child then return compact end
+    spec.text, spec.child = nil, child
+    return layout.detail { compact = compact, preferred = button.new(spec) }
+end
 
 local function taskbar(output)
     -- Each output owns its own keyboard selection. Never derive logical size from mode pixels.
@@ -55,9 +64,9 @@ local function taskbar(output)
             end
         end,
         view = function()
-            local width, height = layer.size()
+            local width, height = surface.size()
             local gap, padding = 6, space.compact_inset
-            if width <= 2 * padding or height < 2 then return text.new { fill = palette.shell_surface } end
+            if width <= 2 * padding or height < 2 then return box.new { fill = palette.shell_surface } end
             local children, used = {}, 0
             local inset = math.min(8, math.max(0, (height - 23) // 2))
             local content_height = math.max(1, height - 1 - 2 * inset)
@@ -82,11 +91,7 @@ local function taskbar(output)
             if sharing_width > 0 then
                 right_width = right_width + sharing_width + (right_width > 0 and gap or 0)
             end
-            -- Reserve the Capture tile, its artwork, and the timer's optional nodes.
-            local capture_nodes = capture_width == 0 and 0 or show_timer and 4 or 2
-            local island_nodes = 64 - 19 - capture_nodes - (sharing and 1 or 0)
             local limit = show_clipboard and math.max(0, (inner_width - button_width - gap - right_width) // (icon_width + gap)) or 0
-            limit = math.min(limit, (island_nodes - 2) // 2)
             for i = 1, math.min(limit, #(items or {})) do
                 local item = items[i]
                 local icon_height = math.min(22, content_height)
@@ -94,12 +99,18 @@ local function taskbar(output)
                     or text.new { width = 22, height = icon_height, text = "•" }
                 local menu_action = item.can_menu and tray.open_menu(item.id) or nil
                 local action = item.can_activate and tray.activate(item.id) or menu_action
-                right[#right + 1] = action and button.new {
-                    width = icon_width, style = style.rounded, radius = 9, fill = palette.shell_tile, hover = palette.shell_hover,
-                    child = icon, action = action, secondary = menu_action,
-                } or layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } }
+                if action then
+                    right[#right + 1] = rich_button({
+                        width = icon_width, style = style.rounded, radius = 9, fill = palette.shell_tile, hover = palette.shell_hover,
+                        text = "•", action = action, secondary = menu_action,
+                    }, icon)
+                else
+                    right[#right + 1] = layout.detail {
+                        compact = text.new { width = icon_width, fill = palette.shell_tile, text = "•" },
+                        preferred = layout.row { width = icon_width, fill = palette.shell_tile, children = { icon } },
+                    }
+                end
             end
-            local workspace_nodes = island_nodes - 2 * #right
             right_width = right_width + #right * (icon_width + gap)
             local left_width = math.max(0, inner_width - (right_width > 0 and right_width + gap or 0))
             local function add(node)
@@ -130,11 +141,11 @@ local function taskbar(output)
                 local side = math.min(18, content_height)
                 local top = (content_height - side) // 2
                 local rows = {}
-                if top > 0 then rows[1] = layout.row { height = top, children = {} } end
+                if top > 0 then rows[1] = box.new { height = top } end
                 rows[#rows + 1] = layout.row {
                     height = side, gap = 2,
                     children = {
-                        layout.row { width = 5, children = {} },
+                        box.new { width = 5 },
                         icon.new { name = "lucide_bell", width = side, height = side },
                         text.new { width = 20, padding = 0, text = status == "unavailable" and "—" or tostring(count) },
                     },
@@ -174,13 +185,12 @@ local function taskbar(output)
             -- Reserve the reveal button only if it will not crowd out the
             -- current workspace. It uses the bar's existing keyboard mode.
             local reveal_cost = button_width + gap
-            local show_empty_button = has_empty and workspace_nodes > 1
+            local show_empty_button = has_empty
                 and workspace_room >= workspace_width + gap + reveal_cost
             if show_empty_button then
                 workspace_room = workspace_room - reveal_cost
-                workspace_nodes = workspace_nodes - 1
             end
-            local slots = math.max(0, math.min(workspace_nodes, workspace_room // (workspace_width + gap)))
+            local slots = math.max(0, workspace_room // (workspace_width + gap))
             if #shown > slots then
                 -- Keep the local active workspace, keyboard target and busy
                 -- workspaces before spending the remaining slots on empty ones.
@@ -203,7 +213,6 @@ local function taskbar(output)
                 if workspace.id == selected then selected_present = true end
             end
             if focused and not selected_present then selected = initial end
-            local preview_nodes = workspace_nodes - #shown
             for _, workspace in ipairs(shown) do
                 local workspace_id = workspace.id
                 local colors = workspace_id == selected and palette.workspace.selected
@@ -211,23 +220,17 @@ local function taskbar(output)
                     or workspace.occupied and palette.workspace.occupied or palette.workspace.empty
                 local number = tostring(workspace_id)
                 local count = workspace.window_count or 0
-                local preview, cost
+                local preview
                 if workspace.plan then
-                    cost = #workspace.plan.tiles + 1
-                    if cost <= preview_nodes then
-                        local tile = colors.tile
-                            or (workspace.plan.retained and colors.retained or colors.live)
-                        preview = workspace_plan(workspace.plan, workspace_width, content_height, number, tile)
-                        if preview then preview_nodes = preview_nodes - cost end
-                    end
+                    local tile = colors.tile or (workspace.plan.retained and colors.retained or colors.live)
+                    preview = workspace_plan(workspace.plan, workspace_width, content_height, number, tile)
                 end
-                add(button.new {
+                add(rich_button({
                     width = workspace_width, style = style.shell_chip,
-                    text = not preview and (count > 1 and number .. " · " .. count or number) or nil,
-                    child = preview,
+                    text = count > 1 and number .. " · " .. count or number,
                     fill = colors.fill, hover = colors.hover, color = colors.text or palette.shell_text,
                     action = focus.workspace(workspace_id),
-                })
+                }, preview))
             end
             if show_empty_button then
                 add(button.new {
@@ -244,14 +247,14 @@ local function taskbar(output)
             for i = 1, math.min(3, #(window_list or {})) do
                 local window = window_list[i]
                 local chip_width = 130
-                if not add(button.new {
+                if not add(rich_button({
                     width = chip_width, style = style.shell_chip,
                     fill = window.active and palette.shell_window_active or palette.shell_tile,
                     hover = window.active and palette.shell_window_active_hover or palette.shell_hover,
-                    child = application_label(window, window.title, chip_width, content_height,
-                        window.active and 0x18233b or palette.shell_text),
+                    text = window.title, overflow = "ellipsis", color = window.active and 0x18233b or palette.shell_text,
                     action = focus.window(window.id),
-                }) then break end
+                }, application_label(window, window.title, chip_width, content_height,
+                    window.active and 0x18233b or palette.shell_text))) then break end
             end
             local groups = {}
             if left_width > 0 then groups[1] = layout.row { width = left_width, gap = gap, children = children } end
@@ -259,16 +262,16 @@ local function taskbar(output)
                 groups[#groups + 1] = layout.row { width = right_width, gap = gap, children = right }
             end
             local content = {}
-            if inset > 0 then content[1] = layout.row { height = inset, children = {} } end
+            if inset > 0 then content[1] = box.new { height = inset } end
             content[#content + 1] = layout.row { height = content_height, gap = gap, children = groups }
             local bar = layout.column {
                 fill = palette.shell_surface,
                 children = {
-                    text.new { height = 1, fill = palette.bar_edge_light },
+                    box.new { height = 1, fill = palette.bar_edge_light },
                     layout.row {
                         height = height - 1,
                         children = {
-                            layout.row { width = padding, children = {} },
+                            box.new { width = padding },
                             layout.column { width = width - 2 * padding, children = content },
                         },
                     },
@@ -276,7 +279,7 @@ local function taskbar(output)
             }
             return layout.overlay {
                 width = width, height = height, base = bar, x = 0, y = height - 1,
-                decoration = text.new { height = 1, fill = palette.bar_edge_shadow },
+                decoration = box.new { height = 1, fill = palette.bar_edge_shadow },
             }
         end,
     }

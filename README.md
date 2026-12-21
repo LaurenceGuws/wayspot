@@ -292,6 +292,26 @@ It imports built-in modules by the capability they expose:
   or paging. The clipboard example uses row geometry for its history list.
   `layout.overlay { base, decoration, x, y }` places a passive decoration
   above its base without taking space or input.
+  Use `wattle.box.new { ... }` for a plain colored box or a spacer.
+  `layout.positioned { base, children = {{ x = 0, y = 0, node = ... }, ...} }` groups several
+  passively positioned decorations over an optional base. Within each
+  placement, use the named fields `x`, `y`, and `node`. Only the base can
+  supply input targets.
+  Use `layout.detail { compact, preferred }` when an optional visual can make
+  an already-bounded frame busy. Both versions keep the same size and actions;
+  the compiler reserves the compact version first and adds detail only while
+  spare capacity remains. A mandatory view that exceeds the cap is still
+  rejected; no controls are silently dropped.
+- Use `wattle.viewport.new()` once per view instance for a scrollable row range.
+  `fit(total, capacity)` clamps the current range. `range()` returns its
+  one-based first row, visible count, and last possible start. `reveal(row)`
+  moves only enough to show that row; `reveal(row, "end")` tries to put it last.
+  Call `scroll(delta)` inside `on_scroll`; it accumulates fractional axis
+  distance and returns the signed number of rows moved. Current input passes
+  vertical axis distance, not wheel event type; this uses 15 axis units per
+  row. `reset()` clears both the range and accumulated distance. None of these
+  renders a row, chooses a selection, or requests data. Apps retains the
+  selected item when scrolling; Tray retains the selected slot instead.
 - `wattle.text` and `wattle.button` construct the visible content.
   Rows, columns, buttons and text accept `padding = 8` or named sides like
   `padding = { left = 12, right = 12 }` (omitted sides are zero). Padding is
@@ -348,6 +368,14 @@ in a text field. Read navigation on `key.pressed`; repeated presses carry
 shortcuts do not repeat. Timing comes from Wayland's keyboard settings;
 releasing the key or losing keyboard focus ends the repeat.
 
+On a surface with an active `wattle.field`, the host gives the field the
+first chance at input. The field consumes text entry and its editing keys
+(such as cursor movement, Backspace, and paste); `on_key` receives keys the
+field did not handle, including Up/Down and Enter for result navigation.
+In Clipboard draft mode, the host editor owns its editing shortcuts too.
+Use `wattle.surface.size()` in layers, popups, and windows; the older
+`wattle.layer.size()` spelling still works.
+
 The bar uses three resident modules:
 
 - `wayspot.notifications.active()` returns the current notification, with its
@@ -382,9 +410,17 @@ The bar uses three resident modules:
   `wattle.surface.toggle("apps", { gap = ... })` lets its button suggest a
   position, but the picker can also open without a bar.
   `wayspot.apps.search(query, first, slots)` reads a bounded window of the full
-  ranked catalogue; `apps.list()` is the unfiltered preview. The launch action passes
-  an exact desktop ID, never an executable or argv. Restart the resident to
-  reread desktop entries.
+  ranked catalogue; `apps.list()` is the unfiltered preview. Apps search and
+  `wayspot.clipboard.list(query, first, slots)` both return one page table with
+  `rows`, `first`, `total`, and `status`, not separate return values. Use
+  `page.rows[i - page.first + 1]` to find a visible result. A page outside
+  the loaded range has no `rows`. `pending` denotes a fetch in flight;
+  Clipboard can retain same-range rows for display with actions disabled.
+  Clipboard can also report operation states and a one-time `preferred`
+  absolute row after its owner changes the selection. The selection and
+  actions still belong to each view. The launch action passes an exact
+  desktop ID, never an executable or argv. Restart the resident to reread
+  desktop entries.
 - Launcher results and window chips ask `wayspot.apps.icon(row)` for installed
   PNGs. Window icons match the advertised app ID to its exact desktop entry,
   never its title. The background cache accepts that entry's theme name or
@@ -447,6 +483,10 @@ or a D-Bus address.
 The profile opts in with `portal = "screenshot"`, naming one entry in
 `surfaces`. The backend offers **Window** and **Screen**. With no requested target, the
 picker shows both. An application asking for one receives only that choice.
+Click a source, or use Up/Down to select a row and Left/Right or Tab to move
+between categories. Enter confirms the highlighted choice after it is
+painted; an unselected or replaced request never inherits an approval.
+Escape cancels.
 Window selects a mapped window on the consent surface's workspace. Screen
 selects a currently enabled logical output and waits for the compositor
 to acknowledge that the picker was removed before starting a new frame

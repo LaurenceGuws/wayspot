@@ -7,11 +7,10 @@ local notifications = require("wayspot.notifications")
 local theme = require("theme")
 local palette, style = theme.palette, theme.styles
 
-return layer.new {
+return layer.new(theme.floating_options {
     level = "overlay",
     edge = "top", align = "end", margin = 14,
     width = 362, height = 104,
-    radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
     view = function()
         local notice = notifications.active()
         if not notice then return text.new {} end
@@ -47,4 +46,4 @@ return layer.new {
             },
         }, 10)
     end,
-}
+})

@@ -44,6 +44,16 @@ local floating = {
     border = { width = 1, color = 0x394961 },
 }
 
+-- Apply the profile rim without hiding which Wayland role the caller chose.
+local function floating_options(spec)
+    if spec.radius == nil then spec.radius = floating.radius end
+    if spec.corner_style == nil then spec.corner_style = floating.corner_style end
+    if spec.border == nil then
+        spec.border = { width = floating.border.width, color = floating.border.color }
+    end
+    return spec
+end
+
 -- A soft wash on the top padding only. It cannot reach controls or hit targets.
 local function satin(body, top_padding)
     if top_padding <= 1 then return body end
@@ -73,6 +83,7 @@ return {
     palette = palette,
     space = space,
     floating = floating,
+    floating_options = floating_options,
     satin = satin,
     search_box = search_box,
     -- Optional absolute path to the profile's monospace face (for example Iosevka).

@@ -1,3 +1,4 @@
+local box = require("wattle.box")
 local layout = require("wattle.layout")
 local text = require("wattle.text")
 
@@ -20,19 +21,17 @@ return function(plan, width, height, number, ink)
         tiles[#tiles + 1] = { x = x, y = y, right = right, bottom = bottom }
     end
 
-    local map = layout.row { width = width, height = height, children = {} }
+    local children = {}
     for _, tile in ipairs(tiles) do
-        map = layout.overlay {
-            width = width, height = height, base = map, x = tile.x + 1, y = tile.y + 1,
-            decoration = text.new {
+        children[#children + 1] = {
+            x = tile.x + 1, y = tile.y + 1,
+            node = box.new {
                 width = tile.right - tile.x - 2, height = tile.bottom - tile.y - 2,
-                -- Keep hover visible through the map; the seams show the full chip color.
+                -- Keep hover visible through the map; seams show the chip color.
                 radius = 1, fill = ink, fill_opacity = 190,
             },
         }
     end
-    return layout.overlay {
-        width = width, height = height, base = map, x = 0, y = 0,
-        decoration = text.new { width = width, height = height, padding = 0, text = number },
-    }
+    children[#children + 1] = { node = text.new { width = width, height = height, padding = 0, text = number } }
+    return layout.positioned { width = width, height = height, children = children }
 end

@@ -1,6 +1,7 @@
 local tray = require("wayspot.tray")
 local popup = require("wattle.popup")
-local layer = require("wattle.layer")
+local surface = require("wattle.surface")
+local viewport = require("wattle.viewport")
 local layout = require("wattle.layout")
 local keyboard = require("wattle.keyboard")
 local button = require("wattle.button")
@@ -18,21 +19,7 @@ end
 
 return function(bar_gap)
     local menu, selected
-    local first, slots, wheel_remainder = 1, 0, 0
-
-    local function last_start()
-        local _, _, last = layout.row_range(#menu.rows, slots, first)
-        return last
-    end
-
-    local function reveal_selected()
-        if selected and slots > 0 then
-            first = math.max(selected - slots + 1, math.min(first, selected))
-        end
-        local start, visible = layout.row_range(#menu.rows, slots, first)
-        first = start
-        return visible
-    end
+    local view_range = viewport.new()
     local function move(delta)
         if not menu then return end
         local rows = menu.rows
@@ -41,28 +28,27 @@ return function(bar_gap)
         while rows[index] do
             if rows[index].enabled and not rows[index].separator then
                 selected = index
-                reveal_selected()
+                view_range.reveal(index)
                 return true
             end
             index = index + delta
         end
     end
 
-    return popup.new {
+    return popup.new(theme.floating_options {
         width = 260, height = menu_height(max_rows), height_for_rows = menu_height, gap = bar_gap,
-        radius = theme.floating.radius, corner_style = theme.floating.corner_style, border = theme.floating.border,
         key_repeat = "navigation",
         view = function()
             local previous = menu
             menu = tray.menu()
             if menu and not tray.same_menu(previous, menu) then
                 selected = tray.corresponding_row(previous, menu, selected)
-                first, wheel_remainder = 1, 0
+                view_range.reset()
                 if not selected then move(1) end
             end
-            local width, height = layer.size()
-            slots = 0
+            local width, height = surface.size()
             if width <= 2 * inset + 24 or height <= 2 * inset + header + gap then
+                view_range.fit(0, 0)
                 return text.new { fill = palette.surface, text = "Menu needs more room" }
             end
             local heading
@@ -86,8 +72,9 @@ return function(bar_gap)
                 rows = layout.rows {
                     width = list_width, height = body_height, row_height = row_height, gap = gap,
                     children = function(capacity)
-                        slots = math.min(max_rows, capacity)
-                        local count = reveal_selected()
+                        view_range.fit(#menu.rows, math.min(max_rows, capacity))
+                        local first, count = view_range.range()
+                        if selected then first, count = view_range.reveal(selected) end
                         local visible = {}
                         for i = first, first + count - 1 do
                             local row = menu.rows[i]
@@ -113,25 +100,19 @@ return function(bar_gap)
                         return visible
                     end,
                 }
-                rows = scroll_thumb(rows, list_width, body_height, #menu.rows, slots, first)
+                local first, count = view_range.range()
+                rows = scroll_thumb(rows, list_width, body_height, #menu.rows, count, first)
             end
             return theme.satin(layout.column { width = width, height = height, padding = inset, gap = gap,
                 fill = palette.surface, children = { heading, rows },
             }, inset)
         end,
         on_scroll = function(delta)
-            if not menu or slots < 1 or last_start() == 1 then return false end
-            -- Accumulate small trackpad deltas; one ordinary wheel detent is 15 units.
-            local units_per_row = 15
-            if wheel_remainder * delta < 0 then wheel_remainder = 0 end
-            local total = wheel_remainder + delta
-            local steps = (total < 0 and -1 or 1) * math.floor(math.abs(total) / units_per_row)
-            local next_first = layout.row_range(#menu.rows, slots, first + steps)
-            wheel_remainder = next_first == first + steps and total - steps * units_per_row or 0
-            if next_first == first then return false end
+            if not menu then return false end
+            local moved = view_range.scroll(delta)
+            if moved == 0 then return false end
             -- Anchor the highlight to its slot, not to the item passing beneath it.
-            if selected then selected = selected + next_first - first end
-            first = next_first
+            if selected then selected = selected + moved end
             return true
         end,
         on_key = function(key)
@@ -151,5 +132,5 @@ return function(bar_gap)
                 return row and row.action
             end
         end,
-    }
+    })
 end
