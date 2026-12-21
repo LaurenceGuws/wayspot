@@ -19,6 +19,7 @@ test {
         @import("notifications/root.zig"),
         @import("notifications/sound.zig"),
         @import("portal/bus.zig"),
+        @import("recording.zig"),
         @import("resident.zig"),
         @import("shell/layers.zig"),
         @import("snowman.zig"),
