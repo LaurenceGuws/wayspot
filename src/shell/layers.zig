@@ -32,6 +32,7 @@ const Recording = @import("../portal/record_job.zig");
 const ScreenshotPreview = @import("../portal/preview.zig");
 const Toplevel = @import("toplevel.zig");
 const Presentation = @import("presentation.zig");
+const Tooltip = @import("tooltip.zig");
 const Hit = Presentation.Hit;
 const Hits = Presentation.Hits;
 const PopupGutter = Presentation.PopupGutter;
@@ -415,6 +416,7 @@ display: *Window.Display = undefined,
 renderer: *render.Renderer,
 panels: [Shell.max_layers]?Panel = @splat(null),
 popup: ?Popup = null,
+hover_tip: ?Tooltip.Hover = null,
 next_tray_popup: ?TrayPopupIntent = null,
 mounted: bool = false,
 output_ids: [Window.output_capacity]?Window.OutputId = @splat(null),
@@ -456,7 +458,7 @@ startup_deadline: ?u64,
 pub fn open(init: std.process.Init, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces: []const Shell.NamedSurface, banner: ?Shell.Layer, now: u64, output_capture: bool) !*Self {
     const self = try init.gpa.create(Self);
     errdefer init.gpa.destroy(self);
-    const surface_limit: u32 = Shell.max_layers + max_windows + TrayFeedModule.menu_levels + @as(u32, @intFromBool(banner != null));
+    const surface_limit: u32 = Shell.max_layers + max_windows + TrayFeedModule.menu_levels + 1 + @as(u32, @intFromBool(banner != null));
     const renderer = try render.Renderer.init(init.gpa, .{ .limits = .{
         .max_textures = ui.glyph_cache_capacity * surface_limit,
         .max_texture_bytes = 16 * 1024 * 1024,
@@ -480,6 +482,7 @@ pub fn open(init: std.process.Init, vm: *Shell.Runtime, plan: ?Shell.Plan, surfa
 
 /// Retire each surface before closing their shared display and feed.
 pub fn close(self: *Self) void {
+    self.dismissTooltip();
     Snowman.close(self.watch);
     if (self.latest_report) |report| report.deinit();
     Snowman.close(self.receipt);
@@ -599,6 +602,7 @@ pub fn reloadViews(self: *Self, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces:
             change.frame = probe.view;
         }
     }
+    self.dismissTooltip();
     for (changes[0..count]) |*change| {
         const panel = change.panel;
         if (!optionalTextEqual(panel.config.monospace_font, change.spec.monospace_font)) panel.presentation.resetPainters();
@@ -652,40 +656,52 @@ fn namedLayer(self: *const Self, name: SurfaceName) ?Shell.Layer {
     return null;
 }
 
-/// One opt-in accessibility proof subject, bound to the surface that painted it.
-pub const AccessibleLauncher = struct { surface: u64, hit: Hit };
+/// The private proof covers one named Clipboard launcher per painted panel.
+pub const AccessibleLauncher = struct {
+    surface: u64,
+    hit: Hit,
 
-/// Only the explicitly named Clipboard button is in this proof, never history.
-pub fn accessibleClipboard(self: *const Self) ?AccessibleLauncher {
+    /// An in-place geometry or style change does not replace the button.
+    pub fn sameOccurrence(a: AccessibleLauncher, b: AccessibleLauncher) bool {
+        return a.surface == b.surface and same(a.hit.semantic.?.name.text(), b.hit.semantic.?.name.text());
+    }
+};
+/// At most one private proof object per mounted panel.
+pub const accessibility_slots = Shell.max_layers;
+
+fn accessibleClipboard(self: *const Self, panel: *const Panel) ?AccessibleLauncher {
+    if (panel.surface.closed or panel.viewport_unpainted) return null;
+    var found: ?AccessibleLauncher = null;
+    for (panel.presentation.painted.items[0..panel.presentation.painted.count]) |hit| {
+        if (hit.semantic == null or hit.target != .surface_toggle or
+            !same(hit.target.surface_toggle.name.slice(), "clipboard") or
+            self.namedLayer(hit.target.surface_toggle.name) == null or !currentAction(&panel.view, hit.target)) continue;
+        // Ambiguous authored duplicates are outside this proof.
+        if (found != null) return null;
+        found = .{ .surface = panel.surface.surface.stamp, .hit = hit };
+    }
+    return found;
+}
+
+/// Observe only mounted panels, in their stable slot order.
+pub fn accessibleClipboardAt(self: *const Self, index: usize) ?AccessibleLauncher {
     if (self.staging or !self.mounted) return null;
-    for (&self.panels) |*slot| if (slot.*) |*panel| {
-        if (panel.surface.closed or panel.viewport_unpainted) continue;
-        for (panel.presentation.painted.items[0..panel.presentation.painted.count]) |hit| {
-            if (hit.semantic == null or hit.target != .surface_toggle or
-                !same(hit.target.surface_toggle.name.slice(), "clipboard") or
-                self.namedLayer(hit.target.surface_toggle.name) == null or !currentAction(&panel.view, hit.target)) continue;
-            return .{ .surface = panel.surface.surface.stamp, .hit = hit };
-        }
-    };
-    return null;
+    const panel = if (self.panels[index]) |*value| value else return null;
+    return self.accessibleClipboard(panel);
 }
 
 /// Dispatch through the same named-surface invocation and painted anchor as a click.
-pub fn activateAccessibleClipboard(self: *Self, exact: AccessibleLauncher, now: u64) !bool {
-    const current = self.accessibleClipboard() orelse return false;
+pub fn activateAccessibleClipboard(self: *Self, index: usize, exact: AccessibleLauncher, now: u64) !bool {
+    const current = self.accessibleClipboardAt(index) orelse return false;
     if (!std.meta.eql(exact, current) or self.portal_prompt != null or self.popup != null) return false;
     if (self.overlay) |*live| {
-        if (!std.meta.eql(live.name, exact.hit.target.surface_toggle.name) or clipboardBusy(&live.panel)) return false;
+        if (!std.meta.eql(live.name, current.hit.target.surface_toggle.name) or clipboardBusy(&live.panel)) return false;
     }
-    for (&self.panels) |*slot| if (slot.*) |*panel| {
-        if (panel.surface.surface.stamp != exact.surface) continue;
-        try self.toggleInvocation(.{
-            .name = exact.hit.target.surface_toggle.name,
-            .launcher = self.fromLauncher(panel, exact.hit),
-        }, now);
-        return true;
-    };
-    return false;
+    const panel = &self.panels[index].?;
+    const launcher = self.fromLauncher(panel, current.hit) orelse return false;
+    if (panel.output_id == null or !std.meta.eql(panel.output_id.?, launcher.output)) return false;
+    try self.toggleInvocation(.{ .name = current.hit.target.surface_toggle.name, .launcher = launcher }, now);
+    return true;
 }
 
 // One launch snapshots the painted geometry, not a pointer to a parent.
@@ -990,6 +1006,7 @@ fn turnWindows(self: *Self, now: u64) void {
 }
 
 fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
+    self.dismissTooltip();
     if (self.portal_region_name) |name| {
         if (same(name.slice(), invocation.name.slice())) return error.RegionRequiresConsent;
     }
@@ -1978,6 +1995,9 @@ pub fn wait(self: *const Self, now: u64) ?u64 {
     // or round trip is otherwise required to wake the portal owner.
     if (self.portal_intent != null) return 0;
     var timeout: ?u64 = self.startup_deadline orelse self.deadline;
+    if (self.hover_tip) |tip| if (tip.due) |end| {
+        timeout = @min(timeout orelse end, end);
+    };
     if (self.clipboard_deadline) |end| timeout = @min(timeout orelse end, end);
     if (self.placement) |pending| timeout = @min(timeout orelse pending.deadline, pending.deadline);
     if (self.paste) |*paste| if (paste.interest()) |interest| {
@@ -2103,6 +2123,10 @@ fn findPanel(self: *Self, id: Window.OutputId) ?*Panel {
 
 fn retirePanel(self: *Self, slot: *?Panel) void {
     const panel = &slot.*.?;
+    if (self.hover_tip) |tip| if (tip.target.surface == panel.surface.surface.stamp) {
+        self.dismissTooltip();
+        self.hover_tip = null;
+    };
     if (self.popupPanel(panel) != null) self.closePopup();
     panel.close();
     slot.* = null;
@@ -2285,6 +2309,10 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     // that request in this turn, before the event loop can sleep.
     if (self.activeTransient()) |live| self.requestClipboardList(live.view, now);
     self.requestClipboardPreview(now);
+    self.turnTooltip(now) catch |err| {
+        self.dismissTooltip();
+        std.log.info("hover label unavailable: {t}", .{err});
+    };
     try self.flush();
 }
 
@@ -2431,6 +2459,7 @@ fn requestKeyboard(self: *Self, panel: *Panel, mode: ?Shell.Capture, now: u64) !
         if (other.keyboard != .idle) return;
     };
     if (panel.surface.presents == 0 or self.receipt >= 0) return;
+    self.dismissTooltip();
     try panel.surface.setLayerKeyboard(true);
     panel.keyboard = .requesting;
     panel.keyboard_mode = mode;
@@ -2517,6 +2546,45 @@ fn popupPlacement(edge: Shell.Layer.Edge, panel: Window.Extent, anchor: render.R
     return placement;
 }
 
+fn dismissTooltip(self: *Self) void {
+    if (self.hover_tip) |*tip| tip.dismiss();
+}
+
+fn turnTooltip(self: *Self, now: u64) !void {
+    if (self.staging or self.popup != null or self.overlay != null or self.portal_prompt != null) {
+        self.dismissTooltip();
+        return;
+    }
+    for (&self.panels) |*slot| {
+        const panel = if (slot.*) |*value| value else continue;
+        if (panel.surface.closed or panel.viewport_unpainted or panel.keyboard != .idle) continue;
+        const extent = panel.extent orelse continue;
+        const edge = panel.config.edge orelse continue;
+        const target = Tooltip.target(panel.surface.surface.stamp, &panel.presentation.painted, panel.pointer) orelse continue;
+        if (self.hover_tip == null or !std.meta.eql(self.hover_tip.?.target, target)) {
+            self.dismissTooltip();
+            self.hover_tip = .{ .target = target, .due = now +| 550 };
+        }
+        const tip = &self.hover_tip.?;
+        if (tip.due) |due| {
+            if (now < due) return;
+            tip.due = null;
+            var placement = popupPlacement(edge, extent, target.bounds, true, true);
+            switch (edge) {
+                .top => placement.offset.y = 6,
+                .bottom => placement.offset.y = -6,
+                .left => placement.offset.x = 6,
+                .right => placement.offset.x = -6,
+            }
+            tip.popup = try Tooltip.Popup.open(self.allocator, self.renderer, panel.surface, placement, target.name);
+        }
+        if (tip.popup) |*popup| if (!try popup.draw()) tip.dismiss();
+        return;
+    }
+    self.dismissTooltip();
+    self.hover_tip = null;
+}
+
 fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
     try self.openAnchoredPopup(parent, anchor, null, now);
 }
@@ -2524,6 +2592,7 @@ fn openPopup(self: *Self, parent: *Panel, anchor: render.Rect, now: u64) !void {
 fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item: ?u32, now: u64) !void {
     if (self.popup != null or self.overlay != null or parent.keyboard != .idle) return;
     const spec = parent.config.popup orelse return;
+    self.dismissTooltip();
     const extent = parent.extent orelse return error.LayerNotReady;
     const edge = parent.config.edge orelse return error.InvalidPopupParent;
     const gutter: PopupGutter = .{ .edge = edge, .size = spec.gap orelse 0 };
@@ -3082,6 +3151,7 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
             },
             .axis => |axis| if (axis.axis == .vertical_scroll) self.scrollViewport(panel, panel, axis.value.toDouble(), now),
             .button => |button| {
+                if (button.pressed) self.dismissTooltip();
                 if (panel.viewport_unpainted) continue;
                 if (button.code == 273 and (panel.config.on_key != null or panel.config.popup != null)) {
                     const hit = panel.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());

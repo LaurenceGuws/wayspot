@@ -12,7 +12,7 @@ makedepends=('git' 'python')
 provides=('wayspot')
 conflicts=('wayspot')
 
-_wattle_commit='baa6460f0183fd387e2d03662de0f28d22383e84'
+_wattle_commit='d59b58915840ff17e19f38f7b770071d2c6b5a4d'
 _cli_mod_commit='aa465aa8f46e57d63370ed067b3a753a7a3994e0'
 _zig_version='0.17.0'
 

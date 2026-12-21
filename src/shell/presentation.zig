@@ -332,6 +332,40 @@ fn paintDraftLine(panel: *Self, inner: render.Canvas, painter: *ui.Painter, line
     });
 }
 
+fn labelPainter(self: *Self, font: Shell.Font, monospace_font: ?[]const u8) !*ui.Painter {
+    const slot = &self.painters[@backingInt(font)];
+    if (slot.* == null) {
+        const scale = @as(f32, @floatFromInt(self.scale)) / 120;
+        const monospace = font == .monospace;
+        const path = if (monospace) monospace_font else null;
+        if (path) |file| {
+            slot.* = ui.Painter.initPath(self.allocator, self.renderer, .{
+                .font_size = 14,
+                .scale = scale,
+                .primary = file,
+            }) catch |err| blk: {
+                std.log.warn("shell monospace font unavailable; using bundled face: {t}", .{err});
+                break :blk null;
+            };
+        }
+        if (slot.* == null) slot.* = try ui.Painter.init(self.allocator, self.renderer, .{
+            .font_size = 14,
+            .scale = scale,
+            .primary = if (monospace) mono_font else null,
+        });
+    }
+    return slot.*.?;
+}
+
+/// Measure a passive label using the same font and density as shell paint.
+pub fn labelWidth(self: *Self, scale: u32, bytes: []const u8) !f32 {
+    if (self.scale != scale) {
+        self.resetPainters();
+        self.scale = scale;
+    }
+    return (try self.labelPainter(.ui, null)).width(bytes);
+}
+
 /// Draw the authored frame and stage matching hits; the caller admits them on presentation.
 pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
     if (self.scale != frame.scale) {
@@ -452,28 +486,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
         }
         if (node.len > 0 or field) {
             var label: []const u8 = node.bytes[0..node.len];
-            const slot = &self.painters[@backingInt(node.font)];
-            if (slot.* == null) {
-                const scale = @as(f32, @floatFromInt(frame.scale)) / 120;
-                const monospace = node.font == .monospace;
-                const path = if (monospace) scene.monospace_font else null;
-                if (path) |file| {
-                    slot.* = ui.Painter.initPath(self.allocator, self.renderer, .{
-                        .font_size = 14,
-                        .scale = scale,
-                        .primary = file,
-                    }) catch |err| blk: {
-                        std.log.warn("shell monospace font unavailable; using bundled face: {t}", .{err});
-                        break :blk null;
-                    };
-                }
-                if (slot.* == null) slot.* = try ui.Painter.init(self.allocator, self.renderer, .{
-                    .font_size = 14,
-                    .scale = scale,
-                    .primary = if (monospace) mono_font else null,
-                });
-            }
-            const painter = slot.*.?;
+            const painter = try self.labelPainter(node.font, scene.monospace_font);
             const legacy_inset: f32 = if (node.padding == null) 4 else 0;
             const width: f32 = @floatFromInt(content.width);
             const height: f32 = @floatFromInt(content.height);

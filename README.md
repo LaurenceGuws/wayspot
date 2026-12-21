@@ -530,12 +530,15 @@ another monitor.
 
 The canary can give an icon-only `button.new` a semantic `name` without
 printing a caption. Wattle supplies the name and role vocabulary; Wayspot
-records it on the same painted hit as the button's existing action.
+records it on the same painted hit as the button's existing action. A settled
+hover over a named panel button displays that same label after 550 ms; the
+passive popup does not take focus or intercept input.
 
 `-Daccessibility-proof=true` builds a private AT-SPI witness. It is disabled
 by default and refuses to opt in outside its isolated compositor and session
-bus fixture. It publishes only one currently painted Clipboard launcher, not
-the history, previews, or editor. The standard AT-SPI button action uses the
+bus fixture. It publishes the single named Clipboard launcher on each
+painted panel, not the history, previews, or editor. Surviving launchers keep
+their object paths when a different output disappears or returns. The standard AT-SPI button action uses the
 normal Clipboard toggle and painted anchor. A retired object path cannot
 activate a new button. This does not enable production, remote, speech, or
 complete screen reader support.

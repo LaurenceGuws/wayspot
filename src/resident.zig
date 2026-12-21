@@ -829,6 +829,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                     if (clipboard_endpoint != null) panel.clipboard_images = &clipboard.images;
                 }
                 if (!pending.reuse_layers) {
+                    if (accessibility_proof) if (accessibility) |*service| try service.project(null);
                     record_start = null;
                     if (layer) |old| old.close();
                     layer = pending.layer;

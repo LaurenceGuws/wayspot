@@ -1,4 +1,4 @@
-//! Bounded AT-SPI proof adapter for the one painted Clipboard launcher.
+//! Bounded AT-SPI proof adapter for painted Clipboard launchers.
 //! This build target is private qualification, not a desktop or agent bus.
 const std = @import("std");
 const dbus = @import("dbus_c");
@@ -17,11 +17,13 @@ const cache_iface = "org.a11y.atspi.Cache";
 const cache_path = "/org/a11y/atspi/cache";
 const cache_item = "((so)(so)(so)iiassusau)";
 
-/// Own just the test session's accessibility connection and published occurrence.
+const Occurrence = struct { launcher: Layers.AccessibleLauncher, serial: u64 };
+
+/// Own just the test session's accessibility connection and published occurrences.
 pub const Service = struct {
     connection: *dbus.DBusConnection,
     registry_owner: [64:0]u8 = @splat(0),
-    current: ?Layers.AccessibleLauncher = null,
+    current: [Layers.accessibility_slots]?Occurrence = @splat(null),
     serial: u64 = 0,
     embed_reply: u32 = 0,
     app_id: i32 = 0,
@@ -89,50 +91,73 @@ pub const Service = struct {
         return true;
     }
 
-    /// Publish or retire one exact painted occurrence; never retain clipboard data.
+    /// Reconcile exact painted occurrences without moving surviving object paths.
     pub fn project(self: *Service, layer: ?*Layers) !void {
-        const current = if (layer) |panel| panel.accessibleClipboard() else null;
-        if (std.meta.eql(current, self.current)) return;
-        var buffer: [80]u8 = undefined;
-        if (self.current != null) {
-            const gone = dbus.dbus_message_new_signal(cache_path, cache_iface, "RemoveAccessible") orelse return error.OutOfMemory;
-            defer dbus.dbus_message_unref(gone);
-            var out = writer(gone);
-            try reference(&out, self.unique(), try self.childPath(&buffer));
-            try self.send(gone);
-        }
-        self.current = current;
-        self.serial = try std.math.add(u64, self.serial, 1);
-        if (self.current != null) {
-            const added = dbus.dbus_message_new_signal(cache_path, cache_iface, "AddAccessible") orelse return error.OutOfMemory;
-            defer dbus.dbus_message_unref(added);
-            var out = writer(added);
-            try self.cacheItem(&out, false, try self.childPath(&buffer));
-            try self.send(added);
+        for (&self.current, 0..) |*slot, index| {
+            const next = if (layer) |panel| panel.accessibleClipboardAt(index) else null;
+            var buffer: [80]u8 = undefined;
+            if (slot.*) |*prior| {
+                if (next) |launcher| {
+                    if (prior.launcher.sameOccurrence(launcher)) {
+                        prior.launcher = launcher;
+                        continue;
+                    }
+                }
+                const gone = dbus.dbus_message_new_signal(cache_path, cache_iface, "RemoveAccessible") orelse return error.OutOfMemory;
+                defer dbus.dbus_message_unref(gone);
+                var out = writer(gone);
+                try reference(&out, self.unique(), try childPath(&buffer, prior.serial));
+                try self.send(gone);
+                slot.* = null;
+            }
+            if (next) |launcher| {
+                self.serial = try std.math.add(u64, self.serial, 1);
+                slot.* = .{ .launcher = launcher, .serial = self.serial };
+                const added = dbus.dbus_message_new_signal(cache_path, cache_iface, "AddAccessible") orelse return error.OutOfMemory;
+                defer dbus.dbus_message_unref(added);
+                var out = writer(added);
+                try self.cacheItem(&out, index);
+                try self.send(added);
+            }
         }
     }
 
-    fn childPath(self: *const Service, buffer: []u8) ![:0]const u8 {
-        return std.fmt.bufPrintSentinel(buffer, "/org/a11y/atspi/accessible/clipboard_{d}", .{self.serial}, 0);
+    fn childPath(buffer: []u8, serial: u64) ![:0]const u8 {
+        return std.fmt.bufPrintSentinel(buffer, "/org/a11y/atspi/accessible/clipboard_{d}", .{serial}, 0);
+    }
+
+    fn childCount(self: *const Service) i32 {
+        var count: i32 = 0;
+        for (self.current) |slot| count += @intFromBool(slot != null);
+        return count;
+    }
+
+    fn childIndex(self: *const Service, slot: usize) i32 {
+        var count: i32 = 0;
+        for (self.current[0..slot]) |entry| count += @intFromBool(entry != null);
+        return count;
     }
 
     fn registryName(self: *const Service) [:0]const u8 {
         return std.mem.sliceTo(&self.registry_owner, 0);
     }
 
-    fn objectName(self: *const Service, app: bool) [:0]const u8 {
-        return if (app) "Wayspot" else self.current.?.hit.semantic.?.name.text();
+    fn objectName(self: *const Service, slot: ?usize) [:0]const u8 {
+        return if (slot) |i| self.current[i].?.launcher.hit.semantic.?.name.text() else "Wayspot";
     }
 
-    fn cacheItem(self: *const Service, out: *dbus.DBusMessageIter, app: bool, path: [:0]const u8) !void {
+    fn cacheItem(self: *const Service, out: *dbus.DBusMessageIter, slot: ?usize) !void {
+        const app = slot == null;
+        var buffer: [80]u8 = undefined;
+        const path = if (slot) |i| try childPath(&buffer, self.current[i].?.serial) else root;
         var item = try wire.open(out, dbus.DBUS_TYPE_STRUCT, null);
         try reference(&item, self.unique(), if (app) root else path);
         try reference(&item, self.unique(), root);
         try reference(&item, if (app) self.registryName() else self.unique(), root);
-        try append(&item, dbus.DBUS_TYPE_INT32, @as(i32, if (app) -1 else 0));
-        try append(&item, dbus.DBUS_TYPE_INT32, @as(i32, @intFromBool(app and self.current != null)));
+        try append(&item, dbus.DBUS_TYPE_INT32, if (slot) |i| self.childIndex(i) else @as(i32, -1));
+        try append(&item, dbus.DBUS_TYPE_INT32, if (app) self.childCount() else @as(i32, 0));
         try interfaceList(&item, app);
-        try wire.appendString(&item, self.objectName(app));
+        try wire.appendString(&item, self.objectName(slot));
         try append(&item, dbus.DBUS_TYPE_UINT32, role(app));
         try wire.appendString(&item, "");
         try stateList(&item, app);
@@ -145,28 +170,28 @@ pub const Service = struct {
 
     fn dispatch(self: *Service, message: *dbus.DBusMessage, layer: ?*Layers, now: u64) !void {
         var path_buf: [80]u8 = undefined;
-        const path = try self.childPath(&path_buf);
         const at = std.mem.span(dbus.dbus_message_get_path(message) orelse return);
         const app = eq(u8, at, root);
         const cache = eq(u8, at, cache_path);
-        if (!app and !cache and (self.current == null or !eq(u8, at, path))) {
-            return self.reject(message, dbus.DBUS_ERROR_UNKNOWN_OBJECT);
-        }
+        const slot: ?usize = if (app or cache) null else for (self.current, 0..) |entry, i| {
+            const occurrence = entry orelse continue;
+            if (eq(u8, at, try childPath(&path_buf, occurrence.serial))) break i;
+        } else return self.reject(message, dbus.DBUS_ERROR_UNKNOWN_OBJECT);
         const reply = dbus.dbus_message_new_method_return(message) orelse return error.OutOfMemory;
         defer dbus.dbus_message_unref(reply);
         var out = writer(reply);
         if (cache) {
             if (!method(message, cache_iface, "GetItems") or !signature(message, "")) return self.reject(message, dbus.DBUS_ERROR_UNKNOWN_METHOD);
             var items = try wire.open(&out, dbus.DBUS_TYPE_ARRAY, cache_item);
-            try self.cacheItem(&items, true, path);
-            if (self.current != null) try self.cacheItem(&items, false, path);
+            try self.cacheItem(&items, null);
+            for (self.current, 0..) |entry, i| if (entry != null) try self.cacheItem(&items, i);
             try wire.end(&out, &items);
         } else if (method(message, properties, "Get") and signature(message, "ss")) {
             var args = try cursor(message);
             const iface = wire.string(&args);
             if (dbus.dbus_message_iter_next(&args) == 0) return error.AccessibilityArguments;
             const label = wire.string(&args);
-            if (!try self.property(&out, app, iface, label)) return self.reject(message, dbus.DBUS_ERROR_UNKNOWN_PROPERTY);
+            if (!try self.property(&out, slot, iface, label)) return self.reject(message, dbus.DBUS_ERROR_UNKNOWN_PROPERTY);
         } else if (app and method(message, properties, "Set") and signature(message, "ssv")) {
             const sender = dbus.dbus_message_get_sender(message) orelse return self.reject(message, dbus.DBUS_ERROR_ACCESS_DENIED);
             if (!eq(u8, std.mem.span(sender), self.registryName()))
@@ -182,14 +207,22 @@ pub const Service = struct {
             self.app_id = readIndex(&value);
         } else if (method(message, accessible, "GetChildAtIndex") and signature(message, "i")) {
             var args = try cursor(message);
-            const has_child = app and self.current != null and readIndex(&args) == 0;
-            try reference(&out, if (has_child) self.unique() else "", if (has_child) path else nothing);
+            const requested = readIndex(&args);
+            const child = if (app and requested >= 0) for (self.current, 0..) |entry, i| {
+                const occurrence = entry orelse continue;
+                if (self.childIndex(i) == requested) break occurrence;
+            } else null else null;
+            if (child) |occurrence| {
+                try reference(&out, self.unique(), try childPath(&path_buf, occurrence.serial));
+            } else try reference(&out, "", nothing);
         } else if (method(message, accessible, "GetChildren") and signature(message, "")) {
             var children = try wire.open(&out, dbus.DBUS_TYPE_ARRAY, "(so)");
-            if (app and self.current != null) try reference(&children, self.unique(), path);
+            if (app) for (self.current) |entry| {
+                if (entry) |occurrence| try reference(&children, self.unique(), try childPath(&path_buf, occurrence.serial));
+            };
             try wire.end(&out, &children);
         } else if (method(message, accessible, "GetIndexInParent") and signature(message, "")) {
-            try append(&out, dbus.DBUS_TYPE_INT32, @as(i32, if (app) -1 else 0));
+            try append(&out, dbus.DBUS_TYPE_INT32, if (slot) |i| self.childIndex(i) else @as(i32, -1));
         } else if (method(message, accessible, "GetRole") and signature(message, "")) {
             try append(&out, dbus.DBUS_TYPE_UINT32, role(app));
         } else if ((method(message, accessible, "GetRoleName") or method(message, accessible, "GetLocalizedRoleName")) and signature(message, "")) {
@@ -220,20 +253,21 @@ pub const Service = struct {
             const accepted = accepted: {
                 if (readIndex(&args) != 0 or self.embed_reply != 0) break :accepted false;
                 const panel = layer orelse break :accepted false;
-                const exact = self.current orelse break :accepted false;
-                break :accepted panel.activateAccessibleClipboard(exact, now) catch false;
+                const i = slot orelse break :accepted false;
+                break :accepted panel.activateAccessibleClipboard(i, self.current[i].?.launcher, now) catch false;
             };
             try append(&out, dbus.DBUS_TYPE_BOOLEAN, @as(u32, @intFromBool(accepted)));
         } else return self.reject(message, dbus.DBUS_ERROR_UNKNOWN_METHOD);
         try self.send(reply);
     }
 
-    fn property(self: *const Service, out: *dbus.DBusMessageIter, app: bool, iface: []const u8, label: []const u8) !bool {
+    fn property(self: *const Service, out: *dbus.DBusMessageIter, slot: ?usize, iface: []const u8, label: []const u8) !bool {
+        const app = slot == null;
         if (eq(u8, iface, accessible)) {
             if (eq(u8, label, "Name")) {
-                try textVariant(out, self.objectName(app));
+                try textVariant(out, self.objectName(slot));
             } else if (eq(u8, label, "ChildCount")) {
-                try intVariant(out, @intFromBool(app and self.current != null));
+                try intVariant(out, if (app) self.childCount() else 0);
             } else if (eq(u8, label, "Parent")) {
                 var inner = try wire.open(out, dbus.DBUS_TYPE_VARIANT, "(so)");
                 try reference(&inner, if (app) self.registryName() else self.unique(), root);
