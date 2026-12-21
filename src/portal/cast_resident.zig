@@ -30,6 +30,7 @@ pub const Service = struct {
     /// Stop publishing before retiring the route and its captured resources.
     pub fn close(self: *Service, panel: ?*Layer) void {
         self.retire(panel) catch |err| std.log.warn("ScreenCast retirement: {t}", .{err});
+        if (panel) |active| active.setScreenCast(null);
         self.bus.close();
     }
 
@@ -57,9 +58,14 @@ pub const Service = struct {
     /// cannot produce any more frames. Snowman's protected lock sends stopped
     /// on the capture session before it permits lock content to be presented.
     pub fn advance(self: *Service, init: std.process.Init, panel: ?*Layer, now: u64) !void {
+        defer if (panel) |active| active.setScreenCast(self.bus.session.liveTicket());
         if (self.bus.retire != null) try self.retire(panel);
         if (self.bus_ready) self.bus_ready = try self.bus.advance(now);
         if (self.bus.retire != null) try self.retire(panel);
+        if (panel) |active| if (active.screencast_stop) |ticket| {
+            active.screencast_stop = null;
+            if (self.bus.session.canStop(ticket)) return self.abort(panel, 0);
+        };
         if (self.bus_ready) return;
         if (self.panel != null and self.panel != panel) return self.abort(panel, 2);
         if (self.bus.session.expired(now) != null) return self.abort(panel, 2);

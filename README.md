@@ -470,3 +470,18 @@ by default. In a private portal session, route only
 `org.freedesktop.impl.portal.Screenshot=wayspot` and keep the existing
 Access, permissions and documents services. Do not replace the public
 `xdg-desktop-portal` service or change the ScreenCast route.
+
+### Experimental monitor sharing
+
+The separate `wayspot-screencast.portal` descriptor is opt-in. A private
+session can build with `-Dnative-screencast=true`, enable `screencast = true`
+alongside `portal = "screenshot"`, and route only ScreenCast to that descriptor.
+The shared picker asks for separate consent for each share. This path offers
+one monitor, without audio, and does not restore old approvals.
+
+Canary1's **Sharing · Stop** control appears for a published portal stream,
+independently of the recorder tile. `require("wayspot.screencast")` lets a
+layer view read `active()` and author a `stop()` action for the exact live
+share. The portal retires the stream if the client stops it, the selected
+output is withdrawn, or the session locks. None of these enable sharing on
+another monitor.

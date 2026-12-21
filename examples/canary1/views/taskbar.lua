@@ -11,6 +11,7 @@ local focus = require("snowman.focus")
 local notifications = require("wayspot.notifications")
 local tray = require("wayspot.tray")
 local recording = require("wayspot.recording")
+local screencast = require("wayspot.screencast")
 local recording_control = require("views.recording_control")
 local popup = require("wattle.popup")
 local image = require("wattle.image")
@@ -67,16 +68,23 @@ local function taskbar(output)
             local alerts_width = 48
             local rec = recording.status()
             local recording_active = rec and rec.phase == "recording"
-            local show_timer = recording_active and inner_width >= 90
-            local capture_width = rec and inner_width >= button_width + gap and (show_timer and 78 or button_width) or 0
+            local sharing = screencast.active()
+            local sharing_width = sharing and (inner_width >= 116 and 116 or math.min(52, inner_width)) or 0
+            local sharing_space = sharing_width > 0 and sharing_width + gap or 0
+            local right_room = inner_width - sharing_space
+            local show_timer = recording_active and right_room >= 90
+            local capture_width = rec and right_room >= button_width + gap and (show_timer and 78 or button_width) or 0
             local capture_space = capture_width > 0 and capture_width + gap or 0
-            local show_clipboard = inner_width - capture_space >= 2 * button_width + gap
-            local show_alerts = inner_width - capture_space >= 2 * button_width + alerts_width + 2 * gap
+            local show_clipboard = right_room - capture_space >= 2 * button_width + gap
+            local show_alerts = right_room - capture_space >= 2 * button_width + alerts_width + 2 * gap
             local right_width = capture_width + (capture_width > 0 and (show_alerts or show_clipboard) and gap or 0)
                 + (show_clipboard and button_width or 0) + (show_alerts and alerts_width + gap or 0)
+            if sharing_width > 0 then
+                right_width = right_width + sharing_width + (right_width > 0 and gap or 0)
+            end
             -- Reserve the Capture tile, its artwork, and the timer's optional nodes.
             local capture_nodes = capture_width == 0 and 0 or show_timer and 4 or 2
-            local island_nodes = 64 - 19 - capture_nodes
+            local island_nodes = 64 - 19 - capture_nodes - (sharing and 1 or 0)
             local limit = show_clipboard and math.max(0, (inner_width - button_width - gap - right_width) // (icon_width + gap)) or 0
             limit = math.min(limit, (island_nodes - 2) // 2)
             for i = 1, math.min(limit, #(items or {})) do
@@ -93,7 +101,7 @@ local function taskbar(output)
             end
             local workspace_nodes = island_nodes - 2 * #right
             right_width = right_width + #right * (icon_width + gap)
-            local left_width = inner_width - (right_width > 0 and right_width + gap or 0)
+            local left_width = math.max(0, inner_width - (right_width > 0 and right_width + gap or 0))
             local function add(node)
                 local leading = #children > 0 and gap or 0
                 if used + leading + node.width > left_width then return false end
@@ -139,6 +147,15 @@ local function taskbar(output)
 
             if capture_width > 0 then
                 right[#right + 1] = recording_control(rec, capture_width, content_height, show_timer, bar_gap)
+            end
+
+            if sharing then
+                right[#right + 1] = button.new {
+                    width = sharing_width, style = style.shell_chip,
+                    text = sharing_width >= 116 and "Sharing · Stop" or "Stop",
+                    color = palette.warning_text, fill = palette.warning, hover = palette.warning_hover,
+                    action = screencast.stop(),
+                }
             end
 
             local workspace_list, workspace_status = workspaces.list()
@@ -236,9 +253,10 @@ local function taskbar(output)
                     action = focus.window(window.id),
                 }) then break end
             end
-            local groups = { layout.row { width = left_width, gap = gap, children = children } }
+            local groups = {}
+            if left_width > 0 then groups[1] = layout.row { width = left_width, gap = gap, children = children } end
             if #right > 0 then
-                groups[2] = layout.row { width = right_width, gap = gap, children = right }
+                groups[#groups + 1] = layout.row { width = right_width, gap = gap, children = right }
             end
             local content = {}
             if inset > 0 then content[1] = layout.row { height = inset, children = {} } end

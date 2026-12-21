@@ -844,7 +844,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         };
         const time = now(init.io);
         var timeout: ?u64 = if (notification_ready or tray_ready or tray_started) 0 else null;
-        if (layer) |panel| if (panel.dismiss_generation != null or panel.recording_intent != null) shorten(&timeout, 0);
+        if (layer) |panel| if (panel.dismiss_generation != null or panel.recording_intent != null or panel.screencast_stop != null) shorten(&timeout, 0);
         if (recording.worker != null) shorten(&timeout, 100);
         if (record_start) |pending_start| {
             if (layer) |panel| {
@@ -2174,4 +2174,30 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
             break;
         }
     } else return error.BlankDraftRowNotPainted;
+}
+
+test "authored sharing control is absent until a stream has an exact ticket" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local cast = require("wayspot.screencast")
+        \\local layer, button, text = require("wattle.layer"), require("wattle.button"), require("wattle.text")
+        \\return { layer = layer.new { view = function()
+        \\    if not cast.active() then
+        \\        assert(cast.stop() == nil)
+        \\        return text.new { text = "Idle" }
+        \\    end
+        \\    return button.new { text = "Sharing · Stop", action = cast.stop() }
+        \\end } }
+    );
+    const spec = config.layer.?;
+    const idle = try Shell.render(&vm, spec, .{ .width = 128, .height = 32 });
+    try t.expect(idle.nodes[0].action == null);
+    const ticket = 5000000001;
+    const live = try Shell.render(&vm, spec, .{ .width = 128, .height = 32, .screencast = ticket });
+    try t.expectEqual(ticket, live.nodes[0].action.?.screencast_stop);
+    const stopped = try Shell.render(&vm, spec, .{ .width = 128, .height = 32 });
+    try t.expect(stopped.nodes[0].action == null);
 }

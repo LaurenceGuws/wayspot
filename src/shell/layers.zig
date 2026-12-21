@@ -109,6 +109,7 @@ const Panel = struct {
     windows: WindowNames = .{},
     portal_request: ?Portal.View = null,
     recording: ?Recording.View = null,
+    screencast: ?u64 = null,
     portal_screens: Snowman.CaptureScreens = .{},
     region: ?Region.Drag = null,
     view_crop: ?Region.Crop = null,
@@ -154,6 +155,7 @@ const Panel = struct {
                 .active_surface = panel.active_surface,
                 .visible_windows = panel.windows.items[0..panel.windows.len],
                 .recording = panel.recording,
+                .screencast = panel.screencast,
                 .portal_request = if (panel.portal_request) |*request| request else null,
                 .portal_screens = panel.portal_screens.rows(),
                 .portal_region = if (panel.region) |*drag| drag else null,
@@ -400,6 +402,8 @@ overlay: ?Overlay = null,
 portal_region_name: ?SurfaceName = null,
 recording: ?Recording.View = null,
 recording_intent: ?Recording.Intent = null,
+screencast: ?u64 = null,
+screencast_stop: ?u64 = null,
 portal_prompt: ?struct { name: SurfaceName, request: Portal.View } = null,
 portal_intent: ?union(enum) { approve: PortalCapture.Selection, cancel: Portal.Ticket, begin_region: struct { ticket: Portal.Ticket, output: u64 } } = null,
 next_surface: ?Invocation = null,
@@ -583,6 +587,7 @@ pub fn reloadViews(self: *Self, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces:
                 .snapshot = panel.snapshot,
                 .notifications = panel.notifications,
                 .recording = panel.recording,
+                .screencast = panel.screencast,
                 .notification_icon = panel.notification_icon,
                 .apps = panel.apps,
                 .catalogue = panel.catalogue,
@@ -1227,6 +1232,16 @@ pub fn setRecording(self: *Self, view: ?Recording.View) void {
         panel.refresh(self.vm);
     };
     if (self.overlay) |*overlay| self.refreshTransient(&overlay.panel);
+}
+
+/// The portal owns this snapshot; only a published session has a ticket.
+pub fn setScreenCast(self: *Self, ticket: ?u64) void {
+    if (self.screencast == ticket) return;
+    self.screencast = ticket;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        panel.screencast = ticket;
+        panel.refresh(self.vm);
+    };
 }
 
 /// Refresh count consumers on count changes and detail consumers on replacements.
@@ -2139,6 +2154,7 @@ fn syncPanels(self: *Self) !bool {
             .plan_vm = if (owned) self.vm else null,
             .snapshot = if (self.latest_report) |report| report.project(name) else null,
             .recording = self.recording,
+            .screencast = self.screencast,
             .notifications = self.notifications,
             .apps = self.apps,
             .catalogue = self.catalogue,
@@ -2306,6 +2322,10 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
         },
         .app_launch => |id| {
             if (self.launch_app == null) self.launch_app = id;
+        },
+        .screencast_stop => |ticket| {
+            if (self.staging or self.screencast != ticket) return;
+            self.screencast_stop = ticket;
         },
         .recording => |action| {
             if (self.staging or self.recording == null or self.recording_intent != null) return;
@@ -3107,6 +3127,8 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     if (panel.config.on_key != null and panel.keyboard == .idle) {
                         try self.requestKeyboard(panel, target.keyboard_capture, now);
                     }
+                } else if (target == .screencast_stop) {
+                    self.sendAction(panel, target, now);
                 } else if (target == .portal_screen or target == .portal_cancel or target == .portal_region or target == .portal_region_capture) {
                     // The portal owns picker teardown. Screen capture still
                     // waits for the compositor to acknowledge its destruction.

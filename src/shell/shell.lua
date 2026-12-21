@@ -152,6 +152,16 @@ local modules = {
             return { kind = "recording_stop", id = state.generation }
         end,
     },
+    ["wayspot.screencast"] = {
+        active = function()
+            assert(extent, "screencast.active() requires a view")
+            return extent.screencast ~= nil
+        end,
+        stop = function()
+            local ticket = extent and extent.screencast
+            return ticket and { kind = "screencast_stop", id = ticket }
+        end,
+    },
     ["wayspot.portal"] = {
         pending = function()
             assert(extent and extent.transient, "portal.pending() requires a consent surface")
@@ -530,6 +540,7 @@ local function action_available(action)
     if action.kind == "portal_approve" or action.kind == "portal_screen" or action.kind == "portal_cancel" or action.kind == "portal_region" or action.kind == "portal_region_capture" then return false end
     if action.kind == "tray_activate" or action.kind == "tray_menu" then return tray_allowed end
     if action.kind == "tray_invoke" or action.kind == "tray_navigate" or action.kind == "tray_back" then return false end
+    if action.kind == "screencast_stop" then return true end
     if action.kind == "recording_start" or action.kind == "recording_cancel" or action.kind == "recording_stop" then return true end
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end

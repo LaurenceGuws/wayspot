@@ -112,6 +112,16 @@ pub const Session = struct {
         return true;
     }
 
+    /// Only a published stream has a Stop control. A pending grant is not live.
+    pub fn liveTicket(self: *const Session) ?Ticket {
+        return if (self.phase == .streaming) self.phase.streaming.ticket else null;
+    }
+
+    /// Match the exact stream the control was painted for.
+    pub fn canStop(self: *const Session, ticket: Ticket) bool {
+        return self.liveTicket() == ticket;
+    }
+
     /// Revalidate before publishing frames. Pass null on lock or disconnect;
     /// the caller must close, not retarget, a no-longer-current source.
     pub fn stillCurrent(self: *const Session, current: ?Output) bool {
@@ -186,11 +196,15 @@ test "misordered requests and window-only or unsupported cursor choices cannot o
     try t.expect(!session.publish(ticket, output, node, 3));
     const grant = session.afterPromptGone(ticket, output, 4).?;
     try t.expectEqual(Cursor.embedded, grant.cursor);
+    try t.expect(!session.canStop(ticket));
     try t.expect(!session.publish(ticket, output, .{ .node = node.node, .serial = 0 }, 4));
     try t.expect(session.publish(ticket, output, node, 5));
+    try t.expect(session.canStop(ticket));
+    try t.expect(!session.canStop(ticket + 1));
     try t.expect(!session.publish(ticket, output, node, 6));
     try t.expect(!session.stillCurrent(null));
     try t.expectEqual(ticket, session.close().?);
+    try t.expect(!session.canStop(ticket));
     try t.expect(session.retired(ticket));
 }
 
