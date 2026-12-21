@@ -715,7 +715,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                             };
                             if (barrier) |exact| record_start = .{ .generation = generation, .barrier = exact, .expires = tick + 1000 };
                         },
-                        .stop => recording.apply(init, intent),
+                        .cancel, .stop => recording.apply(init, intent),
                     };
                 }
                 if (record_start) |pending_start| {

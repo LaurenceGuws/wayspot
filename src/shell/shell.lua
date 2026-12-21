@@ -141,9 +141,14 @@ local modules = {
             if not state or (state.phase ~= "idle" and state.phase ~= "saved" and state.phase ~= "failed") then return nil end
             return { kind = "recording_start", id = state.generation }
         end,
+        cancel = function()
+            local state = extent and extent.recording
+            if not state or state.phase ~= "choosing" then return nil end
+            return { kind = "recording_cancel", id = state.generation }
+        end,
         stop = function()
             local state = extent and extent.recording
-            if not state or (state.phase ~= "recording" and state.phase ~= "choosing") then return nil end
+            if not state or state.phase ~= "recording" then return nil end
             return { kind = "recording_stop", id = state.generation }
         end,
     },
@@ -525,7 +530,7 @@ local function action_available(action)
     if action.kind == "portal_approve" or action.kind == "portal_screen" or action.kind == "portal_cancel" or action.kind == "portal_region" or action.kind == "portal_region_capture" then return false end
     if action.kind == "tray_activate" or action.kind == "tray_menu" then return tray_allowed end
     if action.kind == "tray_invoke" or action.kind == "tray_navigate" or action.kind == "tray_back" then return false end
-    if action.kind == "recording_start" or action.kind == "recording_stop" then return true end
+    if action.kind == "recording_start" or action.kind == "recording_cancel" or action.kind == "recording_stop" then return true end
     if action.kind == "notification_dismiss" then return notification_allowed end
     if action.kind == "app_launch" then return apps_allowed end
     if action.kind == "clipboard_restore" or action.kind == "clipboard_pin"

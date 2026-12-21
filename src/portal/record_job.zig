@@ -8,14 +8,14 @@ const Job = @This();
 /// View state is copied to a frame; the worker never calls Lua.
 pub const View = struct {
     /// Shell states; only a committed export becomes saved.
-    pub const Phase = enum { idle, choosing, recording, saving, saved, failed };
+    pub const Phase = enum { idle, choosing, recording, cancelling, saving, saved, failed };
     phase: Phase = .idle,
     generation: u32 = 0,
     seconds: u16 = 0,
 };
 
 /// A painted action binds to the current recording generation.
-pub const Intent = union(enum) { start: u32, stop: u32 };
+pub const Intent = union(enum) { start: u32, cancel: u32, stop: u32 };
 
 const Outcome = enum(u8) { pending, cancelled, saved, failed };
 worker: ?std.Thread = null,
@@ -24,18 +24,20 @@ outcome: std.atomic.Value(Outcome) = .init(.cancelled),
 started: ?u64 = null,
 fd: posix.fd_t = -1,
 generation: u32 = 0,
-stopping: bool = false,
+ending: ?ScreenCast.Termination = null,
 
 /// Reap a finished thread before another attempt is admitted.
 pub fn view(self: *Job, tick: u64) View {
     if (self.worker != null) switch (self.outcome.load(.acquire)) {
-        .pending => switch (self.phase.load(.acquire)) {
+        .pending => if (self.ending == .discard)
+            return .{ .phase = .cancelling, .generation = self.generation }
+        else switch (self.phase.load(.acquire)) {
             .choosing => return .{ .phase = .choosing, .generation = self.generation },
             .saving => return .{ .phase = .saving, .generation = self.generation },
             .recording => {
                 if (self.started == null) self.started = tick;
                 return .{
-                    .phase = if (self.stopping) .saving else .recording,
+                    .phase = if (self.ending == .save) .saving else .recording,
                     .generation = self.generation,
                     .seconds = @intCast(@min(600, (tick -| self.started.?) / 1000)),
                 };
@@ -61,10 +63,8 @@ pub fn apply(self: *Job, init: std.process.Init, intent: Intent) void {
                 std.log.warn("recording not started: {t}", .{err});
             };
         },
-        .stop => |generation| {
-            if (generation != self.generation or self.worker == null or self.stopping) return;
-            self.requestStop();
-        },
+        .cancel => |generation| self.end(generation, .discard),
+        .stop => |generation| self.end(generation, .save),
     }
 }
 
@@ -80,7 +80,7 @@ fn start(self: *Job, init: std.process.Init) !void {
     self.fd = @intCast(value);
     errdefer self.closeFd();
     self.started = null;
-    self.stopping = false;
+    self.ending = null;
     self.phase.store(.choosing, .monotonic);
     self.outcome.store(.pending, .monotonic);
     self.worker = try std.Thread.spawn(.{}, run, .{ self, init, path });
@@ -97,18 +97,24 @@ fn run(self: *Job, init: std.process.Init, path: []const u8) void {
     self.outcome.store(if (saved) .saved else .cancelled, .release);
 }
 
-fn requestStop(self: *Job) void {
-    const bytes = std.mem.asBytes(&@as(u64, 1));
+fn end(self: *Job, generation: u32, intent: ScreenCast.Termination) void {
+    if (generation != self.generation or self.worker == null or self.ending != null or
+        self.outcome.load(.acquire) != .pending) return;
+    self.signalEnd(intent);
+}
+
+fn signalEnd(self: *Job, intent: ScreenCast.Termination) void {
+    const bytes = std.mem.asBytes(&@as(u64, @backingInt(intent)));
     while (true) {
         const n = linux.write(self.fd, bytes.ptr, bytes.len);
         switch (linux.errno(n)) {
-            .SUCCESS, .AGAIN => {
-                self.stopping = true;
+            .SUCCESS => {
+                self.ending = intent;
                 return;
             },
             .INTR => continue,
             else => |err| {
-                std.log.warn("recording stop signal: {t}", .{err});
+                std.log.warn("recording termination signal: {t}", .{err});
                 return;
             },
         }
@@ -132,6 +138,6 @@ fn join(self: *Job) void {
 /// A resident shutdown closes and joins its recording, including a pending picker.
 pub fn deinit(self: *Job) void {
     if (self.worker == null) return;
-    if (!self.stopping and self.outcome.load(.acquire) == .pending) self.requestStop();
+    self.end(self.generation, .save);
     self.join();
 }

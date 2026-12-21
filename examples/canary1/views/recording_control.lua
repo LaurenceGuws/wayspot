@@ -10,15 +10,16 @@ local palette, chip = theme.palette, theme.styles.shell_chip
 return function(state, width, height, show_timer, gap)
     local phase = state.phase
     local active, pending, saving = phase == "recording", phase == "choosing", phase == "saving"
+    local cancelling = phase == "cancelling"
     local warm = active or phase == "failed"
     local ink = warm and palette.warning_text or palette.shell_text
     local side = math.min(18, height)
     local glyph = icon.new {
-        name = active and "wattle_stop" or pending and "lucide_x"
+        name = active and "wattle_stop" or (pending or cancelling) and "lucide_x"
             or saving and "wattle_hourglass" or "wattle_video",
         width = side, height = side, color = ink,
     }
-    if saving then
+    if saving or cancelling then
         return layout.column {
             width = width, padding = { top = (height - side) // 2, left = (width - side) // 2 },
             style = chip, fill = palette.shell_tile, children = { glyph },
@@ -33,7 +34,8 @@ return function(state, width, height, show_timer, gap)
         },
     } or glyph
     local action
-    if active or pending then action = recording.stop()
+    if active then action = recording.stop()
+    elseif pending then action = recording.cancel()
     else action = surface.toggle("capture", { gap = gap, align = "end" }) end
     return button.new {
         width = width, style = chip, fill = warm and palette.warning or palette.shell_action,

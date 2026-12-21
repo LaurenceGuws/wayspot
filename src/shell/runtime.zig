@@ -1213,7 +1213,7 @@ fn menuRow(value: ?i32) !i32 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, recording_start, recording_stop, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, recording_start, recording_cancel, recording_stop, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -1278,6 +1278,7 @@ fn action(value: Lua.Value) !Action {
         } },
         .notification_dismiss => .{ .notification_dismiss = target },
         .recording_start => .{ .recording = .{ .start = std.math.cast(u32, target) orelse return error.ViewAction } },
+        .recording_cancel => .{ .recording = .{ .cancel = std.math.cast(u32, target) orelse return error.ViewAction } },
         .recording_stop => .{ .recording = .{ .stop = std.math.cast(u32, target) orelse return error.ViewAction } },
         .portal_approve => .{ .portal_approve = .{ .ticket = generation orelse return error.ViewAction, .window = target } },
         .portal_screen => .{ .portal_screen = .{ .ticket = generation orelse return error.ViewAction, .output = target } },

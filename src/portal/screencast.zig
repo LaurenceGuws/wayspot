@@ -47,7 +47,9 @@ const Client = struct {
         while (began.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds() < 60_000) {
             var stopped = [_]posix.pollfd{.{ .fd = self.control.fd, .events = posix.POLL.IN, .revents = 0 }};
             if (try posix.poll(&stopped, 0) != 0) {
-                try self.control.consume(self.io);
+                // zig-audit: acknowledge discard
+                // reason: Either termination intent closes a pending portal request.
+                _ = try self.control.consume(self.io);
                 return null;
             }
             if (dbus.dbus_connection_read_write(self.bus, 50) == 0) return error.ScreenCastPortalUnavailable;
@@ -208,14 +210,28 @@ fn openRemote(client: Client, session: [:0]const u8) !posix.fd_t {
 
 /// The synchronous portal worker reports phase, not shell or terminal state.
 pub const Phase = enum(u8) { choosing, recording, saving };
-/// Stop source and optional resident phase notification.
+/// The single terminal intent delivered by a resident job's eventfd.
+pub const Termination = enum(u64) { save = 1, discard = 2 };
+
+/// Termination source and optional resident phase notification.
 pub const Control = struct {
     fd: posix.fd_t,
     phase: ?*std.atomic.Value(Phase) = null,
 
-    fn consume(self: Control, io: std.Io) !void {
-        if (self.phase == null) try Stop.consume(io, self.fd);
-        // A resident job uses a one-shot eventfd that is retired after join.
+    fn consume(self: Control, io: std.Io) !Termination {
+        if (self.phase == null) {
+            try Stop.consume(io, self.fd);
+            return .save;
+        }
+        var value: u64 = undefined;
+        const bytes = std.mem.asBytes(&value);
+        const file: std.Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = true } };
+        if (try file.readStreaming(io, &.{bytes}) != bytes.len) return error.RecordingDescriptor;
+        return switch (value) {
+            @backingInt(Termination.save) => .save,
+            @backingInt(Termination.discard) => .discard,
+            else => error.RecordingDescriptor,
+        };
     }
 
     fn publish(self: Control, io: std.Io, state: Phase) !void {
@@ -321,7 +337,9 @@ pub fn run(init: std.process.Init, output_path: []const u8, cursor: CursorMode, 
         try client.sessionAlive(session);
         const interrupted = watches[0].revents != 0;
         if (interrupted or worker.atLimit(now)) {
-            if (interrupted) try control.consume(init.io);
+            // A painted Cancel is discard even if the first frame has since arrived.
+            // Deferred retirement tears down both children, staging and the exact session.
+            if (interrupted and try control.consume(init.io) == .discard) return false;
             if (worker.started != null) try control.publish(init.io, .saving);
             try worker.beginStop(now);
             try client.close(session, session_iface);
