@@ -43,6 +43,9 @@ fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+const max_surface_side = 8192;
+const max_surface_bytes = 40 * 1024 * 1024;
+
 const PaintedAction = struct { action: Shell.Action, at: u64 };
 const Panel = struct {
     allocator: std.mem.Allocator,
@@ -444,8 +447,8 @@ pub fn open(init: std.process.Init, arena: std.mem.Allocator, vm: *Shell.Runtime
     self.display = try Window.Display.open(init.gpa, &self.domain, init.environ_map, .{
         .surfaces = surface_limit,
         .buffers_per_surface = 3,
-        .max_side = 8192,
-        .max_buffer_bytes = 40 * 1024 * 1024,
+        .max_side = max_surface_side,
+        .max_buffer_bytes = max_surface_bytes,
         .mapped_bytes = 96 * 1024 * 1024,
         .seat_name = "seat0",
         .compose_locale = "C.UTF-8",
@@ -748,7 +751,8 @@ pub fn openPortalRegion(self: *Self, name: SurfaceName, request: Portal.View, ou
     const logical = info.logical orelse return error.LayerOutputMissing;
     const pixels = info.pixels orelse return error.LayerOutputMissing;
     if (logical.width == 0 or logical.height == 0 or pixels.width == 0 or pixels.height == 0 or
-        logical.width > 8192 or logical.height > 8192 or pixels.width > 8192 or pixels.height > 8192)
+        logical.width > max_surface_side or logical.height > max_surface_side or
+        pixels.width > max_surface_side or pixels.height > max_surface_side)
         return error.LayerOutputMissing;
     const target: Region.Target = .{
         .output = output,
@@ -758,9 +762,14 @@ pub fn openPortalRegion(self: *Self, name: SurfaceName, request: Portal.View, ou
         .pixels = .{ .width = pixels.width, .height = pixels.height },
         .scale = info.scale,
     };
+    const intended: Window.Extent = .{ .width = pixels.width, .height = pixels.height };
+    // zig-audit: acknowledge discard
+    // reason: Reject an impossible Region locally before replacing the chooser.
+    _ = try intended.layout(max_surface_side, max_surface_bytes);
     const bound_output = self.display.outputNamed(entry.name()) orelse return error.LayerOutputMissing;
     var role = layerRole(spec, "wayspot-region");
     role.output = bound_output;
+    role.raster_extent = intended;
     // Retire the picker on the same connection before mapping the selector.
     live.panel.close();
     self.overlay = null;
@@ -1042,6 +1051,11 @@ fn turnOverlay(self: *Self, now: u64) !void {
             }
             if (!live.retire) self.turnPanel(panel, now) catch |err| switch (err) {
                 error.LayerClosed => live.retire = true,
+                error.BufferBudget => {
+                    if (panel.region == null) return err;
+                    std.log.warn("region selector could not allocate its frame: {t}", .{err});
+                    live.retire = true;
+                },
                 else => return err,
             };
             if (!live.retire and panel.config.on_key != null and panel.keyboard == .idle and panel.surface.presents != 0) {
