@@ -243,6 +243,25 @@ Changes to the bar's placement or buffer format still remap it.
 Close any open shell surface before reloading. Changes to service settings or
 the icon theme still require a resident restart.
 
+### Windows-inspired profile
+
+Run [this Lua profile](examples/windows/wayspot.lua) in place of Canary1, not alongside it:
+
+```sh
+./zig-out/bin/wayspot resident examples/windows/wayspot.lua
+```
+
+It has a centered Start button and running-app strip, a separate Start search
+surface, and right-side tray menus. Groups use an exact desktop ID when one is
+known; a group button focuses its active window, or the oldest one if none is
+active. Click the overflow ellipsis, then use Left/Right or the wheel to
+reveal more apps. Enter focuses the indicated window; Escape returns to the
+ordinary strip. The example does not install shell services or replace the
+current session's config. A live clock and per-group window chooser are not
+part of this first profile.
+
+### Lua composition
+
 Wayspot does not embed the bar, app picker, or clipboard layout.
 The canary includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:
