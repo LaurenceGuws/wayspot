@@ -572,7 +572,7 @@ local modules = {
         new = function(spec)
             assert(spec.action, "button requires an action")
             local node = box(spec)
-            node.child, node.secondary = spec.child, spec.secondary
+            node.child, node.secondary, node.semantic_name = spec.child, spec.secondary, spec.name
             return node
         end,
     },
@@ -694,7 +694,7 @@ local function resolve(node, x, y, available_w, available_h, frame, depth, font,
         assert(#frame < limits.max, "view exceeds its painted node limit")
         frame[#frame + 1] = {
             x = x, y = y, width = width, height = height, padding = inset, control_icon = node.control_icon,
-            text = node.text, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
+            text = node.text, semantic_name = node.semantic_name, search_field = node.search_field, text_align = node.text_align, overflow = node.overflow, font = font, fill = node.fill, fill_opacity = node.fill_opacity, color = color,
             hover = node.hover, expanded_fill = node.expanded_fill, selection_fill = node.selection_fill, radius = node.radius, corner_style = node.corner_style, action = tray_action(node.action) or private_portal_action(node.action) or node.action, secondary = node.secondary, image = node.image, app_image = node.app_image, clipboard_image = node.clipboard_image, screenshot_image = node.screenshot_image and true,
         }
     end
@@ -834,7 +834,7 @@ local function choose_details(nodes, details, limit)
                 if a == nil and b == nil then break end
                 local x, y = a and nodes[a], b and preferred[b]
                 assert(x and y and x.x == y.x and x.y == y.y and x.width == y.width and x.height == y.height
-                       and x.search_field == y.search_field and same_action(x.action, y.action) and same_action(x.secondary, y.secondary),
+                       and x.search_field == y.search_field and x.semantic_name == y.semantic_name and same_action(x.action, y.action) and same_action(x.secondary, y.secondary),
                        "detail cannot change its controls")
                 a, b = a + 1, b + 1
             end

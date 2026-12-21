@@ -8,6 +8,8 @@ const ScreenshotPreview = @import("portal/preview.zig");
 const Portal = @import("portal/root.zig").Service;
 const native_screencast = @import("wayspot_features").native_screencast;
 const NativeCast = if (native_screencast) @import("portal/cast_resident.zig").Service else void;
+const accessibility_proof = @import("wayspot_features").accessibility_proof;
+const AccessibilityProof = if (accessibility_proof) @import("accessibility/proof.zig").Service else void;
 const RecordingJob = @import("portal/record_job.zig");
 const Notification = @import("notifications/root.zig").Service;
 const wallpaper_service = @import("wallpaper/service.zig");
@@ -36,6 +38,7 @@ const PollSet = std.enums.EnumArray(enum {
     portal_child,
     cast_bus,
     cast_pipewire,
+    proof_accessibility,
     screenshot_preview,
     tray,
     tray_feed,
@@ -514,6 +517,20 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     if (layer) |panel| if (app_icons) |*cache| {
         panel.app_icons = cache;
     };
+    var accessibility: if (accessibility_proof) ?AccessibilityProof else void = if (accessibility_proof) blk: {
+        if (init.environ_map.get("WAYSPOT_ACCESSIBILITY_PROOF") == null) break :blk null;
+        const runtime = init.environ_map.get("XDG_RUNTIME_DIR") orelse return error.AccessibilityProofRequiresPrivateBus;
+        const address = init.environ_map.get("DBUS_SESSION_BUS_ADDRESS") orelse return error.AccessibilityProofRequiresPrivateBus;
+        var prefix_buffer: [80]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&prefix_buffer, "/run/user/{d}/wayspot-cast-portal-proof.", .{std.os.linux.getuid()});
+        var address_buffer: [220]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&address_buffer, "unix:path={s}/bus", .{runtime});
+        if (!std.mem.startsWith(u8, runtime, prefix) or !std.mem.endsWith(u8, runtime, "/run") or
+            !std.mem.eql(u8, address, expected) or layer == null) return error.AccessibilityProofRequiresPrivateBus;
+        break :blk try AccessibilityProof.open();
+    } else {};
+    defer if (accessibility_proof) if (accessibility) |*service| service.close();
+    var accessibility_ready = accessibility_proof;
     var preview: ScreenshotPreview.Job = .{};
     defer preview.deinit();
     var preview_ready = false;
@@ -535,6 +552,9 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             std.log.warn("ScreenCast route retired: {t}", .{err});
             service.close(layer);
             screencast = null;
+        };
+        if (accessibility_proof) if (accessibility) |*service| {
+            if (accessibility_ready) accessibility_ready = try service.advance(layer, tick);
         };
         if (portal) |*service| service.advance(init, layer, tick) catch |err| {
             std.log.warn("portal retired: {t}", .{err});
@@ -913,6 +933,12 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             screencast = null;
             break :blk pollFd(-1);
         } else pollFd(-1)) else pollFd(-1);
+        if (accessibility_proof) if (accessibility) |*service| try service.project(layer);
+        const a11y = if (accessibility_proof)
+            (if (accessibility) |*service| try service.interest() else pollFd(-1))
+        else
+            pollFd(-1);
+        if (accessibility_ready and a11y.fd >= 0) shorten(&timeout, 0);
         const cast_pipewire = if (native_screencast) (if (screencast) |*service| pollFd(service.pipewireFd()) else pollFd(-1)) else pollFd(-1);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
@@ -922,6 +948,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .portal_bus = portal_bus,
             .cast_bus = cast_bus,
             .cast_pipewire = cast_pipewire,
+            .proof_accessibility = a11y,
             .portal_child = pollFd(if (portal) |*service| service.childFd() else -1),
             .screenshot_preview = pollFd(preview.fd),
             .tray = pollFd(if (tray) |*service| try service.fd() else -1),
@@ -952,6 +979,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         if (native_screencast) if (screencast) |*service| {
             service.bus_ready = service.bus_ready or fds.get(.cast_bus).revents != 0;
         };
+        if (accessibility_proof) accessibility_ready = accessibility_ready or fds.get(.proof_accessibility).revents != 0;
         preview_ready = fds.get(.screenshot_preview).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
         wallpaper_ready = fds.get(.wallpaper).revents != 0;
@@ -2470,4 +2498,23 @@ test "drawing details spend remaining nodes atomically without evicting compact 
     try t.expectEqual(0, frame.nodes[1].len);
     try t.expectEqual(61, frame.nodes[frame.count - 1].x);
     try t.expectEqual(62, frame.nodes[frame.count - 1].action.?.focus.id);
+}
+
+test "an icon button's accessible name is independent of painted text" {
+    const t = std.testing;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm,
+        \\local layer, surface, button = require("wattle.layer"), require("wattle.surface"), require("wattle.button")
+        \\return { layer = layer.new { view = function()
+        \\    return button.new { name = "Clipboard", action = surface.toggle("clipboard") }
+        \\end } }
+    );
+    const frame = try Shell.render(&vm, config.layer.?, .{ .width = 128, .height = 32 });
+    try t.expectEqual(1, frame.count);
+    const node = frame.nodes[0];
+    try t.expectEqual(0, node.len);
+    try t.expectEqualStrings("Clipboard", node.semantic.?.name.text());
+    try t.expect(node.semantic.?.role == .button and node.action.? == .surface_toggle);
 }

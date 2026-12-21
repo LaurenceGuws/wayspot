@@ -31,6 +31,7 @@ pub fn build(b: *Build) void {
     const cast_proof = b.option(bool, "screencast-proof", "Build the private Wattle-to-PipeWire witnesses") orelse false;
     const features = b.addOptions();
     features.addOption(bool, "native_screencast", native_cast);
+    features.addOption(bool, "accessibility_proof", b.option(bool, "accessibility-proof", "Build the private Clipboard AT-SPI witness") orelse false);
     for ([_]*Build.Module{ product, tests }) |root| root.addOptions("wayspot_features", features);
     const producer = if (native_cast or cast_proof) addPipeWire(b, target, optimize) else null;
     if (native_cast) for ([_]*Build.Module{ product, tests }) |root| root.addImport("pipewire_source", producer.?);

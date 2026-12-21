@@ -10,6 +10,7 @@ pub const ControlIcons = Icons.Catalog(&.{
 });
 /// Exact raster sizes available to the shell’s CPU painter.
 pub const control_icon_sizes = Icons.sizes;
+const Semantics = @import("wattle_ui").semantics;
 const RowLayout = @import("wattle_ui").RowLayout;
 const RowRange = @import("wattle_ui").RowRange;
 const Snowman = @import("../snowman.zig");
@@ -474,6 +475,7 @@ pub const Node = struct {
     bytes: [text_capacity]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
+    semantic: ?Semantics.Control = null,
     secondary_menu: ?u32 = null,
     image: ?union(enum) { tray: u32, app: u32, clipboard: u64, screenshot, control: Icons.Name } = null,
 };
@@ -584,6 +586,9 @@ pub const Frame = struct {
                     const label = try checkedText(entry.value, node.bytes.len);
                     @memcpy(node.bytes[0..label.len], label);
                     node.len = label.len;
+                } else if (eq(key, "semantic_name")) {
+                    const name = try Semantics.Name.init(entry.value.string() orelse return error.ExpectedString);
+                    node.semantic = .{ .name = name, .role = .button };
                 } else if (eq(key, "search_field")) {
                     search_field = entry.value.boolean() orelse return error.ExpectedBoolean;
                 } else if (eq(key, "padding")) {
@@ -658,6 +663,7 @@ pub const Frame = struct {
                 frame.search_field = true;
                 node.action = .search_caret;
             }
+            if (node.semantic != null and (node.action == null or search_field)) return error.ViewAction;
             frame.nodes[frame.count] = node;
             frame.count += 1;
         }

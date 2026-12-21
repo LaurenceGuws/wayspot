@@ -652,6 +652,42 @@ fn namedLayer(self: *const Self, name: SurfaceName) ?Shell.Layer {
     return null;
 }
 
+/// One opt-in accessibility proof subject, bound to the surface that painted it.
+pub const AccessibleLauncher = struct { surface: u64, hit: Hit };
+
+/// Only the explicitly named Clipboard button is in this proof, never history.
+pub fn accessibleClipboard(self: *const Self) ?AccessibleLauncher {
+    if (self.staging or !self.mounted) return null;
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.surface.closed or panel.viewport_unpainted) continue;
+        for (panel.presentation.painted.items[0..panel.presentation.painted.count]) |hit| {
+            if (hit.semantic == null or hit.target != .surface_toggle or
+                !same(hit.target.surface_toggle.name.slice(), "clipboard") or
+                self.namedLayer(hit.target.surface_toggle.name) == null or !currentAction(&panel.view, hit.target)) continue;
+            return .{ .surface = panel.surface.surface.stamp, .hit = hit };
+        }
+    };
+    return null;
+}
+
+/// Dispatch through the same named-surface invocation and painted anchor as a click.
+pub fn activateAccessibleClipboard(self: *Self, exact: AccessibleLauncher, now: u64) !bool {
+    const current = self.accessibleClipboard() orelse return false;
+    if (!std.meta.eql(exact, current) or self.portal_prompt != null or self.popup != null) return false;
+    if (self.overlay) |*live| {
+        if (!std.meta.eql(live.name, exact.hit.target.surface_toggle.name) or clipboardBusy(&live.panel)) return false;
+    }
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.surface.surface.stamp != exact.surface) continue;
+        try self.toggleInvocation(.{
+            .name = exact.hit.target.surface_toggle.name,
+            .launcher = self.fromLauncher(panel, exact.hit),
+        }, now);
+        return true;
+    };
+    return false;
+}
+
 // One launch snapshots the painted geometry, not a pointer to a parent.
 fn fromLauncher(self: *Self, panel: *const Panel, hit: Hit) ?Launcher {
     const action = hit.target.surface_toggle;

@@ -525,3 +525,17 @@ layer view read `active()` and author a `stop()` action for the exact live
 share. The portal retires the stream if the client stops it, the selected
 output is withdrawn, or the session locks. None of these enable sharing on
 another monitor.
+
+### Private Clipboard accessibility witness
+
+The canary can give an icon-only `button.new` a semantic `name` without
+printing a caption. Wattle supplies the name and role vocabulary; Wayspot
+records it on the same painted hit as the button's existing action.
+
+`-Daccessibility-proof=true` builds a private AT-SPI witness. It is disabled
+by default and refuses to opt in outside its isolated compositor and session
+bus fixture. It publishes only one currently painted Clipboard launcher, not
+the history, previews, or editor. The standard AT-SPI button action uses the
+normal Clipboard toggle and painted anchor. A retired object path cannot
+activate a new button. This does not enable production, remote, speech, or
+complete screen reader support.

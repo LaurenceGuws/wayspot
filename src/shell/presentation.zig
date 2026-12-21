@@ -81,6 +81,7 @@ pub const Hit = struct {
     target: Shell.Action,
     field: ?FieldHit = null,
     secondary_menu: ?u32 = null,
+    semantic: ?ui.semantics.Control = null,
 
     /// The menu item selected by this occurrence, if any.
     pub fn trayMenu(hit: Hit) ?u32 {
@@ -513,7 +514,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
             };
             try painter.drawPixelAligned(inner, label, rgb(node.color), x, y);
         }
-        if (node.action) |intent| self.staged.append(.{ .bounds = rect, .target = intent, .secondary_menu = node.secondary_menu });
+        if (node.action) |intent| self.staged.append(.{ .bounds = rect, .target = intent, .secondary_menu = node.secondary_menu, .semantic = node.semantic });
     }
     try pass.end();
     painting = false;

@@ -127,6 +127,7 @@ local function taskbar(output)
                 local open = surface.visible(surface_name)
                 return button.new {
                     width = button_width, style = style.shell_chip, color = palette.shell_text,
+                    name = surface_name == "clipboard" and "Clipboard" or nil,
                     fill = open and palette.shell_active or palette.shell_action,
                     hover = open and palette.shell_active_hover
                         or (surface_name == "apps" and palette.launcher_hover or palette.shell_hover),
