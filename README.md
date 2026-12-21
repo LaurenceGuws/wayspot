@@ -422,7 +422,10 @@ Nushell, and PowerShell.
 
 ### Experimental screenshot portal
 
-Set `screenshot_portal = true` in `examples/canary1/wayspot.lua` to opt in.
+Set the local `screenshot_portal` switch to `true` in
+`examples/canary1/wayspot.lua` to opt in. To offer Area too, enable the
+local `screenshot_regions` switch and use a Snowman CLI that accepts
+`capture output --region X,Y,W,H --extent W,H`.
 Its screenshot view uses `require("wayspot.portal")` to display a pending request and author
 the approve and cancel buttons. Only input on the dedicated consent
 surface can approve a capture. The native service owns the request,
@@ -439,8 +442,16 @@ capture. Both use the existing Snowman capture command and return a PNG
 from the user's runtime directory. `wayspot screenshot` drives the same
 public portal and prints the returned file URI.
 Exports are session-scoped, with at most 32 successful exports per
-resident run. It does not select regions, capture audio, record, or provide ScreenCast,
-PickColor or remote desktop.
+resident run. The backend does not capture audio, record, or provide
+ScreenCast, PickColor or remote desktop.
+
+Before an attended Region test, run `screenshot --help` on the exact
+Wayspot executable the tester will use. Confirm `--region` and, if needed,
+`--preview`. Check that the resident runs the intended binary and that its
+Snowman executable (`WAYSPOT_SNOWMAN` or `/usr/local/bin/snowman`) lists
+`--region` and `--extent` in `capture output --help`. The public Screenshot
+portal's read-only `AvailableTargets` must include bit 4. These checks do
+not take a screenshot or prove the selector renders.
 
 The `examples/canary1/wayspot.portal` descriptor is not installed or selected
 by default. In a private portal session, route only
