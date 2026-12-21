@@ -139,7 +139,6 @@ local function taskbar(output)
                 local label = active and string.format("Stop %d:%02d", rec.seconds // 60, rec.seconds % 60)
                     or phase == "choosing" and "Cancel"
                     or phase == "saving" and "Saving…"
-                    or phase == "saved" and "Saved"
                     or phase == "failed" and "Record failed" or "Capture"
                 local action
                 if active or phase == "choosing" then
