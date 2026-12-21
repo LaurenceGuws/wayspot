@@ -79,13 +79,16 @@ const Client = struct {
     }
 };
 
+/// The public ScreenCast portal's pixel cursor modes; no metadata stream.
+pub const CursorMode = enum(u32) { hidden = 1, embedded = 2 };
+
 const Method = enum {
     CreateSession,
     SelectSources,
     Start,
     OpenPipeWireRemote,
 
-    fn call(self: Method, owner: [:0]const u8, session: [:0]const u8, token: [:0]const u8, session_token: [:0]const u8) !*dbus.DBusMessage {
+    fn call(self: Method, owner: [:0]const u8, session: [:0]const u8, token: [:0]const u8, session_token: [:0]const u8, cursor: ?CursorMode) !*dbus.DBusMessage {
         const msg = dbus.dbus_message_new_method_call(owner, desktop, screencast, @tagName(self)) orelse return error.OutOfMemory;
         errdefer dbus.dbus_message_unref(msg);
         var args: dbus.DBusMessageIter = undefined;
@@ -103,7 +106,7 @@ const Method = enum {
         if (self == .CreateSession) try option(&opts, "session_handle_token", .{ .string = session_token });
         if (self == .SelectSources) {
             try option(&opts, "types", .{ .unsigned = 1 }); // Monitor only.
-            try option(&opts, "cursor_mode", .{ .unsigned = 1 }); // Hidden.
+            try option(&opts, "cursor_mode", .{ .unsigned = @backingInt(cursor orelse return error.CursorModeMissing) });
         }
         try codec.end(&args, &opts);
         return msg;
@@ -192,7 +195,7 @@ fn target(event: *dbus.DBusMessage) !@FieldType(Recording.Stream, "target") {
 }
 
 fn openRemote(client: Client, session: [:0]const u8) !posix.fd_t {
-    const call = try Method.OpenPipeWireRemote.call(client.owner, session, "", "");
+    const call = try Method.OpenPipeWireRemote.call(client.owner, session, "", "", null);
     defer dbus.dbus_message_unref(call);
     const reply = try client.send(call, 3000);
     defer dbus.dbus_message_unref(reply);
@@ -205,7 +208,7 @@ fn openRemote(client: Client, session: [:0]const u8) !posix.fd_t {
 
 /// Ctrl+C before the first frame cancels without a file. Once recording,
 /// Stop retires input, closes the exact session, then finalizes the clip.
-pub fn record(init: std.process.Init, output_path: []const u8) !void {
+pub fn record(init: std.process.Init, output_path: []const u8, cursor: CursorMode) !void {
     if (!std.fs.path.isAbsolute(output_path) or !Recording.validName(std.fs.path.basename(output_path)))
         return error.RecordingDestinationInvalid;
     const directory = std.fs.path.dirname(output_path) orelse return error.RecordingDestinationInvalid;
@@ -252,7 +255,7 @@ pub fn record(init: std.process.Init, output_path: []const u8) !void {
         const token = try std.fmt.bufPrintSentinel(&token_buf, "{s}_{s}", .{ session_token, @tagName(method) }, 0);
         var request_buf: [192]u8 = undefined;
         const request_path = try std.fmt.bufPrintSentinel(&request_buf, desktop ++ "/request/{s}/{s}", .{ peer, token }, 0);
-        const call = try method.call(owner, session, token, session_token);
+        const call = try method.call(owner, session, token, session_token, if (method == .SelectSources) cursor else null);
         defer dbus.dbus_message_unref(call);
         const response = try client.request(call, request_path) orelse return;
         defer dbus.dbus_message_unref(response);

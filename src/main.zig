@@ -93,6 +93,8 @@ const command_tree: G.Command = .{
         } },
         .{ .name = "record", .description = "Choose a monitor and record video until Ctrl+C", .action = .record, .delimiter = .forbidden, .arguments = &.{
             .{ .name = "OUTPUT", .description = "Absolute path to a new .mp4 file" },
+        }, .options = &.{
+            .{ .name = "hide-cursor", .description = "Leave the pointer out of the recording" },
         } },
         .{ .name = "clipboard", .description = "Capture private clipboard history", .require_child = true, .children = &.{
             .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
@@ -257,7 +259,7 @@ noinline fn perform(init: std.process.Init, call: G.Invocation, argv: []const []
     switch (call.action) {
         .open_app => return runApplications(init, argv, false),
         .list_apps => return runApplications(init, argv[1..], true),
-        .record => try @import("portal/screencast.zig").record(init, call.argument(0).?.text),
+        .record => try @import("portal/screencast.zig").record(init, call.argument(0).?.text, if (call.option("hide-cursor") == null) .embedded else .hidden),
         .screenshot => try @import("portal/client.zig").screenshot(init, call.option("preview") != null, call.option("region") != null),
         .completion => try writeShell(init, call.argument(0).?.asEnum(Shell).?),
         .clipboard_watch => try runClipboard(init, call.argument(0).?.text, if (call.argument(1)) |value| value.text else "{}"),
@@ -604,6 +606,17 @@ test "grammar preserves capability routing and literal argument boundaries" {
     const literal = admit(&.{ "resident", "--", "--help" }, &scratch).invoke;
     try std.testing.expectEqualStrings("--help", literal.argument(0).?.text);
     try std.testing.expectEqualStrings("apps", admit(&.{ "help", "apps" }, &scratch).help.current().name);
+}
+
+test "recording hides the cursor only when explicitly requested" {
+    var scratch: [argument_capacity]shared.Binding = undefined;
+    const ordinary = admit(&.{ "record", "/video.mp4" }, &scratch).invoke;
+    try std.testing.expectEqual(Action.record, ordinary.action);
+    try std.testing.expect(ordinary.option("hide-cursor") == null);
+    const hidden = admit(&.{ "record", "--hide-cursor", "/video.mp4" }, &scratch).invoke;
+    try std.testing.expectEqual(Action.record, hidden.action);
+    try std.testing.expect(hidden.option("hide-cursor") != null);
+    try std.testing.expectEqualStrings("/video.mp4", hidden.argument(0).?.text);
 }
 
 test "apps list borrows one exact bounded query" {

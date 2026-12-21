@@ -42,8 +42,8 @@ individually. Don't start a second owner for a service already running in the
 same session.
 
 Recording uses the desktop's ScreenCast portal for consent. It captures one
-monitor without audio or cursor at 30 output frames per second, up to 4K and
-10 minutes. It needs GStreamer's PipeWire and Y4M elements and FFmpeg with
+monitor without audio at 30 output frames per second, up to 4K and
+10 minutes. The pointer is included by default; use `--hide-cursor` to omit it. It needs GStreamer's PipeWire and Y4M elements and FFmpeg with
 libx264. Cancellation creates no file; an existing MP4 is never overwritten.
 
 ## Resident configuration
