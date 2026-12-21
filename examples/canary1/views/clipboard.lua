@@ -14,6 +14,7 @@ local theme = require("theme")
 local palette, space, style = theme.palette, theme.space, theme.styles
 
 local title_height, row_height = 34, 42
+local history_gap, draft_gap = 3, 7
 
 local function age(seconds)
     if seconds < 60 then return "just now" end
@@ -124,12 +125,15 @@ local function draft_pane(width, height, status)
             }
         end
     end
-    return layout.column {
-        width = width, height = height, style = style.surface, gap = space.gap, children = {
-            text.new { height = title_height, style = style.title, text = message, overflow = "ellipsis" },
+    local body_height = height - theme.chrome_body_top(title_height, draft_gap) - space.inset
+    return theme.chrome {
+        width = width, height = height, body_gap = draft_gap,
+        header = text.new { height = title_height, style = style.label,
+            color = palette.heading, text = message, overflow = "ellipsis" },
+        body = layout.column { height = body_height, gap = space.gap, children = {
             layout.column { grow = 1, style = style.code, children = rows },
             layout.row { height = 36, gap = space.gap, children = footer },
-        },
+        } },
     }
 end
 
@@ -229,7 +233,8 @@ return function()
                 previous_query, selected, total = query, 1, 0
                 view_range.reset()
             end
-            local list_height = inner_h - (title_height + space.rows) * (searching and 2 or 1)
+            -- The search field lives in the strip, so showing it does not resize the viewport.
+            local list_height = height - theme.chrome_body_top(title_height, history_gap) - space.inset
             slots = layout.row_capacity(list_height, row_height, space.rows)
             local first = view_range.fit(total, slots)
             if slots > 0 and last_slots > 0 and slots ~= last_slots then
@@ -250,7 +255,7 @@ return function()
             local status = page.status
             if status == "draft_loading" or status == "draft_ready" or status == "draft_saving" or status == "draft_unconfirmed" then
                 slots = 0
-                return theme.satin(draft_pane(width, height, status), space.inset)
+                return draft_pane(width, height, status)
             end
             local list_width = math.min(272, (inner_w - space.pane_gap) // 2)
             local header = ({
@@ -269,12 +274,14 @@ return function()
                 header = query ~= "" and "No matching clips" or "Clipboard history is empty"
             end
             local refused = status == "edit_refused" or status == "refused"
-            local heading = text.new {
-                height = title_height, style = style.title, text = header or "Clipboard history  ·  / Search",
-                fill = refused and palette.warning or nil, color = refused and palette.warning_text or nil,
-                overflow = "ellipsis",
-            }
-            local search_field = searching and theme.search_box(list_width, title_height, "Search copied text…") or nil
+            local search_width = math.min(272, inner_w // 2)
+            local heading = layout.row { height = title_height, gap = space.gap, children = {
+                text.new { grow = 1, style = style.label, text = header or "Clipboard history",
+                    color = refused and palette.warning_text or palette.heading, overflow = "ellipsis" },
+                searching and theme.search_box(search_width, title_height, "Search copied text…")
+                    or text.new { width = search_width, text_align = "right", color = palette.muted,
+                        text = "/  Search", padding = 0 },
+            } }
             local interactive = status == "ready" or status == "refused" or status == "edit_refused"
                 or status == "draft_saved" or status == "draft_unchanged" or status == "draft_unavailable"
             local rows = scroll_thumb(layout.rows {
@@ -291,15 +298,16 @@ return function()
             }, list_width, list_height, #entries > 0 and total or 0, slots, first)
             local right_width = inner_w - list_width - space.pane_gap
             local entry = slots > 0 and entry_at(selected) or nil
-            local actions = entry and interactive and inner_h >= 154 and right_width >= 150
-            local right = { preview_pane(entry, actions and inner_h - 36 - space.gap or inner_h) }
+            local actions = entry and interactive and list_height >= 116 and right_width >= 150
+            local right = { preview_pane(entry, actions and list_height - 36 - space.gap or list_height) }
             if actions then right[2] = history_actions(entry, right_width) end
-            return theme.satin(layout.row {
-                width = width, height = height, style = style.surface, gap = space.pane_gap, children = {
-                    layout.column { width = list_width, gap = space.rows, children = search_field and { search_field, heading, rows } or { heading, rows } },
+            return theme.chrome {
+                width = width, height = height, header = heading, body_gap = history_gap,
+                body = layout.row { height = list_height, gap = space.pane_gap, children = {
+                    layout.column { width = list_width, children = { rows } },
                     layout.column { grow = 1, gap = space.gap, children = right },
-                },
-            }, space.inset)
+                } },
+            }
         end,
         on_key = function(key)
             if key.alt or key.logo then return end

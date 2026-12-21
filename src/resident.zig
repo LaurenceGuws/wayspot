@@ -2217,6 +2217,35 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     const initial = try Shell.render(&vm, layer, state);
     try t.expectEqual(@as(?u64, 100), initial.clipboard_preview);
     for (initial.nodes[0..initial.count]) |node| try t.expectEqual(@as(u8, 255), node.fill_opacity);
+    // Both search modes use the same strip, inset seam, and first row.
+    try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "f", .control = true })) == .redraw);
+    const search = try Shell.render(&vm, layer, state);
+    try t.expect(search.search_field);
+    for ([_]*const Shell.Frame{ &initial, &search }) |frame| {
+        const painted = frame.nodes[0..frame.count];
+        for (painted) |node| {
+            if (node.fill == 0x1a2537) {
+                try t.expectEqual(@as([4]u32, .{ 0, 0, 684, 46 }), .{ node.x, node.y, node.width, node.height });
+                break;
+            }
+        } else return error.MissingClipboardStrip;
+        for (painted) |node| {
+            if (node.fill == 0x303e56) {
+                try t.expectEqual(@as([4]u32, .{ 12, 46, 660, 1 }), .{ node.x, node.y, node.width, node.height });
+                try t.expect(node.action == null);
+                break;
+            }
+        } else return error.MissingClipboardSeam;
+        for (painted) |node| {
+            const action = node.action orelse continue;
+            if (action == .clipboard_restore and action.clipboard_restore == 100 and node.x == 12) {
+                try t.expectEqual(@as(u32, 50), node.y);
+                break;
+            }
+        } else return error.MissingFirstClipboardRow;
+    }
+    try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Escape" })) == .clear_field);
+    try t.expect(!(try Shell.render(&vm, layer, state)).search_field);
     for (0..6) |_| {
         try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Down", .pressed = true })) == .redraw);
         const frame = try Shell.render(&vm, layer, state);

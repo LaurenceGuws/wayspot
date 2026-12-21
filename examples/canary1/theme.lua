@@ -1,10 +1,12 @@
 -- This is ordinary profile Lua: shared values, not selectors or hidden defaults.
 local layout = require("wattle.layout")
+local box = require("wattle.box")
 local text = require("wattle.text")
 local field = require("wattle.field")
 
 local palette = {
     surface = 0x121a29, pane = 0x111822, pane_heading = 0x1c2433,
+    top_strip = 0x1a2537, seam = 0x303e56,
     title = 0x25334c, row = 0x1c273b, selected = 0x344d72,
     hover = 0x415d85, button = 0x223248, warning = 0x402b39, warning_hover = 0x573748,
     heading = 0xdce7fa, text = 0xe0eaf6, subheading = 0xcbdaec,
@@ -54,6 +56,37 @@ local function floating_options(spec)
     return spec
 end
 
+local strip_padding, seam_height = 6, 1
+
+local function chrome_body_top(header_height, body_gap)
+    return 2 * strip_padding + header_height + seam_height + body_gap
+end
+
+-- A single surface, not three windows. The rim still belongs to its role.
+local function chrome(spec)
+    local gap = spec.body_gap or 3
+    local top = chrome_body_top(spec.header.height, gap)
+    return layout.column {
+        width = spec.width, height = spec.height, fill = palette.surface,
+        children = {
+            layout.column {
+                height = top - seam_height - gap, fill = palette.top_strip,
+                padding = { top = strip_padding, bottom = strip_padding, left = space.inset, right = space.inset },
+                children = { spec.header },
+            },
+            layout.row {
+                height = seam_height, padding = { left = space.inset, right = space.inset },
+                children = { box.new { grow = 1, height = seam_height, fill = palette.seam } },
+            },
+            box.new { height = gap },
+            layout.column {
+                grow = 1, padding = { left = space.inset, right = space.inset, bottom = space.inset },
+                children = { spec.body },
+            },
+        },
+    }
+end
+
 -- A soft wash on the top padding only. It cannot reach controls or hit targets.
 local function satin(body, top_padding)
     if top_padding <= 1 then return body end
@@ -85,6 +118,8 @@ return {
     floating = floating,
     floating_options = floating_options,
     satin = satin,
+    chrome = chrome,
+    chrome_body_top = chrome_body_top,
     search_box = search_box,
     -- Optional absolute path to the profile's monospace face (for example Iosevka).
     -- With no override, the packaged no-ligature face keeps this example portable.
