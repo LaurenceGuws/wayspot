@@ -66,6 +66,11 @@ return {
 }
 ```
 
+The shell UI selects the exact Wayland seat named by `WAYSPOT_UI_SEAT`
+(default `seat0`). Set it to the compositor's advertised seat name when
+launching a non-Snowman profile (for example, `Hyprland`). The opt-in
+clipboard-history observer remains separately scoped to Snowman's `seat0`.
+
 In a Snowman session, `snowman.lua` in that directory takes precedence.
 Existing `snowman.json` and `resident.json` still work when there is no Lua
 file for the same profile. Use `wayspot resident /path/to/config.lua` to

@@ -473,7 +473,7 @@ pub fn open(init: std.process.Init, vm: *Shell.Runtime, plan: ?Shell.Plan, surfa
         .max_buffer_bytes = max_surface_bytes,
         .mapped_bytes = 96 * 1024 * 1024,
         .output_capture = output_capture,
-        .seat_name = "seat0",
+        .seat_name = init.environ_map.get("WAYSPOT_UI_SEAT") orelse "seat0",
         .compose_locale = "C.UTF-8",
         .clipboard = true,
     });
