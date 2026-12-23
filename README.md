@@ -5,7 +5,7 @@ Your wayland swiss army knife.
 ## Build
 
 Use Zig 0.17.0 with the development headers and libraries for D-Bus, SQLite,
-and libcanberra. The check also uses `zig-audit` on your PATH.
+PipeWire, and libcanberra. The check also uses `zig-audit` on your PATH.
 
 ```sh
 zig build check install
@@ -539,11 +539,11 @@ by default. In a private portal session, route only
 Access, permissions and documents services. Do not replace the public
 `xdg-desktop-portal` service or change the ScreenCast route.
 
-### Experimental monitor sharing
+### Monitor sharing
 
-The separate `wayspot-screencast.portal` descriptor is opt-in. A private
-session can build with `-Dnative-screencast=true`, enable `screencast = true`
-alongside `portal = "screenshot"`, and route only ScreenCast to that descriptor.
+The native ScreenCast owner is compiled in the ordinary build. A session
+can enable the service with `screencast = true` alongside
+`portal = "screenshot"` and route ScreenCast to the selected portal descriptor.
 The shared picker asks for separate consent for each share. This path offers
 one monitor, without audio, and does not restore old approvals.
 

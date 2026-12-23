@@ -6,8 +6,7 @@ const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
 const ScreenshotPreview = @import("portal/preview.zig");
 const Portal = @import("portal/root.zig").Service;
-const native_screencast = @import("wayspot_features").native_screencast;
-const NativeCast = if (native_screencast) @import("portal/cast_resident.zig").Service else void;
+const NativeCast = @import("portal/cast_resident.zig").Service;
 const accessibility_proof = @import("wayspot_features").accessibility_proof;
 const AccessibilityProof = if (accessibility_proof) @import("accessibility/proof.zig").Service else void;
 const RecordingJob = @import("portal/record_job.zig");
@@ -175,7 +174,6 @@ fn parseLuaConfig(allocator: std.mem.Allocator, vm: *Shell.Runtime, source: []co
             config.portal = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "screencast")) {
             config.screencast = entry.value.boolean() orelse return error.ExpectedBoolean;
-            if (config.screencast and !native_screencast) return error.ScreenCastNotCompiled;
         } else if (std.mem.eql(u8, key, "screenshot_region")) {
             config.screenshot_region = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (std.mem.eql(u8, key, "screenshot_preview")) {
@@ -508,13 +506,11 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         };
     } else null;
     defer if (portal) |*service| service.close(init.io, layer);
-    var screencast: if (native_screencast) ?NativeCast else void = if (native_screencast)
-        (if (config.screencast and layer != null) NativeCast.open(config.portal.?) catch |err| blk: {
-            std.log.warn("ScreenCast portal unavailable: {t}", .{err});
-            break :blk null;
-        } else null)
-    else {};
-    defer if (native_screencast) if (screencast) |*service| service.close(layer);
+    var screencast: ?NativeCast = if (config.screencast and layer != null) NativeCast.open(config.portal.?) catch |err| blk: {
+        std.log.warn("ScreenCast portal unavailable: {t}", .{err});
+        break :blk null;
+    } else null;
+    defer if (screencast) |*service| service.close(layer);
     if (layer) |panel| if (app_icons) |*cache| {
         panel.app_icons = cache;
     };
@@ -549,7 +545,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     std.log.info("WAYSPOT | powered by Zig | Startup: {d} µs (resident entry -> event loop)", .{startup_us});
     while (true) {
         const tick = now(init.io);
-        if (native_screencast) if (screencast) |*service| service.advance(init, layer, tick) catch |err| {
+        if (screencast) |*service| service.advance(init, layer, tick) catch |err| {
             std.log.warn("ScreenCast route retired: {t}", .{err});
             service.close(layer);
             screencast = null;
@@ -873,7 +869,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 shorten(&timeout, if (panel.screenCaptureReady(pending_start.barrier)) 0 else pending_start.expires -| time);
             } else record_start = null;
         }
-        if (native_screencast) if (screencast) |*service| if (service.wake(time)) |ms| shorten(&timeout, ms);
+        if (screencast) |*service| if (service.wake(time)) |ms| shorten(&timeout, ms);
         if (portal) |*service| {
             if (service.bus_ready or service.child_ready) shorten(&timeout, 0);
             if (service.wake()) |end| shorten(&timeout, end -| time);
@@ -929,19 +925,19 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             portal = null;
             break :blk pollFd(-1);
         } else pollFd(-1);
-        const cast_bus = if (native_screencast) (if (screencast) |*service| service.busPoll() catch |err| blk: {
+        const cast_bus = if (screencast) |*service| service.busPoll() catch |err| blk: {
             std.log.warn("ScreenCast socket retired: {t}", .{err});
             service.close(layer);
             screencast = null;
             break :blk pollFd(-1);
-        } else pollFd(-1)) else pollFd(-1);
+        } else pollFd(-1);
         if (accessibility_proof) if (accessibility) |*service| try service.project(layer);
         const a11y = if (accessibility_proof)
             (if (accessibility) |*service| try service.interest() else pollFd(-1))
         else
             pollFd(-1);
         if (accessibility_ready and a11y.fd >= 0) shorten(&timeout, 0);
-        const cast_pipewire = if (native_screencast) (if (screencast) |*service| pollFd(service.pipewireFd()) else pollFd(-1)) else pollFd(-1);
+        const cast_pipewire = if (screencast) |*service| pollFd(service.pipewireFd()) else pollFd(-1);
         var fds = PollSet.init(.{
             .stop = pollFd(stop.fd),
             .listener = pollFd(control.listener),
@@ -979,9 +975,9 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             service.bus_ready = service.bus_ready or fds.get(.portal_bus).revents != 0;
             service.child_ready = service.child_ready or fds.get(.portal_child).revents != 0;
         }
-        if (native_screencast) if (screencast) |*service| {
+        if (screencast) |*service| {
             service.bus_ready = service.bus_ready or fds.get(.cast_bus).revents != 0;
-        };
+        }
         if (accessibility_proof) accessibility_ready = accessibility_ready or fds.get(.proof_accessibility).revents != 0;
         preview_ready = fds.get(.screenshot_preview).revents != 0;
         tray_ready = tray_ready or fds.get(.tray).revents != 0;
@@ -1215,6 +1211,29 @@ test "resident tray item is opt-in and targets a configured surface" {
         \\} } }
     );
     try t.expectEqualStrings("apps", configured.tray_item.?.slice());
+}
+
+test "resident ScreenCast service remains explicit and requires a consent picker" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const off = try parseLuaConfig(a, &vm, "return {}");
+    try t.expect(!off.screencast);
+    try t.expectError(error.ScreenCastRequiresPortalPicker, parseLuaConfig(a, &vm, "return { screencast = true }"));
+    const configured = try parseLuaConfig(a, &vm,
+        \\local layer = require("wattle.layer")
+        \\local text = require("wattle.text")
+        \\return { portal = "picker", screencast = true, surfaces = { picker = layer.new {
+        \\    width = 120, height = 40,
+        \\    view = function() return text.new { text = "consent" } end, on_key = function() end,
+        \\} } }
+    );
+    try t.expect(configured.screencast);
+    try t.expectEqualStrings("picker", configured.portal.?.slice());
 }
 
 test "resident Lua config copies its service policy out of Lua" {
