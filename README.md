@@ -447,8 +447,9 @@ The bar uses three resident modules:
   Clipboard can also report operation states and a one-time `preferred`
   absolute row after its owner changes the selection. The selection and
   actions still belong to each view. The launch action passes an exact
-  desktop ID, never an executable or argv. Restart the resident to reread
-  desktop entries.
+  desktop ID, never an executable or argv. Reopening an application view
+  rereads installed desktop entries; repeated search and scrolling reuse its
+  catalogue without filesystem work.
 - Launcher results and window chips ask `wayspot.apps.icon(row)` for installed
   PNGs. Window icons match the advertised app ID to its exact desktop entry,
   never its title. The background cache accepts that entry's theme name or

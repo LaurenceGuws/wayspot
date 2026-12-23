@@ -469,10 +469,12 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
     defer clipboard.deinit();
     if (config.clipboard) |capture| try clipboard.start(init, capture);
     const layer_plan = layerPlan(config);
-    var apps: ?Applications.Discovery = null;
-    defer if (apps) |*catalogue| catalogue.list.deinit();
+    var apps: ?*Applications.Discovery = null;
+    defer if (apps) |catalogue| {
+        catalogue.list.deinit();
+        init.gpa.destroy(catalogue);
+    };
     var app_rows: Applications.SearchResults = .{};
-    var apps_attempted = false;
     const icon_source: IconSource.Source = .{ .io = init.io, .env = init.environ_map, .theme = config.icon_theme };
     const needs_display = layer_plan != null or config.surfaces.len != 0 or (config.notifications and config.notification_banner != null);
     var icons_attempted = needs_display;
@@ -767,20 +769,28 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
                 mounted.setRecording(if (can_record) recording.view(now(init.io)) else null);
                 mounted.setTray(watcher, feed);
-                if (!apps_attempted and mounted.wantsApps()) {
-                    apps_attempted = true;
-                    apps = Applications.discover(init.gpa, init.io, init.environ_map) catch |err| blk: {
+                if (mounted.takeAppsRequest()) refresh: {
+                    var discovered = Applications.discover(init.gpa, init.io, init.environ_map) catch |err| {
                         std.log.warn("application catalogue unavailable: {t}", .{err});
-                        break :blk null;
+                        break :refresh;
                     };
-                    if (apps) |*catalogue| {
-                        app_rows = try catalogue.search("", Applications.SearchResults.capacity);
-                        mounted.setApps(catalogue, app_rows.slice());
+                    errdefer discovered.list.deinit();
+                    const rows = try discovered.search("", Applications.SearchResults.capacity);
+                    const replacement = try init.gpa.create(Applications.Discovery);
+                    replacement.* = discovered;
+                    const retired = apps;
+                    apps = replacement;
+                    app_rows = rows;
+                    mounted.setApps(replacement, app_rows.slice());
+                    if (candidate) |pending| if (pending.layer) |staged| staged.setApps(replacement, app_rows.slice());
+                    if (retired) |old| {
+                        old.list.deinit();
+                        init.gpa.destroy(old);
                     }
                 }
                 if (mounted.launch_app) |id| {
                     mounted.launch_app = null;
-                    if (apps) |*catalogue| catalogue.launchExact(init.io, init.environ_map, id.text()) catch |err| {
+                    if (apps) |catalogue| catalogue.launchExact(init.io, init.environ_map, id.text()) catch |err| {
                         std.log.warn("application not launched: {t}", .{err});
                     };
                 }
@@ -806,7 +816,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                         };
                     }
                     if (app_icons) |*cache| panel.app_icons = cache;
-                    if (apps) |*catalogue| panel.setApps(catalogue, app_rows.slice());
+                    if (apps) |catalogue| panel.setApps(catalogue, app_rows.slice());
                     panel.setNotifications(if (notifications) |*service| service else null);
                     panel.setTray(if (tray) |*watcher| watcher else null, if (tray_feed) |*feed| feed else null);
                     panel.turn(init.environ_map, tick) catch |err| {

@@ -74,6 +74,7 @@ const Panel = struct {
     apps_ranking: ?@import("../apps/catalog.zig").Matches = null,
     apps_window: ?Applications.SearchResults = null,
     apps_requested_offset: usize = 0,
+    apps_sampled: bool = false,
     tray_feed: ?*const TrayFeed = null,
     tray_level: i32 = 0,
     open_submenu: ?i32 = null,
@@ -195,19 +196,10 @@ const Panel = struct {
                 return false;
             };
             if (panel.catalogue) |catalogue| if (frame.apps_query) |query| {
-                const changed = !same(panel.apps_query.text(), query.text());
-                if (changed) panel.apps_ranking = catalogue.rank(query.text()) catch |err| {
+                if (panel.updateAppWindow(catalogue, query, frame.apps_offset) catch |err| {
                     std.log.warn("application search rejected: {t}", .{err});
                     return false;
-                };
-                if (changed or (frame.apps_offset != null and panel.apps_requested_offset != frame.apps_offset.?)) {
-                    if (panel.apps_ranking == null) panel.apps_ranking = catalogue.rank(query.text()) catch return false;
-                    const offset = frame.apps_offset orelse 0;
-                    panel.apps_query = query;
-                    panel.apps_requested_offset = offset;
-                    panel.apps_window = catalogue.window(&panel.apps_ranking.?, offset, Applications.SearchResults.capacity);
-                    continue;
-                }
+                }) continue;
             };
             panel.search_active = frame.search_field;
             // Record intent before deciding whether to publish. The watcher
@@ -248,6 +240,7 @@ const Panel = struct {
             panel.search_focused = focused;
             panel.view_extent = extent;
             panel.view = frame;
+            if (!frame.apps) panel.apps_sampled = false;
             panel.view_crop = if (panel.region) |*drag| drag.crop() else null;
             if (panel.app_icons) |icons| if (panel.catalogue) |catalogue| {
                 for (frame.icon_requests[0..frame.icon_count]) |*desktop_id| {
@@ -261,6 +254,41 @@ const Panel = struct {
             return true;
         }
         std.log.warn("application query changed again during one view render", .{});
+        return false;
+    }
+
+    // Each mapped consumer requests one fresh discovery when it first needs
+    // applications. Repeated render/query/scroll work borrows that snapshot.
+    fn takeAppsRequest(panel: *Panel) bool {
+        if (!panel.view.apps) {
+            panel.apps_sampled = false;
+            return false;
+        }
+        if (panel.apps_sampled) return false;
+        panel.apps_sampled = true;
+        return true;
+    }
+
+    fn replaceApps(panel: *Panel, catalogue: *const Applications.Discovery, apps: []const Shell.App) void {
+        if (panel.catalogue == catalogue) return;
+        panel.catalogue = catalogue;
+        panel.apps = apps;
+        // Both the ranking indexes and the row slices belong to the retired
+        // catalogue. Even an unchanged query must rank the new generation.
+        panel.apps_ranking = null;
+        panel.apps_window = null;
+    }
+
+    fn updateAppWindow(panel: *Panel, catalogue: *const Applications.Discovery, query: Shell.AppQuery, requested_offset: ?usize) !bool {
+        const changed = !same(panel.apps_query.text(), query.text());
+        if (changed or panel.apps_ranking == null) panel.apps_ranking = try catalogue.rank(query.text());
+        if (changed or panel.apps_window == null or (requested_offset != null and panel.apps_requested_offset != requested_offset.?)) {
+            const offset = requested_offset orelse if (changed) 0 else panel.apps_requested_offset;
+            panel.apps_query = query;
+            panel.apps_requested_offset = offset;
+            panel.apps_window = catalogue.window(&panel.apps_ranking.?, offset, Applications.SearchResults.capacity);
+            return true;
+        }
         return false;
     }
 
@@ -1425,27 +1453,46 @@ fn turnBanner(self: *Self, now: u64) !void {
     }
 }
 
-/// Whether a mounted view has asked for the catalogue.
-pub fn wantsApps(self: *const Self) bool {
-    if (self.popup) |*live| if (live.panel.view.apps) return true;
-    if (self.overlay) |*live| if (live.panel.view.apps) return true;
-    for (&self.panels) |*slot| if (slot.*) |*panel| {
-        if (panel.view.apps) return true;
+/// Consume fresh demand from all mapped views, not a process-lifetime latch.
+pub fn takeAppsRequest(self: *Self) bool {
+    var requested = false;
+    if (self.popup) |*live| if (live.active().takeAppsRequest()) {
+        requested = true;
     };
-    return false;
+    if (self.overlay) |*live| if (live.panel.takeAppsRequest()) {
+        requested = true;
+    };
+    if (self.banner) |panel| if (panel.takeAppsRequest()) {
+        requested = true;
+    };
+    for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.takeAppsRequest()) requested = true;
+    };
+    return requested;
 }
 
-/// Publish stable borrowed catalogue rows and refresh its consumers.
+/// Rebind every borrowed catalogue before the resident releases its predecessor.
 pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []const Shell.App) void {
+    if (self.catalogue == catalogue) return;
     self.catalogue = catalogue;
     self.apps = apps;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
-        panel.apps = apps;
-        panel.catalogue = catalogue;
+        panel.replaceApps(catalogue, apps);
         if (panel.view.apps) panel.refresh(self.vm);
     };
-    if (self.popup) |*live| if (live.active().view.apps) self.refreshPopup();
-    if (self.overlay) |*live| if (live.panel.view.apps) self.refreshTransient(&live.panel);
+    if (self.popup) |*live| {
+        live.panel.replaceApps(catalogue, apps);
+        for (live.children[0..live.depth]) |child| child.replaceApps(catalogue, apps);
+        if (live.active().view.apps) self.refreshPopup();
+    }
+    if (self.overlay) |*live| {
+        live.panel.replaceApps(catalogue, apps);
+        if (live.panel.view.apps) self.refreshTransient(&live.panel);
+    }
+    if (self.banner) |panel| {
+        panel.replaceApps(catalogue, apps);
+        if (panel.view.apps) panel.refresh(self.vm);
+    }
 }
 
 /// Republish only views that requested a catalogue icon after a worker result.
@@ -3294,6 +3341,107 @@ fn paint(panel: *Panel, frame: Window.Frame) !void {
         .popup_gutter = panel.popup_gutter,
         .pointer = panel.pointer,
     }, frame);
+}
+
+test "reopened app views refresh installed and removed applications despite persistent icon demand" {
+    const t = std.testing;
+    const io = t.io;
+    var fixture = t.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDirPath(io, "applications");
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try fixture.dir.realPath(io, &path_buffer)];
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("XDG_DATA_DIRS", "");
+    try env.put("PATH", root);
+
+    const entry = "[Desktop Entry]\nType=Application\nExec=example\n";
+    try fixture.dir.writeFile(io, .{ .sub_path = "applications/old.desktop", .data = entry ++ "Name=Old Team\nIcon=old\n" });
+
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const layer = try t.allocator.create(Self);
+    defer t.allocator.destroy(layer);
+    layer.* = .{
+        .allocator = t.allocator,
+        .plan = null,
+        .surfaces = &.{},
+        .environment = &env,
+        .vm = &vm,
+        .domain = wattle.Domain.init(1),
+        .renderer = undefined,
+        .banner_spec = null,
+        .startup_deadline = null,
+    };
+
+    const panel: Panel = .{
+        .allocator = t.allocator,
+        .config = undefined,
+        .surface = undefined,
+        .presentation = undefined,
+        .output_len = 0,
+    };
+    layer.panels[0] = panel;
+    const bar = &layer.panels[0].?;
+    bar.view.apps = true;
+    try t.expect(layer.takeAppsRequest());
+    try t.expect(!layer.takeAppsRequest()); // A persistent icon view stays sampled.
+
+    var first = try Applications.discover(t.allocator, io, &env);
+    var first_live = true;
+    defer if (first_live) first.list.deinit();
+    const first_rows = try first.search("", Applications.SearchResults.capacity);
+    layer.setApps(&first, first_rows.slice());
+    try t.expectEqualStrings("old", bar.catalogue.?.iconName("old.desktop").?);
+
+    layer.overlay = .{ .name = undefined, .panel = panel, .ready_by = 0 };
+    var picker = &layer.overlay.?.panel;
+    picker.view.apps = true;
+    try t.expect(layer.takeAppsRequest()); // New view may request despite bar.
+    try t.expect(!layer.takeAppsRequest());
+    picker.replaceApps(&first, first_rows.slice());
+    var query: Shell.AppQuery = .{ .len = 4 };
+    @memcpy(query.bytes[0..4], "Team");
+    try t.expect(try picker.updateAppWindow(&first, query, null));
+    try t.expectEqualStrings("old.desktop", picker.apps_window.?.slice()[0].id);
+    try t.expect(!try picker.updateAppWindow(&first, query, null));
+    try t.expect(!layer.takeAppsRequest()); // Searching does not discover.
+
+    try fixture.dir.deleteFile(io, "applications/old.desktop");
+    try fixture.dir.writeFile(io, .{ .sub_path = "applications/teams.desktop", .data = entry ++ "Name=Teams for Linux\nIcon=new\n" });
+    layer.overlay = null;
+    try t.expect(!layer.takeAppsRequest());
+    layer.overlay = .{ .name = undefined, .panel = panel, .ready_by = 0 };
+    picker = &layer.overlay.?.panel;
+    picker.view.apps = true;
+    try t.expect(layer.takeAppsRequest());
+    picker.replaceApps(&first, first_rows.slice());
+    try t.expect(try picker.updateAppWindow(&first, query, null));
+
+    var second = try Applications.discover(t.allocator, io, &env);
+    defer second.list.deinit();
+    const second_rows = try second.search("", Applications.SearchResults.capacity);
+    layer.setApps(&second, second_rows.slice());
+    try t.expect(picker.apps_ranking == null and picker.apps_window == null);
+    first.list.deinit();
+    first_live = false;
+    try t.expect(try picker.updateAppWindow(&second, query, null)); // Same query; new ranking.
+    try t.expectEqualStrings("teams.desktop", picker.apps_window.?.slice()[0].id);
+    try t.expectEqualStrings("Teams for Linux", picker.apps_window.?.slice()[0].name);
+    try t.expectEqualStrings("new", bar.catalogue.?.iconName("teams.desktop").?);
+    try t.expect(bar.catalogue.?.iconName("old.desktop") == null);
+    try t.expect(!layer.takeAppsRequest());
+
+    // A persistent view that stops demanding apps can ask again.
+    picker.view.apps = false;
+    try t.expect(!layer.takeAppsRequest());
+    picker.view.apps = true;
+    try t.expect(layer.takeAppsRequest());
+    try t.expect(!layer.takeAppsRequest());
 }
 
 test "a target removed before keyboard leave acknowledgement cannot be dispatched" {
