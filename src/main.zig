@@ -8,6 +8,7 @@ const tray_watcher = @import("tray/watcher.zig");
 const desktop_files = @import("apps/desktop_files.zig");
 const launch = @import("apps/launch.zig");
 const notification = @import("notifications/history.zig");
+const notification_audio = @import("notifications/sound.zig");
 const wallpaper = @import("wallpaper/service.zig");
 const resident = @import("resident.zig");
 
@@ -21,6 +22,7 @@ const launch_endpoint = "--launch-plan";
 /// Whether a token at argv[0] is reserved for an out-of-grammar entrypoint.
 fn privateEntrypoint(word: []const u8) bool {
     return std.mem.eql(u8, word, launch_endpoint) or
+        std.mem.eql(u8, word, notification_audio.endpoint) or
         std.mem.eql(u8, word, shared.introspection.endpoint) or
         std.mem.eql(u8, word, shared.shell.endpoint);
 }
@@ -182,6 +184,10 @@ pub fn main(init: std.process.Init) !u8 {
     const argv = arguments[0..argument_count];
     if (argument_count > 0 and std.mem.eql(u8, argv[0], launch_endpoint)) {
         try launch.runPlan(init, argv[1..]);
+        return 0;
+    }
+    if (argv.len != 0 and std.mem.eql(u8, argv[0], notification_audio.endpoint)) {
+        try notification_audio.runWorker(init.io, argv[1..]);
         return 0;
     }
     if (argv.len == 0) {

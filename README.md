@@ -219,6 +219,10 @@ Enable the notification service with `notifications = true` and supply an option
 The banner is independent of the taskbar. The profile owns layout, placement,
 and styling; the resident shows the newest notification, expires it, and
 validates dismiss clicks against the exact notification that was painted.
+Notification audio follows the same newest-presentation policy. A private
+same-binary child owns libcanberra playback; the resident never waits for
+an audio-driver handshake or decoder, and retires superseded or expired
+audio independently of banner and D-Bus processing.
 A banner does not take keyboard focus or reserve desktop space. The example
 uses a supplied theme icon (for example, `notify-send -i teams-for-linux …`) or
 the installed icon for an exact `desktop-entry` hint. The worker loads PNGs and

@@ -223,7 +223,7 @@ pub const Service = struct {
 
     /// Retires audio, pending, bus and history resources; caller flushes first.
     pub fn deinit(self: *Service) void {
-        self.audio.stop(self.owner.io);
+        self.audio.deinit();
         self.lifetime = .{};
         self.clearPresentation();
         self.pending.clear();
@@ -241,7 +241,7 @@ pub const Service = struct {
     }
 
     fn disconnect(self: *Service) !void {
-        self.audio.stop(self.owner.io);
+        self.audio.stop();
         self.dbus_owner.close();
         // Keep the writer lease through final durability even if the bus name
         // has disappeared. A successor cannot overwrite this transaction.
@@ -307,6 +307,7 @@ pub const Service = struct {
 
     /// Advance connection recovery and intake without waiting for traffic.
     pub fn tick(self: *Service, now: u64) !bool {
+        defer self.audio.advance(self.owner.io, now) catch |err| std.log.warn("notification sound unavailable: {t}", .{err});
         if (self.dbus_owner.connection == null) {
             if (now < self.retry_at) return false;
             self.connect() catch |err| {
@@ -325,8 +326,14 @@ pub const Service = struct {
 
     /// Next monotonic connection retry or active notification expiry deadline.
     pub fn wake(self: *const Service) ?u64 {
-        if (self.dbus_owner.connection == null) return self.retry_at;
-        return if (self.lifetime.key != null) self.lifetime.deadline else null;
+        const deadline = if (self.dbus_owner.connection == null) self.retry_at else if (self.lifetime.key != null) self.lifetime.deadline else null;
+        if (self.audio.wake()) |audio_at| return if (deadline) |at| @min(at, audio_at) else audio_at;
+        return deadline;
+    }
+
+    /// Exact audio child exit descriptor, or -1 while no child is active.
+    pub fn audioFd(self: *const Service) std.posix.fd_t {
+        return self.audio.fd();
     }
 
     fn advance(self: *Service) !bool {
@@ -340,12 +347,12 @@ pub const Service = struct {
                     self.clearPresentation();
                     self.presentation = presentation;
                     self.lifetime.show(.{ .id = presentation.id, .generation = presentation.generation }, nowMilliseconds(self.owner.io), presentation.timeout_ms);
-                    self.audio.play(self.owner.io, presentation.sound) catch |err| {
+                    self.audio.play(presentation.sound) catch |err| {
                         std.log.warn("notification sound unavailable: {s}", .{@errorName(err)});
                     };
                 },
                 .hidden => |key| if (self.lifetime.hide(key)) {
-                    self.audio.stop(self.owner.io);
+                    self.audio.stop();
                     self.clearPresentation();
                 },
             }
@@ -375,7 +382,7 @@ pub const Service = struct {
 
     fn complete(self: *Service, closed: Closed) !void {
         if (!self.owner.close(closed.key)) return;
-        self.audio.stop(self.owner.io);
+        self.audio.stop();
         self.lifetime = .{};
         self.clearPresentation();
         try self.dbus_owner.signalClosed(closed.key.id, closed.reason);
@@ -586,6 +593,7 @@ fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
         var fds = [_]std.posix.pollfd{
             .{ .fd = stop_fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = try service.fd(), .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = service.audioFd(), .events = std.posix.POLL.IN, .revents = 0 },
         };
         const ready = try std.posix.poll(&fds, timeout);
         if (fds[0].revents != 0) {
@@ -593,7 +601,7 @@ fn serve(service: *Service, stop_fd: std.posix.fd_t) !void {
             return;
         }
         const signaled = try service.expire(nowMilliseconds(service.owner.io));
-        if (bus_ready or signaled or ready == 0 or fds[1].revents != 0) {
+        if (bus_ready or signaled or ready == 0 or fds[1].revents != 0 or fds[2].revents != 0) {
             bus_ready = try service.tick(nowMilliseconds(service.owner.io));
         }
     }

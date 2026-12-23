@@ -34,6 +34,7 @@ const PollSet = std.enums.EnumArray(enum {
     listener,
     client,
     notifications,
+    notification_audio,
     portal_bus,
     portal_child,
     cast_bus,
@@ -946,6 +947,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .listener = pollFd(control.listener),
             .client = pollFd(control.client),
             .notifications = pollFd(if (notifications) |*service| try service.fd() else -1),
+            .notification_audio = pollFd(if (notifications) |*service| service.audioFd() else -1),
             .portal_bus = portal_bus,
             .cast_bus = cast_bus,
             .cast_pipewire = cast_pipewire,
@@ -972,7 +974,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             return;
         }
         control_ready = fds.get(.listener).revents != 0 or fds.get(.client).revents != 0;
-        notification_ready = notification_ready or fds.get(.notifications).revents != 0;
+        notification_ready = notification_ready or fds.get(.notifications).revents != 0 or fds.get(.notification_audio).revents != 0;
         if (portal) |*service| {
             service.bus_ready = service.bus_ready or fds.get(.portal_bus).revents != 0;
             service.child_ready = service.child_ready or fds.get(.portal_child).revents != 0;
