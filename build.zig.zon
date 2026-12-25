@@ -7,7 +7,7 @@
         .snowman_client = .{ .url = "https://github.com/LaurenceGuws/artifacts/releases/download/snowman-client-v0.1.2/snowman-client-0.1.2.tar.gz", .hash = "snowman_client-0.1.2-8VrPisdcAQCxxgDpARZFRWek1l5xw3QEIZxROifQsqUq" },
         .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#17621965618a46960dad59f0603ec1b4b634f5de", .hash = "lua_mod-0.1.0-dev-Y3AD4bmmAAAtXKDdydBwjbHtdxLuRIYZePytHmcOOIP5" },
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
-        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#20b17b44275b1df4d5bf0d4732fa55467c4b5c8a", .hash = "wattle-0.1.0-LJ0dhP6ItwG3KH8JE9zH97bGl90L1z9mVqinuQL_afx8" },
+        .wattle = .{ .url = "git+https://github.com/LaurenceGuws/wattle.git#f18223c052545b10984e3a997c709c02a3ae045e", .hash = "wattle-0.1.0-LJ0dhF7HuAGFL3vmrqk3rdFW5k6g8gtl4xH6wGiCLV_r" },
     },
     .paths = .{
         ".zigversion",

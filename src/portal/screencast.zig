@@ -81,8 +81,8 @@ const Client = struct {
     }
 };
 
-/// The public ScreenCast portal's pixel cursor modes; no metadata stream.
-pub const CursorMode = enum(u32) { hidden = 1, embedded = 2 };
+/// ScreenCast cursor modes. Recording explicitly requests hidden or embedded.
+pub const CursorMode = enum(u32) { hidden = 1, embedded = 2, metadata = 4 };
 
 const Method = enum {
     CreateSession,

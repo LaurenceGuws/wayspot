@@ -3,7 +3,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const native = @import("wattle_window");
-const pw = @import("pipewire_source");
+const Capture = @import("portal/cast_stream.zig").Capture;
 const cast = @import("portal/cast_session.zig");
 const wire = @import("portal/cast_bus.zig");
 const Display = native.Window.Display;
@@ -15,12 +15,9 @@ const App = struct {
     incarnation: [32]u8,
     announced: ?u64 = null,
     grant: ?cast.Grant = null,
-    source: pw = undefined,
-    source_open: bool = false,
+    capture: Capture = .{},
     capture_barrier: ?struct { ticket: u64, sync: u64 } = null,
-    next_frame_ns: u64 = 0,
     worker_deadline: u64 = 0,
-    last_pts: ?u64 = null,
     done: bool = false,
 
     fn output(self: *const App) ?cast.Output {
@@ -43,11 +40,8 @@ const App = struct {
     }
 
     fn retire(self: *App) !void {
-        if (self.source_open) self.source.close();
-        self.source_open = false;
-        if (self.grant != null) try self.display.endCapture();
+        try self.capture.close(self.display);
         self.grant = null;
-        self.last_pts = null;
         self.capture_barrier = null;
         if (self.bus.retire) |ticket| {
             if (!self.bus.session.retired(ticket)) return error.InvalidScreenCastRetirement;
@@ -57,7 +51,10 @@ const App = struct {
 
     fn gate(self: *App, io: std.Io, now: u64) !void {
         var input: [96]u8 = undefined;
-        const n = try std.Io.File.stdin().readStreaming(io, &.{&input});
+        const n = std.Io.File.stdin().readStreaming(io, &.{&input}) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            else => return err,
+        };
         if (n == 0) {
             self.done = true;
             return;
@@ -102,41 +99,22 @@ const App = struct {
                 };
                 self.grant = grant;
                 self.worker_deadline = now + 4000;
-                try self.display.beginCapture(@fromBackingInt(grant.output.target.occurrence), grant.cursor == .embedded);
+                try self.capture.begin(self.display, grant);
             }
         }
         const grant = self.grant orelse return;
-        if (!self.bus.session.stillCurrent(self.output()) or self.display.captureStatus() == .stopped or
-            (!self.source_open and now >= self.worker_deadline))
+        if (!self.bus.session.stillCurrent(self.output()) or
+            (!self.capture.opened and now >= self.worker_deadline))
         {
             try self.bus.stop(2);
             try self.retire();
             return;
         }
-
-        if (self.display.capturedPixels()) |frame| if (self.last_pts != frame.presentation_ns) {
-            const wanted = grant.output.target.pixels;
-            if (frame.transform != .normal or frame.extent.width != wanted.width or frame.extent.height != wanted.height)
-                return error.CaptureExtentChanged;
-            if (!self.source_open) {
-                try self.source.open(init.gpa, "wayspot-private-screen-cast", .{ .width = frame.extent.width, .height = frame.extent.height });
-                self.source_open = true;
-            }
-            try self.source.offer(frame.bytes, frame.stride, frame.presentation_ns);
-            self.last_pts = frame.presentation_ns;
-        };
-        if (self.display.captureStatus() == .ready and (!self.source_open or ns >= self.next_frame_ns)) {
-            try self.display.requestCapture();
-            self.next_frame_ns = ns + std.time.ns_per_s / 30;
-        }
-        if (self.source_open) {
-            try self.source.advance(0);
-            if (self.bus.pending != null) {
-                if (self.source.node()) |node| if (self.source.serial()) |serial| {
-                    if (!try self.bus.complete(grant.ticket, grant.output, .{ .node = node, .serial = serial }, now)) return error.CapturePublicationRefused;
-                };
-            }
-            try self.source.tick();
+        try self.capture.advance(init.gpa, self.display, grant, now, "wayspot-private-screen-cast");
+        if (self.capture.opened and self.bus.pending != null) {
+            if (self.capture.source.node()) |node| if (self.capture.source.serial()) |serial| {
+                if (!try self.bus.complete(grant.ticket, grant.output, .{ .node = node, .serial = serial }, now)) return error.CapturePublicationRefused;
+            };
         }
     }
 
@@ -164,6 +142,7 @@ const App = struct {
             try self.display.cancel(interest);
         }
         if (fds[1].revents != 0) {
+            try self.bus.setMetadataAvailable(self.display.cursorCaptureAvailable());
             const more = try self.bus.advance((try native.wait.nowNs()) / std.time.ns_per_ms);
             if (more) return true;
         }
@@ -194,6 +173,7 @@ pub fn main(init: std.process.Init) !void {
         .max_buffer_bytes = 40 * 1024 * 1024,
         .mapped_bytes = 40 * 1024 * 1024,
         .output_capture = true,
+        .seat_name = "seat0",
     });
     defer display.destroy() catch |err| std.log.err("private portal display: {t}", .{err});
     var bus = try wire.Service.open();
@@ -205,6 +185,7 @@ pub fn main(init: std.process.Init) !void {
         // flush that Close reply on the next turn.
         if (bus.retire != null) try app.retire();
         const ns = try native.wait.nowNs();
+        try bus.setMetadataAvailable(display.cursorCaptureAvailable());
         const more = try bus.advance(ns / std.time.ns_per_ms);
         if (bus.retire != null) try app.retire();
         if (more) continue;

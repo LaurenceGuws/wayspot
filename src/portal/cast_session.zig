@@ -11,6 +11,17 @@ const View = Consent.View;
 /// ScreenCast source-type bit, not the screenshot target enum.
 pub const monitor: u32 = 1;
 
+/// The exact mode is not a capability bitmask. Metadata is admitted only
+/// when the currently selected display has an actual cursor source.
+pub fn cursorMode(value: u32, metadata_available: bool) ?Cursor {
+    return switch (value) {
+        1 => .hidden,
+        2 => .embedded,
+        4 => if (metadata_available) .metadata else null,
+        else => null,
+    };
+}
+
 /// An output occurrence and configuration in the compositor that offered it.
 pub const Output = struct {
     target: Target,
@@ -55,14 +66,10 @@ pub const Session = struct {
 
     /// Configure only protocol options. Allow one monitor when multiple choices
     /// were offered, reject window-only requests and never restore old consent.
-    pub fn configure(self: *Session, source_types: u32, cursor_mode: u32) !void {
+    pub fn configure(self: *Session, source_types: u32, cursor_mode: u32, metadata_available: bool) !void {
         if (self.phase != .created) return error.ScreenCastOrder;
         if (source_types & monitor == 0) return error.ScreenCastMonitorRequired;
-        const cursor: Cursor = switch (cursor_mode) {
-            @backingInt(Cursor.hidden) => .hidden,
-            @backingInt(Cursor.embedded) => .embedded,
-            else => return error.ScreenCastCursorUnsupported,
-        };
+        const cursor = cursorMode(cursor_mode, metadata_available) orelse return error.ScreenCastCursorUnsupported;
         self.phase = .{ .configured = cursor };
     }
 
@@ -183,9 +190,9 @@ test "misordered requests and window-only or unsupported cursor choices cannot o
     try t.expectError(error.ScreenCastOrder, session.begin("", 0));
     try t.expect(session.create());
     try t.expect(!session.create());
-    try t.expectError(error.ScreenCastMonitorRequired, session.configure(2, 2));
-    try t.expectError(error.ScreenCastCursorUnsupported, session.configure(monitor, 4));
-    try session.configure(monitor | 2, 2);
+    try t.expectError(error.ScreenCastMonitorRequired, session.configure(2, 2, false));
+    try t.expectError(error.ScreenCastCursorUnsupported, session.configure(monitor, 4, false));
+    try session.configure(monitor | 2, 2, false);
     try t.expect(session.view() == null);
     const ticket = try session.begin("org.example.Browser", 1);
     try t.expectEqualStrings("org.example.Browser", session.view().?.appId());
@@ -212,11 +219,11 @@ test "Close invalidates pending selection, late frames and stale retirement" {
     const t = std.testing;
     var session: Session = .{};
     try t.expect(session.create());
-    try session.configure(monitor, 1);
+    try session.configure(monitor, 1, false);
     const cancelled = try session.begin("", 1);
     try t.expect(session.close() == null);
     try t.expect(session.create());
-    try session.configure(monitor, 1);
+    try session.configure(monitor, 1, false);
     const active = try session.begin("", 2);
     try t.expect(active != cancelled);
     try t.expect(!session.approve(cancelled, output, 3));
@@ -235,7 +242,7 @@ test "deadline, replacement, compositor restart, and altered scale cannot retarg
     const t = std.testing;
     var session: Session = .{};
     try t.expect(session.create());
-    try session.configure(monitor, 2);
+    try session.configure(monitor, 2, false);
     const ticket = try session.begin("", 1);
     try t.expect(session.approve(ticket, output, 2));
     const deadline = 1 + Consent.timeout_ms;
@@ -255,4 +262,23 @@ test "deadline, replacement, compositor restart, and altered scale cannot retarg
     try t.expect(!session.stillCurrent(null));
     try t.expectEqual(ticket, session.close().?);
     try t.expect(session.retired(ticket));
+}
+
+test "metadata is one exact available cursor mode, never an implicit default or combination" {
+    var session: Session = .{};
+    try std.testing.expect(session.create());
+    try std.testing.expectError(error.ScreenCastCursorUnsupported, session.configure(monitor, 4, false));
+    try std.testing.expectError(error.ScreenCastCursorUnsupported, session.configure(monitor, 5, true));
+    try std.testing.expectError(error.ScreenCastCursorUnsupported, session.configure(monitor, 3, true));
+    try session.configure(monitor, 4, true);
+    const ticket = try session.begin("", 1);
+    try std.testing.expect(session.approve(ticket, output, 2));
+    const grant = session.afterPromptGone(ticket, output, 3).?;
+    try std.testing.expectEqual(Cursor.metadata, grant.cursor);
+    try std.testing.expect(session.publish(ticket, output, node, 4));
+    try std.testing.expect(session.stillCurrent(output));
+    try std.testing.expect(!session.stillCurrent(null)); // Lock/disconnected output.
+    try std.testing.expectEqual(ticket, session.close().?);
+    try std.testing.expect(!session.publish(ticket, output, node, 5));
+    try std.testing.expect(session.retired(ticket));
 }

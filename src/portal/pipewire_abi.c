@@ -44,16 +44,16 @@ int wayspot_pw_connect(struct pw_stream *stream, uint32_t width, uint32_t height
 }
 
 int wayspot_pw_buffers(struct pw_stream *stream, const struct spa_pod *format,
-                      uint32_t width, uint32_t height, uint32_t stride, uint32_t bytes)
+                      uint32_t width, uint32_t height, uint32_t stride, uint32_t bytes, bool cursor)
 {
-    uint64_t storage[64];
+    uint64_t storage[96];
     struct spa_video_info_raw shape = {0};
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
     if (spa_format_video_raw_parse(format, &shape) < 0 ||
         shape.format != SPA_VIDEO_FORMAT_BGRx || shape.size.width != width || shape.size.height != height ||
         shape.framerate.num != 30 || shape.framerate.denom != 1)
         return -EINVAL;
-    const struct spa_pod *params[] = {
+    const struct spa_pod *params[3] = {
         spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
             SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(3, 2, 4),
             SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
@@ -66,10 +66,22 @@ int wayspot_pw_buffers(struct pw_stream *stream, const struct spa_pod *format,
     };
     if (params[0] == NULL || params[1] == NULL)
         return -ENOMEM;
-    return pw_stream_update_params(stream, params, 2);
+    if (cursor) {
+        const int32_t base = sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap);
+        params[2] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
+            SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(base + 256 * 256 * 4, base + 4, base + 1024 * 1024 * 4));
+        if (params[2] == NULL) return -ENOMEM;
+    }
+    return pw_stream_update_params(stream, params, cursor ? 3 : 2);
 }
 
 struct spa_meta_header *wayspot_pw_header(struct spa_buffer *buffer)
 {
     return spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(struct spa_meta_header));
+}
+
+struct spa_meta *wayspot_pw_cursor(struct spa_buffer *buffer)
+{
+    return spa_buffer_find_meta(buffer, SPA_META_Cursor);
 }

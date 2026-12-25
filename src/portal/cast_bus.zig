@@ -46,6 +46,7 @@ pub const Service = struct {
     pending_path: ?[:0]const u8 = null,
     session: cast.Session = .{},
     retire: ?u64 = null,
+    metadata_available: bool = false,
 
     /// Acquire the backend without queueing behind an existing owner.
     pub fn open() !Service {
@@ -91,6 +92,31 @@ pub const Service = struct {
     /// Include output interest only while the connection has a queued reply.
     pub fn outputPending(self: *const Service) bool {
         return dbus.dbus_connection_has_messages_to_send(self.connection) != 0;
+    }
+
+    /// Advertise metadata only for an actually available cursor capture
+    /// capability. The public portal's property proxy sees capability changes.
+    pub fn setMetadataAvailable(self: *Service, available: bool) !void {
+        if (self.metadata_available == available) return;
+        self.metadata_available = available;
+        const signal = dbus.dbus_message_new_signal(desktop, properties_iface, "PropertiesChanged") orelse return error.OutOfMemory;
+        defer dbus.dbus_message_unref(signal);
+        var args = writer(signal);
+        try codec.appendString(&args, iface);
+        var changed = try codec.open(&args, dbus.DBUS_TYPE_ARRAY, "{sv}");
+        try appendPropertyU32(&changed, "AvailableCursorModes", self.cursorModes());
+        try codec.end(&args, &changed);
+        var invalidated = try codec.open(&args, dbus.DBUS_TYPE_ARRAY, "s");
+        try codec.end(&args, &invalidated);
+        try self.send(signal);
+    }
+
+    fn cursorModes(self: *const Service) u32 {
+        return 3 | if (self.metadata_available) @as(u32, 4) else 0;
+    }
+
+    fn property(self: *const Service, key: []const u8, value: u32) u32 {
+        return if (std.mem.eql(u8, key, "AvailableCursorModes")) self.cursorModes() else value;
     }
 
     /// Read and dispatch a bounded turn; the reactor prioritizes queued Close.
@@ -240,15 +266,15 @@ pub const Service = struct {
             dbus.dbus_message_iter_recurse(&iter, &fields);
             const choices = options(&fields) catch return self.fail(m, dbus.DBUS_ERROR_INVALID_ARGS);
             if (offered_session.selection != null or choices.types & cast.monitor == 0 or
-                (choices.cursor_mode != 1 and choices.cursor_mode != 2)) return self.response(m, 2, null);
+                cast.cursorMode(choices.cursor_mode, self.metadata_available) == null) return self.response(m, 2, null);
             offered_session.selection = choices;
             offered_session.expires = now +| 60_000;
             return self.response(m, 0, null);
         }
         const selection = offered_session.selection orelse return self.response(m, 2, null);
-        if (self.pending != null or !self.session.create()) return self.response(m, 2, null);
+        if (cast.cursorMode(selection.cursor_mode, self.metadata_available) == null or self.pending != null or !self.session.create()) return self.response(m, 2, null);
         errdefer self.abandon();
-        try self.session.configure(selection.types, selection.cursor_mode);
+        try self.session.configure(selection.types, selection.cursor_mode, self.metadata_available);
         const ticket = try self.session.begin(app, now);
         std.debug.assert(ticket != 0);
         self.active = offered_session.*;
@@ -267,7 +293,7 @@ pub const Service = struct {
         var out = writer(reply);
         if (all) {
             var dict = try codec.open(&out, dbus.DBUS_TYPE_ARRAY, "{sv}");
-            for (properties) |p| try appendPropertyU32(&dict, p.key, p.value);
+            for (properties) |p| try appendPropertyU32(&dict, p.key, self.property(p.key, p.value));
             try codec.end(&out, &dict);
         } else {
             try next(&args);
@@ -275,7 +301,7 @@ pub const Service = struct {
             for (properties) |p| {
                 if (!std.mem.eql(u8, key, p.key)) continue;
                 var variant = try codec.open(&out, dbus.DBUS_TYPE_VARIANT, "u");
-                try append(&variant, dbus.DBUS_TYPE_UINT32, u32, p.value);
+                try append(&variant, dbus.DBUS_TYPE_UINT32, u32, self.property(p.key, p.value));
                 try codec.end(&out, &variant);
                 break;
             } else return self.fail(m, dbus.DBUS_ERROR_UNKNOWN_PROPERTY);

@@ -547,6 +547,13 @@ can enable the service with `screencast = true` alongside
 `portal = "screenshot"` and route ScreenCast to the selected portal descriptor.
 The shared picker asks for separate consent for each share. This path offers
 one monitor, without audio, and does not restore old approvals.
+Absent cursor mode means hidden; embedded mode paints the cursor into the
+video. Metadata mode is offered only when the selected Wayland pointer and
+its capture protocol are available. It sends a clean raster and the actual
+physical cursor position, hotspot and premultiplied bitmap in negotiated
+PipeWire cursor metadata, including a full bitmap in each visible buffer.
+A consumer that cannot negotiate sufficient metadata is refused rather than
+receiving a silently embedded cursor.
 
 Canary1's **Sharing · Stop** control appears for a published portal stream,
 independently of the recorder tile. `require("wayspot.screencast")` lets a

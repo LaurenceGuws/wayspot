@@ -1,7 +1,7 @@
 //! Resident monitor sharing: one authored consent surface, one compositor
 //! capture lifetime, one PipeWire node. Transport and policy remain separate.
 const std = @import("std");
-const Source = @import("pipewire_source");
+const Capture = @import("cast_stream.zig").Capture;
 const Bus = @import("cast_bus.zig").Service;
 const Cast = @import("cast_session.zig");
 const Layer = @import("../shell/layers.zig");
@@ -11,16 +11,13 @@ const Name = @import("../surface_name.zig");
 pub const Service = struct {
     bus: Bus,
     name: Name,
-    source: Source = undefined,
-    source_open: bool = false,
+    capture: Capture = .{},
     bus_ready: bool = true,
     prompt: ?u64 = null,
     panel: ?*Layer = null,
     fence: ?struct { ticket: u64, sync: ?u64 = null } = null,
     grant: ?Cast.Grant = null,
-    next_frame: u64 = 0,
     startup_deadline: u64 = 0,
-    last_pts: ?u64 = null,
 
     /// Use a distinct implementation route so Screenshot keeps its owner.
     pub fn open(name: Name) !Service {
@@ -42,7 +39,7 @@ pub const Service = struct {
 
     /// A live producer owns the main-loop fd; inactive sessions poll nothing.
     pub fn pipewireFd(self: *const Service) i32 {
-        return if (self.source_open) self.source.fd() else -1;
+        return if (self.capture.opened) self.capture.source.fd() else -1;
     }
 
     /// Earliest active deadline, or an immediate ordered pending turn.
@@ -50,7 +47,7 @@ pub const Service = struct {
         if (self.bus_ready or self.bus.retire != null) return 0;
         if (self.fence != null or (self.grant != null and self.bus.pending != null)) return self.startup_deadline -| now;
         if (self.prompt != null) return self.bus.session.consent.deadline -| now;
-        if (self.grant != null and self.next_frame > now) return self.next_frame - now;
+        if (self.grant != null and self.capture.next_frame > now) return self.capture.next_frame - now;
         return null;
     }
 
@@ -59,6 +56,13 @@ pub const Service = struct {
     /// on the capture session before it permits lock content to be presented.
     pub fn advance(self: *Service, init: std.process.Init, panel: ?*Layer, now: u64) !void {
         defer if (panel) |active| active.setScreenCast(self.bus.session.liveTicket());
+        // Snowman's output cursor source is its physical seat0 owner. The
+        // optional named UI seat is useful for private panels, but is not a
+        // second cursor source. Never advertise a substituted pointer.
+        try self.bus.setMetadataAvailable(if (panel) |active|
+            std.mem.eql(u8, active.environment.get("WAYSPOT_UI_SEAT") orelse "seat0", "seat0") and active.display.cursorCaptureAvailable()
+        else
+            false);
         if (self.bus.retire != null) try self.retire(panel);
         if (self.bus_ready) self.bus_ready = try self.bus.advance(now);
         if (self.bus.retire != null) try self.retire(panel);
@@ -119,38 +123,18 @@ pub const Service = struct {
             const grant = self.bus.session.afterPromptGone(fence.ticket, current, now) orelse return self.abort(panel, 2);
             self.fence = null;
             self.grant = grant;
-            active.display.beginCapture(@fromBackingInt(grant.output.target.occurrence), grant.cursor == .embedded) catch |err| return self.refuse(panel, err);
+            self.capture.begin(active.display, grant) catch |err| return self.refuse(panel, err);
         }
         const grant = self.grant orelse return;
         const current = active.castTarget(grant.output.target.output);
-        const status = active.display.captureStatus();
         if (!self.bus.session.stillCurrent(current)) return self.refuse(panel, error.ScreenCastOutputChanged);
-        if (status == .stopped or status == .idle) return self.refuse(panel, error.ScreenCastSourceStopped);
         if (self.bus.pending != null and now >= self.startup_deadline) return self.refuse(panel, error.ScreenCastStartTimedOut);
-        if (active.display.capturedPixels()) |pixels| if (self.last_pts != pixels.presentation_ns) {
-            const extent = grant.output.target.pixels;
-            if (pixels.transform != .normal or pixels.extent.width != extent.width or pixels.extent.height != extent.height)
-                return self.abort(panel, 2);
-            if (!self.source_open) {
-                self.source.open(init.gpa, "wayspot-monitor-share", .{ .width = extent.width, .height = extent.height }) catch |err| return self.refuse(panel, err);
-                self.source_open = true;
-            }
-            self.source.offerPacked(pixels.bytes, pixels.stride, pixels.presentation_ns, if (pixels.format == .bgr888) .rgb else .bgrx) catch |err| return self.refuse(panel, err);
-            self.last_pts = pixels.presentation_ns;
-        };
-        if (status == .ready and (!self.source_open or now >= self.next_frame)) {
-            active.display.requestCapture() catch |err| return self.refuse(panel, err);
-            self.next_frame = now +| 33;
-        }
-        if (self.source_open) {
-            self.source.advance(0) catch |err| return self.refuse(panel, err);
-            if (self.bus.pending != null) {
-                if (self.source.node()) |node| if (self.source.serial()) |serial| {
-                    if (!try self.bus.complete(grant.ticket, current.?, .{ .node = node, .serial = serial }, now))
-                        return self.abort(panel, 2);
-                };
-            }
-            self.source.tick() catch |err| return self.refuse(panel, err);
+        self.capture.advance(init.gpa, active.display, grant, now, "wayspot-monitor-share") catch |err| return self.refuse(panel, err);
+        if (self.capture.opened and self.bus.pending != null) {
+            if (self.capture.source.node()) |node| if (self.capture.source.serial()) |serial| {
+                if (!try self.bus.complete(grant.ticket, current.?, .{ .node = node, .serial = serial }, now))
+                    return self.abort(panel, 2);
+            };
         }
     }
 
@@ -170,18 +154,13 @@ pub const Service = struct {
     }
 
     fn retire(self: *Service, panel: ?*Layer) !void {
-        if (self.source_open) self.source.close();
-        self.source_open = false;
-        if (panel) |current| if (self.panel == current) {
-            current.closePortalPromptFor(.screencast);
-            if (self.grant != null) try current.display.endCapture();
-        };
+        const owned = if (panel) |current| if (self.panel == current) current else null else null;
+        if (owned) |current| current.closePortalPromptFor(.screencast);
+        try self.capture.close(if (owned) |current| current.display else null);
         self.panel = null;
         self.prompt = null;
         self.fence = null;
         self.grant = null;
-        self.last_pts = null;
-        self.next_frame = 0;
         if (self.bus.retire) |ticket| {
             if (!self.bus.session.retired(ticket)) return error.InvalidScreenCastRetirement;
             self.bus.retire = null;

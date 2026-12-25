@@ -71,7 +71,7 @@ pub fn build(b: *Build) void {
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     addChecks(b, test_step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = producer })).step);
-    if (cast_proof) addScreenCastProof(b, target, optimize, wallpaper_window, product, producer);
+    if (cast_proof) addScreenCastProof(b, target, optimize, wallpaper_window, wattle.module("wattle_window"), product, producer);
 }
 
 fn addPipeWire(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *Build.Module {
@@ -84,7 +84,7 @@ fn addPipeWire(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.Op
     return producer;
 }
 
-fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, window: *Build.Module, product: *Build.Module, producer: *Build.Module) void {
+fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, window: *Build.Module, input_window: *Build.Module, product: *Build.Module, producer: *Build.Module) void {
     const probe = rootModule(b, target, optimize, "src/portal/pipewire_proof.zig");
     probe.addImport("pipewire_source", producer);
     probe.addImport("wattle_window", window);
@@ -96,9 +96,19 @@ fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.bui
     });
     const proof_step = b.step("screencast-proof-build", "Install only the opt-in ScreenCast witnesses");
     proof_step.dependOn(&b.addInstallArtifact(artifact, .{}).step);
+    const consumer = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    consumer.addCSourceFile(.{ .file = b.path("src/portal/pipewire_consumer_proof.c"), .flags = &.{"-std=gnu11"} });
+    consumer.linkSystemLibrary("libpipewire-0.3", .{});
+    proof_step.dependOn(&b.addInstallArtifact(b.addExecutable(.{
+        .name = "wayspot-pipewire-consumer-proof",
+        .root_module = consumer,
+        .use_llvm = true,
+        .use_lld = false,
+    }), .{}).step);
     const portal = rootModule(b, target, optimize, "src/cast_portal_proof.zig");
     portal.addImport("pipewire_source", producer);
-    portal.addImport("wattle_window", window);
+    portal.addImport("wattle_window", input_window);
+    portal.addImport("wattle_panel_window", input_window);
     portal.addImport("wattle_render", product.import_table.get("wattle_render").?);
     portal.addImport("dbus_c", product.import_table.get("dbus_c").?);
     portal.linkSystemLibrary("dbus-1", .{});

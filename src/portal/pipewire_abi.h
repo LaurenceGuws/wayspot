@@ -10,5 +10,6 @@ int wayspot_pw_fd(struct pw_main_loop *loop);
 int wayspot_pw_iterate(struct pw_main_loop *loop, int timeout_ms);
 int wayspot_pw_connect(struct pw_stream *stream, uint32_t width, uint32_t height);
 int wayspot_pw_buffers(struct pw_stream *stream, const struct spa_pod *format,
-                      uint32_t width, uint32_t height, uint32_t stride, uint32_t bytes);
+                      uint32_t width, uint32_t height, uint32_t stride, uint32_t bytes, bool cursor);
 struct spa_meta_header *wayspot_pw_header(struct spa_buffer *buffer);
+struct spa_meta *wayspot_pw_cursor(struct spa_buffer *buffer);
