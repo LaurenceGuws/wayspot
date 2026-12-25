@@ -1850,6 +1850,47 @@ test "active notification and application reads copy data, not authority" {
     try t.expectEqualStrings("test.desktop", frame.nodes[1].action.?.app_launch.text());
 }
 
+test "authored notification banner renders title-only and full notices" {
+    const t = std.testing;
+    const io = t.io;
+    const History = @import("notifications/history.zig");
+    var files = t.tmpDir(.{});
+    defer files.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    try files.dir.writeFile(io, .{ .sub_path = "notification.lua", .data = @embedFile("notification-canary.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "theme.lua", .data = @embedFile("clipboard-theme.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "test.lua", .data = "return {notifications=true, notification_banner=require('notification')}" });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try files.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(arena.allocator(), &.{ root, "test.lua" });
+    const banner = (try readProfile(io, arena.allocator(), &vm, path)).notification_banner.?;
+    for ([_][]const u8{ "", "Body text" }) |body| {
+        var fixture = History.testRequest(0, "Title only");
+        fixture.body = body;
+        var notice = try History.Presentation.init(t.allocator, .{ .id = 4, .generation = 12 }, fixture);
+        defer notice.deinit(t.allocator);
+        const frame = try Shell.render(&vm, banner, .{ .width = 362, .height = 104, .notification_count = 1, .active_notification = &notice });
+        var title = false;
+        var text_body = false;
+        var dismiss = false;
+        for (frame.nodes[0..frame.count]) |node| {
+            const bytes = node.bytes[0..node.len];
+            title = title or std.mem.eql(u8, bytes, "Title only");
+            text_body = text_body or std.mem.eql(u8, bytes, "Body text");
+            if (node.action) |action| switch (action) {
+                .notification_dismiss => |generation| dismiss = generation == 12,
+                else => {},
+            };
+        }
+        try t.expect(title and dismiss);
+        try t.expectEqual(body.len != 0, text_body);
+    }
+}
+
 test "viewport fits, reveals, and scrolls rows without choosing a row" {
     const t = std.testing;
     var vm: Shell.Runtime = undefined;

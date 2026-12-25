@@ -51,6 +51,7 @@ pub fn build(b: *Build) void {
     tests.addAnonymousImport("tray-menu-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/tray_menu.lua") });
     tests.addAnonymousImport("clipboard-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/clipboard.lua") });
     tests.addAnonymousImport("consent-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/screenshot.lua") });
+    tests.addAnonymousImport("notification-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/notification.lua") });
     tests.addAnonymousImport("scroll-thumb.lua", .{ .root_source_file = b.path("examples/canary1/views/scroll_thumb.lua") });
     tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("examples/canary1/theme.lua") });
     const source_tests = b.addTest(.{ .root_module = tests });

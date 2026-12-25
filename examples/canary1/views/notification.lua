@@ -31,19 +31,22 @@ return layer.new(theme.floating_options {
             fill = palette.button, hover = palette.hover,
             action = notifications.dismiss(notice.generation),
         }
+        local children = {
+            layout.row { height = 27, gap = 8, children = header },
+            text.new {
+                height = 27, text_align = "left", color = palette.heading,
+                overflow = "ellipsis", text = notice.label ~= "" and notice.label or "Notification",
+            },
+        }
+        if notice.body_label ~= "" then
+            children[#children + 1] = text.new {
+                height = 25, text_align = "left", color = palette.subheading,
+                overflow = "ellipsis", text = notice.body_label,
+            }
+        end
         return theme.satin(layout.column {
             fill = palette.surface, padding = { top = 10, bottom = 10, left = 14, right = 12 },
-            children = {
-                layout.row { height = 27, gap = 8, children = header },
-                text.new {
-                    height = 27, text_align = "left", color = palette.heading,
-                    overflow = "ellipsis", text = notice.label ~= "" and notice.label or "Notification",
-                },
-                text.new {
-                    height = 25, text_align = "left", color = palette.subheading,
-                    overflow = "ellipsis", text = notice.body_label,
-                },
-            },
+            children = children,
         }, 10)
     end,
 })
