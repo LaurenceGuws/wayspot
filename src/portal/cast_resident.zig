@@ -21,7 +21,7 @@ pub const Service = struct {
 
     /// Use a distinct implementation route so Screenshot keeps its owner.
     pub fn open(name: Name) !Service {
-        return .{ .name = name, .bus = try Bus.openNamed("org.freedesktop.impl.portal.desktop.wayspot.screencast") };
+        return .{ .name = name, .bus = try Bus.openNamed(@import("cast_bus.zig").resident_backend) };
     }
 
     /// Stop publishing before retiring the route and its captured resources.

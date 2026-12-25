@@ -26,6 +26,7 @@ wayspot apps terminal           # Search installed applications
 wayspot org.gnome.Nautilus.desktop  # Launch an exact desktop ID, if installed
 wayspot resident                # Start the configured services in the foreground
 wayspot resident status         # Inspect the resident for this Wayland session
+wayspot portal wait-ready       # Wait for the actual Snowman portal backends
 wayspot screenshot              # Choose a window or screen through the desktop portal
 wayspot screenshot --preview    # Also show the completed PNG in the configured window
 wayspot screenshot --region     # Select a rectangle on one monitor, where enabled
@@ -54,6 +55,13 @@ in your home directory and logs the exact path after finalization.
 
 The startup log measures resident initialization through entry into its event
 loop. It does not wait for a bar or any other optional surface to draw.
+
+For a configured Snowman Screenshot/ScreenCast profile, the host portal frontend
+may use `wayspot portal wait-ready` as an optional `ExecStartPre`. It verifies
+both real D-Bus owners, their common process identity and actual property replies
+within four seconds; it never grants capture or starts another resident. Other
+desktops bypass the gate. Refusal is nonzero and logged, so an optional host
+unit can still start the unrelated desktop portals without claiming readiness.
 
 Create `${XDG_CONFIG_HOME:-$HOME/.config}/wayspot/resident.lua`:
 

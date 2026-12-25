@@ -11,7 +11,8 @@ pub const name = "org.freedesktop.impl.portal.desktop.wayspot";
 const frontend_name = "org.freedesktop.portal.Desktop";
 const desktop_path = "/org/freedesktop/portal/desktop";
 const request_base = desktop_path ++ "/request/";
-const screenshot_interface = "org.freedesktop.impl.portal.Screenshot";
+/// The exact implementation interface queried by the frontend.
+pub const screenshot_interface = "org.freedesktop.impl.portal.Screenshot";
 const request_interface = "org.freedesktop.impl.portal.Request";
 const properties_interface = "org.freedesktop.DBus.Properties";
 const owner_rule = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ frontend_name ++ "'";

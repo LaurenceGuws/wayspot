@@ -7,8 +7,11 @@ const cast = @import("cast_session.zig");
 
 const frontend = "org.freedesktop.portal.Desktop";
 const backend = "org.freedesktop.impl.portal.desktop.wayspot";
+/// Production resident implementation name, distinct from the private witness.
+pub const resident_backend = "org.freedesktop.impl.portal.desktop.wayspot.screencast";
 const desktop = "/org/freedesktop/portal/desktop";
-const iface = "org.freedesktop.impl.portal.ScreenCast";
+/// The exact ScreenCast implementation interface.
+pub const iface = "org.freedesktop.impl.portal.ScreenCast";
 const request_iface = "org.freedesktop.impl.portal.Request";
 const session_iface = "org.freedesktop.impl.portal.Session";
 const properties_iface = "org.freedesktop.DBus.Properties";

@@ -46,6 +46,7 @@ const Action = enum {
     surface_toggle,
     clipboard_watch,
     screenshot,
+    portal_wait_ready,
     record,
     completion,
 };
@@ -88,6 +89,9 @@ const command_tree: G.Command = .{
             .{ .name = "toggle", .description = "Toggle an authored surface by name", .action = .surface_toggle, .arguments = &.{
                 .{ .name = "NAME", .description = "A name from the profile's surfaces table" },
             } },
+        } },
+        .{ .name = "portal", .description = "Desktop portal service readiness", .require_child = true, .children = &.{
+            .{ .name = "wait-ready", .description = "Wait for both configured Snowman portal backends", .action = .portal_wait_ready, .delimiter = .forbidden },
         } },
         .{ .name = "screenshot", .description = "Choose a window or screen and print its screenshot URI", .action = .screenshot, .delimiter = .forbidden, .options = &.{
             .{ .name = "region", .description = "Choose a rectangle on one monitor instead of a window or screen" },
@@ -266,6 +270,13 @@ noinline fn perform(init: std.process.Init, call: G.Invocation, argv: []const []
         .open_app => return runApplications(init, argv, false),
         .list_apps => return runApplications(init, argv[1..], true),
         .record => try @import("portal/screencast.zig").record(init, call.argument(0).?.text, if (call.option("hide-cursor") == null) .embedded else .hidden),
+        .portal_wait_ready => {
+            const result = @import("portal/readiness.zig").run(init) catch |err| {
+                std.log.warn("Wayspot portal readiness refused: {t}", .{err});
+                return 1;
+            };
+            std.log.info("Wayspot portal readiness: {t}", .{result});
+        },
         .screenshot => try @import("portal/client.zig").screenshot(init, call.option("preview") != null, call.option("region") != null),
         .completion => try writeShell(init, call.argument(0).?.asEnum(Shell).?),
         .clipboard_watch => try runClipboard(init, call.argument(0).?.text, if (call.argument(1)) |value| value.text else "{}"),
