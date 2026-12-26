@@ -1,4 +1,4 @@
-//! One module root for all owned colocated source tests and simulators.
+//! One module root for all owned colocated source tests.
 
 test {
     // zig-audit: acknowledge discard
@@ -32,7 +32,6 @@ test {
         @import("tray/watcher.zig"),
         @import("wallpaper/outputs.zig"),
         @import("wallpaper/root.zig"),
-        @import("wallpaper/simulator.zig"),
         @import("wallpaper/service.zig"),
     };
 }

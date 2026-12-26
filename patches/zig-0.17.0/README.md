@@ -56,40 +56,19 @@ to these bytes, not a patch to apply blindly to another compiler release.
 
 ## Qualification
 
-These opt-in tests must run in dedicated test processes; their ownership
-probes deliberately wait for any leftover child after the known children
-have been retired. No such broad wait is introduced into Wayspot or the patch.
-The tests are included in the formatting and zig-audit scopes but not the
-ordinary stock-library test graph, because stock Zig is expected to fail.
+The earlier dedicated failed-spawn and EINTR regression fixtures are not
+part of the current source or build graph. The retained `eintr.c` is a
+test-only libc interposer, not linked or loaded into the product.
+With the explicitly selected patched library above, the current ordinary
+Wayspot graph can still qualify the application:
 
 ```bash
-for mode in Debug ReleaseSafe ReleaseFast; do
-    zig test tools/zig_spawn_regression.zig -lc -O "$mode" -fno-llvm -fno-lld
-done
-zig test tools/zig_spawn_regression.zig -O ReleaseSafe -fno-llvm -fno-lld
-zig test -O ReleaseSafe -lc -fno-llvm -fno-lld \
-    --dep launch -Mroot=tools/zig_spawn_detached_regression.zig \
-    -Mlaunch=src/apps/launch.zig
-zig build check -j2 --summary all
-zig build -j2 --prefix "$scratch/candidate" --summary all
+zig build check --summary all
+zig build --prefix "$scratch/candidate" --summary all
 ```
 
-For deterministic wait interruption, the following test-only libc interposer
-returns EINTR once on the first positive-PID wait4 and records its next retry.
-It is not linked or loaded into the product.
-
-```bash
-cc -shared -fPIC -Wall -Wextra -Werror patches/zig-0.17.0/eintr.c \
-    -ldl -o "$scratch/eintr.so"
-zig test tools/zig_spawn_regression.zig -lc -O ReleaseSafe -fno-llvm -fno-lld \
-    --test-filter 'missing executable' --test-no-exec \
-    -femit-bin="$scratch/eintr-test"
-LD_PRELOAD="$scratch/eintr.so" "$scratch/eintr-test"
-```
-
-The injected and retried PID lines must match and the test must pass.
-On the original library the failure tests leave waitable children and/or
-increased descriptor counts; the successful pipe test remains green.
-Retire this local patch once a replacement Zig release passes the same
-regression without it. Do not modify the shared compiler installation as a
-side effect of this experiment.
+These application checks are not a substitute for the dedicated failed-spawn
+ownership proof. Retire the patch only when the replacement Zig release
+has demonstrated the same failed-spawn cleanup behavior without it.
+Do not modify the shared compiler installation as a side effect of this
+experiment.
