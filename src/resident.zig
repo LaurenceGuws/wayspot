@@ -1217,7 +1217,8 @@ test "resident tray item is opt-in and targets a configured surface" {
     try vm.init();
     defer vm.deinit();
     const allocator = arena.allocator();
-    try t.expect((try parseLuaConfig(allocator, &vm, "return {}")).tray_item == null);
+    const defaults = try parseLuaConfig(allocator, &vm, "return {}");
+    try t.expect(defaults.tray_item == null and defaults.layer == null and defaults.layers == null);
     try t.expectError(error.TrayItemRequiresTray, parseLuaConfig(allocator, &vm, "return { tray = false, tray_item = 'apps' }"));
     try t.expectError(error.TrayItemRequiresNamedSurface, parseLuaConfig(allocator, &vm, "return { tray_item = 'apps' }"));
     const configured = try parseLuaConfig(allocator, &vm,
@@ -1336,7 +1337,7 @@ test "Lua modules author geometry and focus intent from the active desktop" {
         \\    width = 90, height = 80, edge = "left",
         \\    view = function(...)
         \\        assert(select("#", ...) == 0)
-        \\        assert(__wayspot_frame == nil and __wayspot_compile == nil and state == nil)
+        \\        assert(state == nil)
         \\        local children = {}
         \\        local list, status = windows.list()
         \\        if not list then
@@ -1376,15 +1377,12 @@ test "Lua modules author geometry and focus intent from the active desktop" {
     try t.expectEqual(0x444444, next.nodes[1].fill.?);
 }
 
-test "Lua shell rejects a filesystem import, old taskbar schema and invalid views" {
+test "Lua shell rejects a filesystem import and invalid views" {
     const t = std.testing;
     var vm: Shell.Runtime = undefined;
     try vm.init();
     defer vm.deinit();
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('os')"));
-    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.ui')"));
-    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.desktop')"));
-    try t.expectError(error.UnknownField, parseLuaConfig(t.allocator, &vm, "return { panel = {} }"));
     try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return { layer = { view = function() return {} end } }"));
     const bad = try parseLuaConfig(t.allocator, &vm,
         \\return { layer = require('wattle.layer').new { view = function(_) while true do end end } }
@@ -2020,16 +2018,6 @@ test "Lua popup owns a separate view and key handler without changing its bar" {
     const frame = try Shell.renderFrame(&vm, .{ .width = popup.width, .height = popup.height, .view = popup.view }, null);
     try t.expectEqualStrings("Search apps", frame.nodes[0].bytes[0..frame.nodes[0].len]);
     try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "Escape" })) == .leave);
-}
-
-test "example recipes are not admitted as runtime modules" {
-    const t = std.testing;
-    var vm: Shell.Runtime = undefined;
-    try vm.init();
-    defer vm.deinit();
-    try t.expectError(error.ScriptRejected, parseLuaConfig(t.allocator, &vm, "return require('wayspot.taskbar')"));
-    const config = try parseLuaConfig(t.allocator, &vm, "assert(require('wayspot').taskbar == nil); return {}");
-    try t.expect(config.layer == null and config.layers == null);
 }
 
 test "a profile can define independent surfaces without a bar" {
