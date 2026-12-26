@@ -790,9 +790,17 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
                 }
                 if (mounted.launch_app) |id| {
                     mounted.launch_app = null;
-                    if (apps) |catalogue| catalogue.launchExact(init.io, init.environ_map, id.text()) catch |err| {
-                        std.log.warn("application not launched: {t}", .{err});
-                    };
+                    if (apps) |catalogue| {
+                        const display_fd = if (@import("apps/launch.zig").inSnowman(init.environ_map)) fd: {
+                            break :fd (mounted.displayPoll() catch |err| {
+                                std.log.warn("application launch endpoint unavailable: {t}", .{err});
+                                break :fd null;
+                            }).fd;
+                        } else null;
+                        catalogue.launchExact(init.gpa, init.io, init.environ_map, id.text(), display_fd) catch |err| {
+                            std.log.warn("application not launched: {t}", .{err});
+                        };
+                    }
                 }
             }
         }

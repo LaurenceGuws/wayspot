@@ -188,6 +188,55 @@ fn validateArguments(argv: []const []const u8) !void {
     }
 }
 
+/// The compositor's authored current-desktop fact selects its process owner.
+pub fn inSnowman(env: *const std.process.Environ.Map) bool {
+    return std.mem.eql(u8, env.get("XDG_CURRENT_DESKTOP") orelse "", "Snowman");
+}
+
+/// Submit the exact catalogue plan to this session's existing child owner.
+/// No inherited environment is forwarded and an uncertain reply is never retried.
+pub const Snowman = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    display_fd: ?i32 = null,
+
+    /// A mounted resident witnesses its existing Wayland connection; one-shot
+    /// callers witness the same display socket without creating protocol objects.
+    pub fn spawn(self: *Snowman, argv: []const []const u8, cwd: ?[]const u8) !void {
+        try validateArguments(argv);
+        try validateCwd(cwd);
+        const client = @import("snowman_client");
+        const children = client.children;
+        const runtime = self.environ_map.get("XDG_RUNTIME_DIR") orelse return error.SnowmanLaunchUnavailable;
+        const display = self.environ_map.get("WAYLAND_DISPLAY") orelse return error.SnowmanLaunchUnavailable;
+        const path = try children.sessionPath(self.allocator, runtime, display);
+        defer self.allocator.free(path);
+        const peer = if (self.display_fd) |fd| try client.peerIdentity(fd) else try children.sessionPeer(self.allocator, runtime, display);
+        // Missing Path inherited this caller's cwd; relative Path was relative
+        // to it. Never accidentally borrow the compositor's working directory.
+        const resolved = blk: {
+            if (cwd) |path_value| {
+                if (std.fs.path.isAbsolute(path_value)) break :blk null;
+            }
+            const current = try std.Io.Dir.cwd().realPathFileAlloc(self.io, ".", self.allocator);
+            if (cwd) |relative| {
+                defer self.allocator.free(current);
+                break :blk try std.fs.path.join(self.allocator, &.{ current, relative });
+            }
+            break :blk current;
+        };
+        defer if (resolved) |absolute| self.allocator.free(absolute);
+        const absolute_cwd: []const u8 = resolved orelse cwd.?;
+        const receipt = try children.run(self.allocator, path, .{
+            .action = .launch,
+            .launch = .{ .argv = argv, .cwd = absolute_cwd },
+        }, peer, client.timeout_ms);
+        defer self.allocator.free(receipt.frame);
+        if (!receipt.success or receipt.pid == null) return error.SnowmanLaunchRefused;
+    }
+};
+
 /// One-shot process adapter; callers exit after launching the application.
 pub const Process = struct {
     io: std.Io,
@@ -258,7 +307,7 @@ pub fn runPlan(init: std.process.Init, argv: []const []const u8) !void {
 /// Starts one complete plan without keeping Wayspot attached to the application.
 pub fn spawn(
     // zig-audit: acknowledge anytype
-    // reason: Process, Detached and the transcript share this synchronous borrowed plan.
+    // reason: The owning launch adapters and transcript share this synchronous borrowed plan.
     operations: anytype,
     app: *const apps.App,
     terminal: ?[]const u8,

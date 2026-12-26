@@ -457,7 +457,11 @@ The bar uses three resident modules:
   actions still belong to each view. The launch action passes an exact
   desktop ID, never an executable or argv. Reopening an application view
   rereads installed desktop entries; repeated search and scrolling reuse its
-  catalogue without filesystem work.
+  catalogue without filesystem work. On Snowman, the exact resolved argv
+  and working directory are submitted once to its existing session child
+  owner; the mounted Wayland peer must match. A refusal or uncertain receipt
+  never falls back to another launch. Other desktops retain the detached
+  launch route.
 - Launcher results and window chips ask `wayspot.apps.icon(row)` for installed
   PNGs. Window icons match the advertised app ID to its exact desktop entry,
   never its title. The background cache accepts that entry's theme name or

@@ -93,8 +93,12 @@ pub const Discovery = struct {
     }
 
     /// Launch only an exact desktop ID from this catalogue, not a name or query.
-    pub fn launchExact(self: *const Discovery, io: std.Io, env: *const std.process.Environ.Map, id: []const u8) !void {
+    pub fn launchExact(self: *const Discovery, allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, id: []const u8, display_fd: ?i32) !void {
         const app = try self.byId(id);
+        if (launch.inSnowman(env)) {
+            var process: launch.Snowman = .{ .allocator = allocator, .io = io, .environ_map = env, .display_fd = display_fd orelse return error.SnowmanLaunchUnavailable };
+            return launch.spawn(&process, app, self.terminal, self.home);
+        }
         var process: launch.Detached = .{ .io = io, .environ_map = env };
         try launch.spawn(&process, app, self.terminal, self.home);
     }
@@ -718,6 +722,6 @@ test "resident search is bounded and launch identity is exact, not a display nam
     try std.testing.expectError(error.QueryTooLong, found.search(&oversized, 1));
     try std.testing.expectEqualStrings("Editor", (try found.byId(first.slice()[0].id)).name);
     for ([_][]const u8{ "Editor", "EDITOR.desktop", "hidden.desktop", "/usr/bin/bash", "editor.desktop; example" }) |invalid| {
-        try std.testing.expectError(error.ApplicationNotFound, found.launchExact(io, &env, invalid));
+        try std.testing.expectError(error.ApplicationNotFound, found.launchExact(std.testing.allocator, io, &env, invalid, null));
     }
 }

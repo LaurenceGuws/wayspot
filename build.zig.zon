@@ -4,7 +4,7 @@
     .fingerprint = 0x1bbfcaf57fa6a14e, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .snowman_client = .{ .url = "https://github.com/LaurenceGuws/artifacts/releases/download/snowman-client-v0.1.2/snowman-client-0.1.2.tar.gz", .hash = "snowman_client-0.1.2-8VrPisdcAQCxxgDpARZFRWek1l5xw3QEIZxROifQsqUq" },
+        .snowman_client = .{ .url = "https://github.com/LaurenceGuws/artifacts/releases/download/snowman-client-v0.1.3/snowman-client-0.1.3.tar.gz", .hash = "snowman_client-0.1.3-8VrPihKHAQDHjfTVCzSFpDWIPVDPrjs3Ee-aAJAHO5om" },
         .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#17621965618a46960dad59f0603ec1b4b634f5de", .hash = "lua_mod-0.1.0-dev-Y3AD4bmmAAAtXKDdydBwjbHtdxLuRIYZePytHmcOOIP5" },
         .cli_mod = .{ .url = "git+https://github.com/LaurenceGuws/cli-mod.git#aa465aa8f46e57d63370ed067b3a753a7a3994e0", .hash = "cli_mod-0.1.0-dev-Bw2t-iAPCABtRcOVe2XQsBiXSIS6vq0uOsvvsKJfmQH6" },
         .zxml = .{ .url = "git+https://git.jcollie.dev/jeff/zxml.git#5ed321016b104cbfc8f6ea24edf96bf5be4a40a4", .hash = "zxml-0.2.0-JUQ_3VWSBACHDuQEBRk261c8VU2k49kO5Cf4pIeJhzEo" },
