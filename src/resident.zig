@@ -1615,10 +1615,12 @@ test "Lua tray image and click share a registration id without exposing its tran
         \\    local items, status = tray.items()
         \\    if not items then return wattle.text.new { text = status } end
         \\    assert(items[1].service == nil and items[1].path == nil and items[1].pixels == nil)
+        \\    local menu = items[1].can_menu and tray.open_menu(items[1].id) or nil
         \\    return wattle.button.new {
         \\        width = 36, height = 30,
         \\        child = wattle.image.new { source = items[1].icon, width = 20, height = 18 },
-        \\        action = tray.activate(items[1].id),
+        \\        action = items[1].can_activate and tray.activate(items[1].id) or menu,
+        \\        secondary = menu,
         \\    }
         \\end } }
     );
@@ -1636,6 +1638,15 @@ test "Lua tray image and click share a registration id without exposing its tran
     try t.expectEqual(42, live.nodes[1].image.?.tray);
     try t.expectEqual(8, live.nodes[1].x);
     try t.expectEqual(6, live.nodes[1].y);
+    @memcpy(snapshot.entries[0].menu_path[0..9], "/TrayMenu");
+    snapshot.entries[0].menu_len = 9;
+    const both = try Shell.render(&vm, spec, .{ .width = 64, .height = 32, .tray = &snapshot });
+    try t.expectEqual(42, both.nodes[0].action.?.tray_activate);
+    try t.expectEqual(@as(?u32, 42), both.nodes[0].secondary_menu);
+    snapshot.entries[0].activation = false;
+    const menu_only = try Shell.render(&vm, spec, .{ .width = 64, .height = 32, .tray = &snapshot });
+    try t.expectEqual(42, menu_only.nodes[0].action.?.tray_menu);
+    try t.expectEqual(@as(?u32, 42), menu_only.nodes[0].secondary_menu);
 }
 
 test "notification banner is a non-reserving, fixed-size pointer layer" {

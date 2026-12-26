@@ -17,6 +17,9 @@ pub fn build(b: *Build) void {
     const cli = b.dependency("cli_mod", .{ .target = target, .optimize = optimize }).module("cli");
     const product = rootModule(b, target, optimize, "src/main.zig");
     const tests = rootModule(b, target, optimize, "src/tests.zig");
+    const xml = b.dependency("zxml", .{ .target = target, .optimize = optimize }).module("zxml");
+    product.addImport("zxml", xml);
+    tests.addImport("zxml", xml);
     const snowman = b.dependency("snowman_client", .{ .target = target, .optimize = optimize }).module("snowman_client");
     product.addImport("snowman_client", snowman);
     tests.addImport("snowman_client", snowman);

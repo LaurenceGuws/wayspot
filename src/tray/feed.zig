@@ -183,7 +183,7 @@ pub const Feed = struct {
     pub fn activate(self: *const Feed, service: *watcher.Watcher, id: u32) !void {
         if (!self.current or self.seen_revision != service.revision) return error.TraySnapshotStale;
         const item = self.snapshot.find(id) orelse return error.TrayItemRetired;
-        if (item.item_is_menu) return error.TrayMenuUnavailable;
+        if (!item.canActivate()) return error.TrayMenuUnavailable;
         try service.activate(id, item.freedesktop());
     }
 

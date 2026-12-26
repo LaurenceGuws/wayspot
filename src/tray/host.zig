@@ -36,7 +36,9 @@ pub const Entry = struct {
     icon_len: usize = 0,
     menu_path: [path_capacity:0]u8 = @splat(0),
     menu_len: usize = 0,
-    item_is_menu: bool = false,
+    // Null means no explicit ItemIsMenu or proven method capability.
+    // Keep the historical activation fallback for unknown peers.
+    activation: ?bool = null,
     passive: bool = false,
     interface: [*:0]const u8 = kde_item,
     pixels: ?[]u8 = null,
@@ -64,6 +66,11 @@ pub const Entry = struct {
     pub fn iconText(self: *const Entry) []const u8 {
         return self.icon_name[0..self.icon_len];
     }
+    /// Explicit metadata or exact interface introspection can disarm Activate.
+    pub fn canActivate(self: *const Entry) bool {
+        return self.activation orelse true;
+    }
+
     /// Borrows the validated menu path; empty means no advertised menu.
     pub fn menuPath(self: *const Entry) [:0]const u8 {
         return self.menu_path[0..self.menu_len :0];
@@ -263,7 +270,7 @@ pub const Snapshot = struct {
     pub fn activate(self: *const Snapshot, index: usize, x: i32, y: i32, button: u8) !void {
         if (index >= self.count) return error.TrayIndexInvalid;
         const item = &self.entries[index];
-        const method: [*:0]const u8 = if (button == 3 or item.item_is_menu)
+        const method: [*:0]const u8 = if (button == 3 or !item.canActivate())
             "ContextMenu"
         else if (button == 2)
             "SecondaryActivate"
@@ -419,7 +426,7 @@ fn applyProperty(
         if (dbus.dbus_message_iter_get_arg_type(value) != dbus.DBUS_TYPE_BOOLEAN) return;
         var flag: dbus.dbus_bool_t = 0;
         dbus.dbus_message_iter_get_basic(value, &flag);
-        entry.item_is_menu = flag != 0;
+        entry.activation = flag == 0;
     } else if (std.mem.eql(u8, name, "Menu")) {
         entry.copyMenu(readString(value));
     } else if (std.mem.eql(u8, name, "IconPixmap") or
@@ -511,6 +518,82 @@ fn fetch(
     };
     defer dbus.dbus_message_unref(reply);
     try parseProperties(self, allocator, reply);
+    // Some Ayatana items advertise an actual DBusMenu but omit ItemIsMenu
+    // and Activate. Only resolve this ambiguous case; do not probe actions.
+    if (self.activation == null and self.menuPath().len != 0 and !self.passive) {
+        if (canceled) |stop| if (stop.load(.acquire)) return;
+        self.activation = try inspectActivation(conn, self);
+    }
+}
+
+// The introspection reply and its XML are bounded by the existing connection
+// limits and an additional parser limit. Only the selected immediate SNI
+// interface and its direct method declarations count. Invalid or absent
+// evidence leaves the previous default, not a fabricated negative.
+fn methodAvailable(document: []const u8, interface: []const u8) ?bool {
+    if (document.len > 64 * 1024) return null;
+    var reader: @import("zxml").Reader = .init(document);
+    var node = false;
+    var selected = false;
+    var matched = false;
+    var available = false;
+    while (true) {
+        const event = reader.next() catch return null;
+        switch (event) {
+            .start_element => |element| {
+                if (reader.depth == 1) {
+                    if (node or !std.mem.eql(u8, element.name, "node")) return null;
+                    node = true;
+                } else if (reader.depth == 2 and std.mem.eql(u8, element.name, "interface")) {
+                    const name = element.attr("name") orelse return null;
+                    // Do not infer absence from unknown entity spellings.
+                    if (std.mem.indexOfScalar(u8, name, '&') != null) return null;
+                    selected = std.mem.eql(u8, name, interface);
+                    if (selected) {
+                        if (matched) return null;
+                        matched = true;
+                    }
+                } else if (reader.depth == 3 and selected and std.mem.eql(u8, element.name, "method")) {
+                    const name = element.attr("name") orelse return null;
+                    if (std.mem.indexOfScalar(u8, name, '&') != null) return null;
+                    if (std.mem.eql(u8, name, "Activate")) available = true;
+                }
+            },
+            .end_element => if (reader.depth == 1) {
+                selected = false;
+            },
+            .eof => return if (node and matched) available else null,
+            else => {},
+        }
+    }
+}
+
+fn inspectActivation(conn: *dbus.DBusConnection, entry: *const Entry) !?bool {
+    const call = dbus.dbus_message_new_method_call(entry.serviceName().ptr, entry.objectPath().ptr, "org.freedesktop.DBus.Introspectable", "Introspect") orelse return error.OutOfMemory;
+    defer dbus.dbus_message_unref(call);
+    const reply = dbus.dbus_connection_send_with_reply_and_block(conn, call, call_milliseconds, null) orelse return null;
+    defer dbus.dbus_message_unref(reply);
+    if (dbus.dbus_message_get_type(reply) != dbus.DBUS_MESSAGE_TYPE_METHOD_RETURN or dbus.dbus_message_has_signature(reply, "s") == 0) return null;
+    var iter: dbus.DBusMessageIter = undefined;
+    if (dbus.dbus_message_iter_init(reply, &iter) == 0) return null;
+    return methodAvailable(readString(&iter), std.mem.span(entry.interface));
+}
+
+test "ambiguous menu capability is resolved only by the selected real SNI interface" {
+    const menu_only = "<node><interface name='org.kde.StatusNotifierItem'><method name='SecondaryActivate'/></interface><interface name='other'><method name='Activate'/></interface></node>";
+    const ordinary = "<node><interface name=\"org.kde.StatusNotifierItem\"><method name=\"Activate\"><arg type='i'/><arg type='i'/></method></interface></node>";
+    try std.testing.expectEqual(@as(?bool, false), methodAvailable(menu_only, std.mem.span(kde_item)));
+    try std.testing.expectEqual(@as(?bool, true), methodAvailable(ordinary, std.mem.span(kde_item)));
+    try std.testing.expectEqual(@as(?bool, null), methodAvailable("<node><interface name='other'><method name='Activate'/></interface></node>", std.mem.span(kde_item)));
+    try std.testing.expectEqual(@as(?bool, null), methodAvailable("<node><interface name='org.kde.StatusNotifierItem'><method name='Activate'/>", std.mem.span(kde_item)));
+    try std.testing.expectEqual(@as(?bool, false), methodAvailable("<node><interface name='org.kde.StatusNotifierItem'/><node name='child'><interface name='org.kde.StatusNotifierItem'><method name='Activate'/></interface></node></node>", std.mem.span(kde_item)));
+    try std.testing.expectEqual(@as(?bool, null), methodAvailable("<node><interface name='org.kde.StatusNotifierItem'/><interface name='org.kde.StatusNotifierItem'/></node>", std.mem.span(kde_item)));
+    var item: Entry = .{};
+    try std.testing.expect(item.canActivate());
+    item.activation = false;
+    try std.testing.expect(!item.canActivate());
+    item.activation = true;
+    try std.testing.expect(item.canActivate());
 }
 
 test "item identifiers are parsed strictly and cheaply" {
@@ -548,7 +631,13 @@ test "explicit private-session fixture supplies an actual pixmap and activation"
     const expected_argb: u32 = 0xff23d273;
     const rgba: [4]u8 = .{ @truncate(expected_argb >> 16), @truncate(expected_argb >> 8), @truncate(expected_argb), @truncate(expected_argb >> 24) };
     try std.testing.expectEqualSlices(u8, &rgba, item.pixels.?[(11 * 22 + 6) * 4 ..][0..4]);
-    try snapshot.activate(0, 495, 23, 1);
+    if (getenv("WAYSPOT_TRAY_MOCK_MENU_ONLY") != null) {
+        try std.testing.expect(!item.canActivate());
+        try std.testing.expectEqualStrings("/TrayMenu", item.menuPath());
+    } else {
+        try std.testing.expect(item.canActivate());
+        try snapshot.activate(0, 495, 23, 1);
+    }
 }
 
 test "identity validates full D-Bus grammar and preserves the previous entry" {

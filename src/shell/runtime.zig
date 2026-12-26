@@ -1061,7 +1061,7 @@ pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Fram
         var label: [text_capacity]u8 = undefined;
         try out.writeAll(",tray_items={");
         for (data.entries[0..data.count]) |*entry| {
-            try out.print("{{id={d},can_activate={},can_menu={},title=", .{ entry.id, !entry.item_is_menu, entry.menuPath().len != 0 });
+            try out.print("{{id={d},can_activate={},can_menu={},title=", .{ entry.id, entry.canActivate(), entry.menuPath().len != 0 });
             try literal(&out, trimmedLabel(&label, entry.titleText()));
             if (entry.pixels != null) try out.print(",icon={d}", .{entry.id});
             try out.writeAll("},");
