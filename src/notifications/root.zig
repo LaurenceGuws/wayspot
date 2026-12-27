@@ -192,6 +192,74 @@ fn fuzzIntake(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
+// Exercise the actual intake, presentation queue and lifetime owners with
+// delayed painted closes. Expected identities come only from the requested
+// new/replacement sequence, never from the owner or the returned receipt.
+test "generated replacement and delayed close histories retain exactly the newest generation" {
+    const t = std.testing;
+    var owner = admission.testOwner(t.allocator);
+    defer owner.history.deinit(t.allocator);
+    var pending: Pending = .{ .allocator = t.allocator };
+    defer pending.clear();
+    var lifetime: Lifetime = .{};
+    var last_id: u32 = 0;
+    var count: usize = 0;
+    for (0..16) |cycle| {
+        const now: u64 = @as(u64, @intCast(cycle)) * 100;
+        const replace = cycle % 2 == 0;
+        const reason: CloseReason = if (cycle % 4 < 2) .expired else .dismissed;
+        last_id += 1;
+        count += 1;
+        const first: Key = .{ .id = last_id, .generation = 2 * cycle + 1 };
+        const admitted = try owner.acceptAt(admission.testRequest(0, "first"), @intCast(now));
+        pending.publish(admitted.presentation);
+        try t.expect(admitted.displaced == null);
+        var painted = pending.take() orelse return error.MissingPresentation;
+        defer painted.deinit(t.allocator);
+        try t.expectEqual(first, Key{ .id = painted.shown.id, .generation = painted.shown.generation });
+        lifetime.show(first, now, painted.shown.timeout_ms);
+
+        if (!replace) {
+            last_id += 1;
+            count += 1;
+        }
+        const newest: Key = .{ .id = last_id, .generation = 2 * cycle + 2 };
+        const following = try owner.acceptAt(admission.testRequest(if (replace) first.id else 0, "newest"), @intCast(now + 1));
+        pending.publish(following.presentation);
+        try t.expectEqual(if (replace) @as(?Key, null) else first, following.displaced);
+        try t.expectEqual(@as(?Key, newest), owner.activeKey(newest.id));
+        try t.expectEqual(count, owner.history.count);
+
+        // The painted generation can still report once before the next
+        // pending presentation arrives. Its delayed close must not retire it.
+        owner.durability.dirty = false;
+        const delayed = lifetime.close(reason) orelse return error.MissingClose;
+        try t.expectEqual(Closed{ .key = first, .reason = reason }, delayed);
+        try t.expect(lifetime.close(reason) == null);
+        try t.expect(!owner.close(delayed.key));
+        try t.expect(!owner.durability.dirty);
+        try t.expectEqual(@as(?Key, newest), owner.activeKey(newest.id));
+        try t.expectEqual(count, owner.history.count);
+
+        var shown = pending.take() orelse return error.MissingPresentation;
+        defer shown.deinit(t.allocator);
+        try t.expectEqual(newest, Key{ .id = shown.shown.id, .generation = shown.shown.generation });
+        try t.expectEqualStrings("newest", shown.shown.summary);
+        try t.expect(pending.take() == null);
+        lifetime.show(newest, now + 2, shown.shown.timeout_ms);
+        try t.expect(!lifetime.hide(first));
+        try t.expectEqual(@as(?Key, newest), lifetime.key);
+        try t.expectEqual(now + 2 + shown.shown.timeout_ms, lifetime.deadline);
+        const closed = lifetime.close(reason) orelse return error.MissingClose;
+        try t.expectEqual(Closed{ .key = newest, .reason = reason }, closed);
+        try t.expect(owner.close(closed.key));
+        try t.expect(!owner.close(closed.key));
+        try t.expect(lifetime.close(reason) == null);
+        try t.expect(owner.history.active == null);
+        try t.expectEqual(count, owner.history.count);
+    }
+}
+
 test "only external connection failures retry" {
     for ([_]error{ BusLost, NameLost, SessionBusUnavailable }{
         error.BusLost, error.NameLost, error.SessionBusUnavailable,
