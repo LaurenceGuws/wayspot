@@ -2,11 +2,11 @@
 //! consent surface, not a production authorization mechanism.
 const std = @import("std");
 const linux = std.os.linux;
-const native = @import("wattle_window");
+const wattle_window = @import("wattle_window");
 const Capture = @import("portal/cast_stream.zig").Capture;
 const cast = @import("portal/cast_session.zig");
 const wire = @import("portal/cast_bus.zig");
-const Display = native.Window.Display;
+const Display = wattle_window.Window.Display;
 
 const App = struct {
     display: *Display,
@@ -130,9 +130,9 @@ const App = struct {
             .{ .fd = try self.bus.fd(), .events = linux.POLL.IN | (if (self.bus.outputPending()) @as(i16, linux.POLL.OUT) else 0), .revents = 0 },
             .{ .fd = std.Io.File.stdin().handle, .events = linux.POLL.IN, .revents = 0 },
         };
-        const ns = try native.wait.nowNs();
+        const ns = try wattle_window.wait.nowNs();
         const duration: u64 = if (self.grant != null) 10 else 100;
-        if (try native.wait.until(&fds, ns + duration * std.time.ns_per_ms) != .ready) return false;
+        if (try wattle_window.wait.until(&fds, ns + duration * std.time.ns_per_ms) != .ready) return false;
         if (fds[0].revents != 0) {
             interest.poll.revents = fds[0].revents;
             borrowed = false;
@@ -143,11 +143,11 @@ const App = struct {
         }
         if (fds[1].revents != 0) {
             try self.bus.setMetadataAvailable(self.display.cursorCaptureAvailable());
-            const more = try self.bus.advance((try native.wait.nowNs()) / std.time.ns_per_ms);
+            const more = try self.bus.advance((try wattle_window.wait.nowNs()) / std.time.ns_per_ms);
             if (more) return true;
         }
         // Drain Close before accepting an approval delivered in the same turn.
-        if (fds[2].revents != 0) try self.gate(io, (try native.wait.nowNs()) / std.time.ns_per_ms);
+        if (fds[2].revents != 0) try self.gate(io, (try wattle_window.wait.nowNs()) / std.time.ns_per_ms);
         return false;
     }
 };
@@ -164,7 +164,7 @@ pub fn main(init: std.process.Init) !void {
         !std.mem.eql(u8, init.environ_map.get("DBUS_SESSION_BUS_ADDRESS") orelse "", try std.fmt.bufPrint(&address, "unix:path={s}/bus", .{runtime})) or
         init.environ_map.get("WAYLAND_SOCKET") != null or init.environ_map.get("PIPEWIRE_REMOTE") != null)
         return error.PrivateRuntimeRequired;
-    var domain = native.Domain.init(1);
+    var domain = wattle_window.Domain.init(1);
     defer domain.deinit() catch |err| std.log.err("private portal domain: {t}", .{err});
     const display = try Display.open(init.gpa, &domain, init.environ_map, .{
         .surfaces = 1,
@@ -184,7 +184,7 @@ pub fn main(init: std.process.Init) !void {
         // Close handled in poll() must withdraw the node before D-Bus can
         // flush that Close reply on the next turn.
         if (bus.retire != null) try app.retire();
-        const ns = try native.wait.nowNs();
+        const ns = try wattle_window.wait.nowNs();
         try bus.setMetadataAvailable(display.cursorCaptureAvailable());
         const more = try bus.advance(ns / std.time.ns_per_ms);
         if (bus.retire != null) try app.retire();

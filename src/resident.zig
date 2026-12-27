@@ -6,7 +6,7 @@ const config_file = @import("config_file.zig");
 const Stop = @import("stop.zig");
 const ScreenshotPreview = @import("portal/preview.zig");
 const Portal = @import("portal/root.zig").Service;
-const NativeCast = @import("portal/cast_resident.zig").Service;
+const CastService = @import("portal/cast_resident.zig").Service;
 const accessibility_proof = @import("wayspot_features").accessibility_proof;
 const AccessibilityProof = if (accessibility_proof) @import("accessibility/proof.zig").Service else void;
 const RecordingJob = @import("portal/record_job.zig");
@@ -508,7 +508,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
         };
     } else null;
     defer if (portal) |*service| service.close(init.io, layer);
-    var screencast: ?NativeCast = if (config.screencast and layer != null) NativeCast.open(config.portal.?) catch |err| blk: {
+    var screencast: ?CastService = if (config.screencast and layer != null) CastService.open(config.portal.?) catch |err| blk: {
         std.log.warn("ScreenCast portal unavailable: {t}", .{err});
         break :blk null;
     } else null;

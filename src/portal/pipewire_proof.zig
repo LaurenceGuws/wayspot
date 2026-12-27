@@ -2,8 +2,8 @@
 const std = @import("std");
 const linux = std.os.linux;
 const pw = @import("pipewire_source");
-const native = @import("wattle_window");
-const Display = native.Window.Display;
+const wattle_window = @import("wattle_window");
+const Display = wattle_window.Window.Display;
 
 fn drive(d: *Display, until: u64) !void {
     switch (try d.flushSome()) {
@@ -13,7 +13,7 @@ fn drive(d: *Display, until: u64) !void {
     var pending = true;
     defer if (pending) d.cancel(interest) catch |err| std.log.err("capture witness lease: {t}", .{err});
     var fds = [_]linux.pollfd{interest.poll};
-    switch (try native.wait.until(&fds, until)) {
+    switch (try wattle_window.wait.until(&fds, until)) {
         .timeout => return error.CaptureWitnessTimedOut,
         .interrupted => return,
         .ready => {},
@@ -24,7 +24,7 @@ fn drive(d: *Display, until: u64) !void {
 }
 
 fn deadline() !u64 {
-    return (try native.wait.nowNs()) + 6 * std.time.ns_per_s;
+    return (try wattle_window.wait.nowNs()) + 6 * std.time.ns_per_s;
 }
 
 fn capture(d: *Display) !void {
@@ -34,18 +34,18 @@ fn capture(d: *Display) !void {
 }
 
 fn publishUntilGate(source: *pw, io: std.Io) !void {
-    const end = (try native.wait.nowNs()) + 12 * std.time.ns_per_s;
-    var next = try native.wait.nowNs();
+    const end = (try wattle_window.wait.nowNs()) + 12 * std.time.ns_per_s;
+    var next = try wattle_window.wait.nowNs();
     const stdin = std.Io.File.stdin();
     var ingress = [_]linux.pollfd{.{ .fd = stdin.handle, .events = linux.POLL.IN, .revents = 0 }};
     while (true) {
         try source.advance(10);
-        if (try native.wait.readyNow(&ingress) == .ready) {
+        if (try wattle_window.wait.readyNow(&ingress) == .ready) {
             var byte: [1]u8 = undefined;
             if (try stdin.readStreaming(io, &.{&byte}) != 1) return error.ProofGateClosed;
             return;
         }
-        const now = try native.wait.nowNs();
+        const now = try wattle_window.wait.nowNs();
         if (now >= end) return error.ProofGateTimedOut;
         if (now >= next) {
             try source.tick();
@@ -65,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
         !std.mem.eql(u8, init.environ_map.get("PIPEWIRE_RUNTIME_DIR") orelse "", runtime) or
         init.environ_map.get("WAYLAND_SOCKET") != null or init.environ_map.get("PIPEWIRE_REMOTE") != null)
         return error.PrivateRuntimeRequired;
-    var domain = native.Domain.init(1);
+    var domain = wattle_window.Domain.init(1);
     defer domain.deinit() catch |err| std.log.err("capture witness domain: {t}", .{err});
     const display = try Display.open(init.gpa, &domain, init.environ_map, .{
         .surfaces = 1,
@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     defer display.destroy() catch |err| std.log.err("capture witness display: {t}", .{err});
     const end = try deadline();
     while (!display.ready()) try drive(display, end);
-    var chosen: ?native.Window.OutputId = null;
+    var chosen: ?wattle_window.Window.OutputId = null;
     for (display.outputSnapshot()) |slot| if (slot) |info| {
         if (std.mem.eql(u8, info.name, args[1])) {
             if (chosen != null) return error.AmbiguousOutput;
@@ -96,7 +96,7 @@ pub fn main(init: std.process.Init) !void {
     try source.offer(first.bytes, first.stride, first.presentation_ns);
     const ready_by = try deadline();
     while (source.node() == null or source.serial() == null) {
-        if (try native.wait.nowNs() >= ready_by) return error.PipeWireNodeUnavailable;
+        if (try wattle_window.wait.nowNs() >= ready_by) return error.PipeWireNodeUnavailable;
         try source.advance(10);
     }
     var receipt: [96]u8 = undefined;
