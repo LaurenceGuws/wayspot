@@ -55,7 +55,9 @@ pub fn build(b: *Build) void {
         .optimize = optimize,
         .imports = &imports,
     });
-    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = view_tests, .use_llvm = test_llvm, .use_lld = test_llvm })).step);
+    const view_run = b.addRunArtifact(b.addTest(.{ .root_module = view_tests, .use_llvm = test_llvm, .use_lld = test_llvm }));
+    b.step("test:view", "Run pure authored presentation tests").dependOn(&view_run.step);
+    check.dependOn(&view_run.step);
     const guard = b.addRunArtifact(locker_check);
     guard.clearEnvironment();
     guard.addArg("--simulate-unlock");

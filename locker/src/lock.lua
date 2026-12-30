@@ -25,6 +25,20 @@ return lock.new { view = function()
         failed=frame.synthetic and "Test input rejected." or "Could not unlock. Try again.",
         invalid="Input too long. Press Esc to clear.",
     }
+    -- Keep compact outputs legible without splitting the layout or hit geometry.
+    if w < 280 then
+        title = frame.window and (frame.synthetic and "Test input" or "Sign-in check")
+            or (frame.synthetic and "Test locked" or "Locked")
+        labels = {
+            demo="Preview only",
+            start="Click Begin",
+            ready=frame.synthetic and "Test only" or "Password",
+            entered=frame.synthetic and "Test entered" or "Press Enter",
+            checking="Checking...",
+            failed=frame.synthetic and "Test rejected" or "Try again",
+            invalid="Too long. Esc",
+        }
+    end
     local fill
     if feedback == "failed" or feedback == "invalid" then fill=0xffb79d
     elseif feedback == "start" then fill=state == "pressed" and 0x55c7bd or state == "hover" and 0xffe4ad or 0xffcf83
@@ -35,7 +49,7 @@ return lock.new { view = function()
         or feedback == "demo" and "Unlock demo" or frame.window and "Check" or "Unlock"
     local card_w, card_h = math.min(400, w-24), 156
     local left, top = (w-card_w)//2, (h-card_h)//2
-    local control = { height=44, fill=fill, color=0x10131e, text=caption }
+    local control = { height=44, radius=6, fill=fill, color=0x10131e, text=caption, overflow="ellipsis" }
     local submit
     if feedback == "checking" then submit=text.new(control)
     else control.action=lock.submit(); submit=button.new(control) end
@@ -44,7 +58,7 @@ return lock.new { view = function()
         layout.row({height=card_h, children={
             box.new({width=left}),
             layout.column({width=card_w, height=card_h, fill=0x202633, radius=10, padding=12, gap=8, children={
-                text.new({height=28, color=0xf5f6f8, text=title}),
+                text.new({height=28, color=0xf5f6f8, text=title, overflow="ellipsis"}),
                 text.new({height=40, color=0xbad0e0, text=assert(labels[feedback]), overflow="ellipsis"}),
                 submit,
             }}),

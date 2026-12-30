@@ -199,6 +199,40 @@ test "default authored presentation has one committed intent and an opaque view 
     }
 }
 
+test "compact authored presentation keeps a centered control and a full cover" {
+    const t = std.testing;
+    var owner: Self = undefined;
+    try owner.init(t.allocator, null);
+    defer owner.deinit();
+    for ([_]render.Extent{
+        .{ .width = 143, .height = 179 },
+        .{ .width = 144, .height = 180 },
+        .{ .width = 279, .height = 360 },
+        .{ .width = 280, .height = 360 },
+    }) |logical| {
+        const width = logical.width;
+        const height = logical.height;
+        const pixels = try t.allocator.alloc(u32, width * height);
+        defer t.allocator.free(pixels);
+        const bytes = std.mem.sliceAsBytes(pixels);
+        const target = try render.Target.init(bytes, .{ .width_px = width, .height_px = height, .stride_bytes = width * 4, .max_bytes = bytes.len });
+        for (std.enums.values(Feedback)) |feedback| {
+            try owner.paint(target, logical, 120, .idle, feedback, false, true);
+            try t.expectEqual(@as(u32, 0x10131e), pixels[0] & 0xffffff);
+            try t.expectEqual(@as(u32, 0x10131e), pixels[pixels.len - 1] & 0xffffff);
+            const hit = owner.present();
+            if (width < 144 or height < 180 or feedback == .checking) {
+                try t.expect(hit == null);
+            } else {
+                const button = hit orelse return error.MissingCompactHit;
+                try t.expect(contains(button, @floatFromInt(width / 2), @floatFromInt(height / 2 + 40)));
+                try t.expect(!contains(button, 0, 0));
+                try t.expectEqual(@as(u32, 44), button.bounds.height);
+            }
+        }
+    }
+}
+
 test "owner lock profile uses the shared local imports and only adds a presentation intent" {
     const t = std.testing;
     var fixture = t.tmpDir(.{});
