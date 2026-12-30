@@ -1,4 +1,4 @@
-//! Standalone locker package: real install and separate opt-in synthetic artifacts.
+//! Locker application module and independent opt-in witnesses.
 const std = @import("std");
 const Build = std.Build;
 const pam_c_flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" };
@@ -54,10 +54,7 @@ pub fn build(b: *Build) void {
         b.modules.put(b.allocator, entry.name, entry.module) catch @panic("OOM");
     }
 
-    const locker = graphical(b, target, optimize, &imports, .lock, true, null);
-    b.installArtifact(locker);
-    const check = b.step("check", "Check standalone locker refusals without authenticating");
-    const locker_check = if (test_llvm orelse true) locker else graphical(b, target, optimize, &imports, .lock, false, null);
+    const check = b.step("check", "Check locker view and independent offline witnesses");
     const view_tests = b.createModule(.{
         .root_source_file = b.path("src/view.zig"),
         .target = target,
@@ -67,18 +64,6 @@ pub fn build(b: *Build) void {
     const view_run = b.addRunArtifact(b.addTest(.{ .root_module = view_tests, .use_llvm = test_llvm, .use_lld = test_llvm }));
     b.step("test:view", "Run pure authored presentation tests").dependOn(&view_run.step);
     check.dependOn(&view_run.step);
-    const guard = b.addRunArtifact(locker_check);
-    guard.clearEnvironment();
-    guard.addArg("--simulate-unlock");
-    guard.expectExitCode(1);
-    guard.expectStdErrEqual("error: InvalidArguments\n");
-    check.dependOn(&guard.step);
-    const real_identity = b.addRunArtifact(locker_check);
-    real_identity.clearEnvironment();
-    real_identity.addArg("--fixture-kind");
-    real_identity.expectExitCode(1);
-    real_identity.expectStdErrEqual("error: InvalidArguments\n");
-    check.dependOn(&real_identity.step);
 
     const trial_module = b.createModule(.{
         .root_source_file = b.path("src/pam-trial.zig"),
@@ -133,18 +118,18 @@ pub fn build(b: *Build) void {
             return;
         }
         const test_service: Build.LazyPath = .{ .cwd_relative = path };
-        for ([_]Kind{ .preview, .lock_fixture, .window_fixture }) |kind| {
+        inline for ([_]Kind{ .preview, .lock_fixture, .window_fixture }) |kind| {
             const exe = graphical(b, target, optimize, &imports, kind, test_llvm, if (kind == .preview) null else test_service);
             fixtures.dependOn(&b.addInstallArtifact(exe, .{}).step);
         }
     } else fixtures.dependOn(&b.addFail("fixtures requires an explicit private -Dfixture-policy path").step);
 }
 
-fn graphical(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, imports: []const Build.Module.Import, kind: Kind, llvm: ?bool, fixture_policy: ?Build.LazyPath) *Build.Step.Compile {
+fn graphical(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, imports: []const Build.Module.Import, comptime kind: Kind, llvm: ?bool, fixture_policy: ?Build.LazyPath) *Build.Step.Compile {
     const client = clientModule(b, b.path("src/main.zig"), b.path("src/auth.c"), target, optimize, imports, kind, fixture_policy);
     return b.addExecutable(.{
         .name = switch (kind) {
-            .lock => "snowman-lock",
+            .lock => @compileError("The real locker belongs to the Wayspot application"),
             .window => "snowman-pam-window",
             .preview => "snowman-lock-preview",
             .lock_fixture => "snowman-lock-pam-fixture",

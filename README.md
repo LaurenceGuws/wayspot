@@ -600,8 +600,8 @@ Wayspot process with the compositor's dedicated Wayland connection. It
 shares the resident's authored presentation components and has no resident
 dependency or synthetic authentication mode.
 
-The [locker package](locker/README.md) retains its independent build for
-existing `snowman-lock` deployments and test fixtures. The ordinary Wayspot
-install stages `wayspot` with its lock command. It does not install PAM
-policy or restart the desktop. `zig build lock-check locker-check` runs
-the integrated and standalone offline refusal checks.
+The ordinary Wayspot install stages only `wayspot`, including its lock
+command. It does not install PAM policy or restart the desktop. The
+[locker package](locker/README.md) retains its independent build for test
+fixtures and attended witnesses. `zig build locker-check` compiles the
+integrated application and runs offline refusal and presentation checks.

@@ -65,13 +65,15 @@ pub fn build(b: *Build) void {
     // The lock command runs the real locker directly with the shared UI.
     const locker = b.dependency("locker", .{ .target = target });
     product.addImport("locker", @import("locker").applicationModule(b, locker, target, optimize, wattle, view, lua.module("lua")));
-    b.step("locker-check", "Check standalone locker offline refusals").dependOn(&locker.builder.top_level_steps.get("check").?.step);
     const lock_refusal = b.addRunArtifact(executable);
     lock_refusal.clearEnvironment();
     lock_refusal.addArg("lock");
     lock_refusal.expectExitCode(1);
     lock_refusal.expectStdErrMatch("ProviderSocketRequired");
     b.step("lock-check", "Check integrated locker admission without authenticating").dependOn(&lock_refusal.step);
+    const locker_check = b.step("locker-check", "Check integrated locker and independent offline witnesses");
+    locker_check.dependOn(&lock_refusal.step);
+    locker_check.dependOn(&locker.builder.top_level_steps.get("check").?.step);
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
     b.step("run", "Run Wayspot").dependOn(&run.step);
