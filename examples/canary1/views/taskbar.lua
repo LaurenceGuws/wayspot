@@ -40,7 +40,7 @@ local function taskbar(output)
     local bar_height = output_height and math.max(32, math.min(56, output_height // 16)) or 44
     local bar_gap = space.bar_gap(output_height)
 
-    return layer.new {
+    return layer.new(theme.floating_options {
         output = output.name,
         edge = "bottom", width = "fill", height = bar_height, reserve = true,
         margin = bar_gap, reserve_gap = bar_gap,
@@ -265,10 +265,10 @@ local function taskbar(output)
             local content = {}
             if inset > 0 then content[1] = box.new { height = inset } end
             content[#content + 1] = layout.row { height = content_height, gap = gap, children = groups }
-            local bar = layout.column {
+            return layout.column {
                 fill = palette.shell_surface,
                 children = {
-                    box.new { height = 1, fill = palette.bar_edge_light },
+                    box.new { height = 1 },
                     layout.row {
                         height = height - 1,
                         children = {
@@ -278,12 +278,8 @@ local function taskbar(output)
                     },
                 },
             }
-            return layout.overlay {
-                width = width, height = height, base = bar, x = 0, y = height - 1,
-                decoration = box.new { height = 1, fill = palette.bar_edge_shadow },
-            }
         end,
-    }
+    })
 end
 
 return {
