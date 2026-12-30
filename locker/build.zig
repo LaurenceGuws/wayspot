@@ -50,6 +50,12 @@ pub fn build(b: *Build) void {
     guard.expectExitCode(1);
     guard.expectStdErrEqual("error: InvalidArguments\n");
     check.dependOn(&guard.step);
+    const real_identity = b.addRunArtifact(locker_check);
+    real_identity.clearEnvironment();
+    real_identity.addArg("--fixture-kind");
+    real_identity.expectExitCode(1);
+    real_identity.expectStdErrEqual("error: InvalidArguments\n");
+    check.dependOn(&real_identity.step);
 
     const trial_module = b.createModule(.{
         .root_source_file = b.path("src/pam-trial.zig"),
@@ -125,6 +131,13 @@ fn graphical(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.Opti
     const options = b.addOptions();
     options.addOption(bool, "pam", pam);
     options.addOption(bool, "window", kind == .window or kind == .window_fixture);
+    const fixture_kind: ?[]const u8 = switch (kind) {
+        .preview => "preview",
+        .lock_fixture => "pam-lock",
+        .window_fixture => "pam-window",
+        .lock, .window => null,
+    };
+    if (fixture_kind) |name| options.addOption([]const u8, "fixture_kind", name);
     if (pam) {
         client.linkSystemLibrary("pam", .{});
         client.linkSystemLibrary("xkbcommon", .{});

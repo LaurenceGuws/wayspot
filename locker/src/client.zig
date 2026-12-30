@@ -485,6 +485,12 @@ fn runWindow(client: *Client, conn: *Connection) !u8 {
 /// Run the single purpose selected at build time.
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    // A fixture-only identity receipt precedes every display or PAM action.
+    // This declaration is absent in both real application artifacts.
+    if (@hasDecl(options, "fixture_kind") and args.len == 2 and std.mem.eql(u8, args[1], "--fixture-kind")) {
+        std.debug.print("snowman-lock-fixture/v1 {s}\n", .{options.fixture_kind});
+        return 0;
+    }
     if (options.pam) {
         if (args.len != 1) return error.InvalidArguments;
     } else if (args.len != 2 or !std.mem.eql(u8, args[1], "--simulate-unlock")) return error.PrivatePreviewOnly;
