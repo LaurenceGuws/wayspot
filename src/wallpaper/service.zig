@@ -629,25 +629,51 @@ test "partial request client HUP busy peer and closed fd ownership are exact" {
     defer closeFd(client);
     const file: std.Io.File = .{ .handle = client, .flags = .{ .nonblocking = true } };
     try file.writeStreamingAll(std.testing.io, "rot");
-    while (!(try waitRotationTest(&resident, -1, 100)).rotate) {}
+    try std.testing.expect((try waitRotationTest(&resident, -1, 100)).rotate);
     try std.testing.expect(!try resident.receiveRotation());
+    const accepted = resident.rotate_client;
+    try std.testing.expect(accepted >= 0);
+    try std.testing.expectEqual(@as(u8, 3), resident.rotate_length);
     try file.writeStreamingAll(std.testing.io, "ate\n");
-    while (!(try waitRotationTest(&resident, -1, 100)).rotate) {}
+    try std.testing.expect((try waitRotationTest(&resident, -1, 100)).rotate);
     try std.testing.expect(try resident.receiveRotation());
 
-    var busy = try std.testing.io.concurrent(requestRotation, .{ std.testing.io, signature });
-    while (!(try waitRotationTest(&resident, -1, 100)).rotate) {}
-    resident.rejectBusy();
-    if (busy.await(std.testing.io)) |_| return error.BusyRequestAccepted else |err| {
-        try std.testing.expect(err == error.RotationRejected or err == error.RotationSocketFailed);
+    // A busy peer can have queued its request or connected without writing.
+    // Exercise both orderings instead of racing a concurrent request writer.
+    for ([_]bool{ true, false }) |queued| {
+        const busy = try connectRotationTest(signature);
+        defer closeFd(busy);
+        if (queued) {
+            const busy_file: std.Io.File = .{ .handle = busy, .flags = .{ .nonblocking = true } };
+            try busy_file.writeStreamingAll(std.testing.io, "rotate\n");
+        }
+        try std.testing.expect((try waitRotationTest(&resident, -1, 100)).rotate);
+        resident.rejectBusy();
+        var receipt: [6]u8 = undefined;
+        var used: usize = 0;
+        while (used < receipt.len) {
+            const count = (try receiveBytes(busy, receipt[used..])) orelse return error.BusyReceiptPending;
+            if (count == 0) return error.BusyReceiptIncomplete;
+            used += count;
+        }
+        try std.testing.expectEqualStrings("error\n", &receipt);
+        var extra: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(?usize, 0), try receiveBytes(busy, &extra));
+        try std.testing.expectEqual(accepted, resident.rotate_client);
+        try std.testing.expectEqualStrings("rotate\n", resident.rotate_bytes[0..resident.rotate_length]);
     }
     resident.replyRotation(true);
+    try readReceipt(std.testing.io, client, std.Io.Clock.awake.now(std.testing.io));
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), resident.rotate_client);
+    try std.testing.expectEqual(@as(u8, 0), resident.rotate_length);
 
     const disconnected = try connectRotationTest(signature);
     closeFd(disconnected);
-    while (!(try waitRotationTest(&resident, -1, 100)).rotate) {}
+    try std.testing.expect((try waitRotationTest(&resident, -1, 100)).rotate);
     try std.testing.expectError(error.RotationRequestIncomplete, resident.receiveRotation());
     resident.replyRotation(false);
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), resident.rotate_client);
+    try std.testing.expectEqual(@as(u8, 0), resident.rotate_length);
     const ready = try waitRotationTest(&resident, -1, 0);
     try std.testing.expect(!ready.rotate);
 }
