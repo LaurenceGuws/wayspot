@@ -3,7 +3,8 @@ const std = @import("std");
 const wattle = @import("wattle_panel_window");
 const render = @import("wattle_render");
 const Shell = @import("runtime.zig");
-const Presentation = @import("presentation.zig");
+const View = @import("view.zig");
+const Presentation = @import("presentation.zig").Renderer(Shell.Action, Shell.Image);
 const Preview = @import("../portal/preview.zig");
 const Name = @import("../surface_name.zig");
 const Self = @This();
@@ -68,15 +69,16 @@ fn compose(self: *Self, vm: *Shell.Runtime, names: []const Name) !void {
 }
 
 fn paint(self: *Self, frame: Window.Frame) !void {
-    var inputs: [Shell.Frame.max_nodes]Presentation.NodeInput = @splat(.{});
-    if (self.screenshot) |raster| {
-        for (self.view.nodes[0..self.view.count], inputs[0..self.view.count]) |node, *input| {
+    var inputs: [View.max_nodes]Presentation.NodeInput = @splat(.{});
+    for (self.view.tree.nodes[0..self.view.tree.count], inputs[0..self.view.tree.count]) |node, *input| {
+        input.mask = try Shell.controlMask(node, frame.scale);
+        if (self.screenshot) |raster| {
             if (node.image != null and node.image.? == .screenshot) input.pixels = .{ .bytes = raster.pixels, .width = raster.size.width, .height = raster.size.height };
         }
     }
     try self.presentation.paint(.{
-        .view = &self.view,
-        .input = inputs[0..self.view.count],
+        .view = &self.view.tree,
+        .input = inputs[0..self.view.tree.count],
         .pointer = self.pointer,
     }, try Presentation.Frame.init(frame.pixels, .{ .width = frame.logical.width, .height = frame.logical.height }, .{ .width = frame.layout.extent.width, .height = frame.layout.extent.height }, frame.layout.stride, frame.scale));
 }

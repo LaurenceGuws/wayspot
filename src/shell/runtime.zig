@@ -10,7 +10,6 @@ pub const ControlIcons = Icons.Catalog(&.{
 });
 /// Exact raster sizes available to the shell’s CPU painter.
 pub const control_icon_sizes = Icons.sizes;
-const Semantics = @import("wattle_ui").semantics;
 const View = @import("view.zig");
 const Snapshot = @import("snapshot.zig");
 const Snowman = @import("../snowman.zig");
@@ -75,7 +74,7 @@ pub const Popup = struct {
     gap: ?u8 = null,
     radius: u32 = 0,
     corner_style: Render.CornerStyle = .circular,
-    border: ?Layer.Border = null,
+    border: ?View.Border = null,
     height_for_rows: ?Lua.Callback,
     view: Lua.Callback,
     on_key: Lua.Callback,
@@ -88,7 +87,7 @@ pub const Popup = struct {
         var gap: ?u8 = null;
         var radius: u32 = 0;
         var corner_style: Render.CornerStyle = .circular;
-        var border: ?Layer.Border = null;
+        var border: ?View.Border = null;
         var height_for_rows: ?Lua.Callback = null;
         var view: ?Lua.Callback = null;
         var on_key: ?Lua.Callback = null;
@@ -104,27 +103,27 @@ pub const Popup = struct {
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (eq(key, "width")) {
-                width = try number(entry.value, 2048);
-            } else if (eq(key, "height")) {
-                height = try number(entry.value, 2048);
-            } else if (eq(key, "gap")) {
-                gap = @intCast(try number(entry.value, 64));
-            } else if (eq(key, "radius")) {
-                radius = try number(entry.value, 64);
-            } else if (eq(key, "corner_style")) {
+            if (View.eq(key, "width")) {
+                width = try View.number(entry.value, 2048);
+            } else if (View.eq(key, "height")) {
+                height = try View.number(entry.value, 2048);
+            } else if (View.eq(key, "gap")) {
+                gap = @intCast(try View.number(entry.value, 64));
+            } else if (View.eq(key, "radius")) {
+                radius = try View.number(entry.value, 64);
+            } else if (View.eq(key, "corner_style")) {
                 corner_style = std.meta.stringToEnum(Render.CornerStyle, entry.value.string() orelse return error.ExpectedString) orelse return error.CornerStyle;
-            } else if (eq(key, "border")) {
-                border = try Layer.Border.parse(entry.value);
-            } else if (eq(key, "height_for_rows")) {
+            } else if (View.eq(key, "border")) {
+                border = try View.Border.parse(entry.value);
+            } else if (View.eq(key, "height_for_rows")) {
                 height_for_rows = try vm.retain(entry.value);
-            } else if (eq(key, "view")) {
+            } else if (View.eq(key, "view")) {
                 view = try vm.retain(entry.value);
-            } else if (eq(key, "on_key")) {
+            } else if (View.eq(key, "on_key")) {
                 on_key = try vm.retain(entry.value);
-            } else if (eq(key, "on_scroll")) {
+            } else if (View.eq(key, "on_scroll")) {
                 on_scroll = try vm.retain(entry.value);
-            } else if (eq(key, "key_repeat")) {
+            } else if (View.eq(key, "key_repeat")) {
                 key_repeat = try Repeat.parse(entry.value);
             } else return error.UnknownField;
         }
@@ -165,7 +164,7 @@ pub const Popup = struct {
         // reason: The protected callback consumes the bounded visible-row argument.
         _ = try vm.run(try std.fmt.bufPrint(&source, "return {d}", .{rows}));
         defer vm.discardResult();
-        const height = try number(try vm.callWithResult(measure, 10_000), spec.height);
+        const height = try View.number(try vm.callWithResult(measure, 10_000), spec.height);
         return if (height != 0) height else error.PopupConfig;
     }
 };
@@ -194,7 +193,7 @@ pub const max_surfaces = 8;
 pub const Layer = struct {
     output: ?[]const u8 = null,
     monospace_font: ?[]const u8 = null,
-    edge: ?Edge = .bottom,
+    edge: ?View.Edge = .bottom,
     cover_output: bool = false,
     transparent: bool = false,
     level: enum { background, bottom, top, overlay } = .top,
@@ -208,39 +207,12 @@ pub const Layer = struct {
     reserve_gap: u32 = 0,
     radius: u32 = 0,
     corner_style: Render.CornerStyle = .circular,
-    border: ?Border = null,
+    border: ?View.Border = null,
     view: Lua.Callback,
     on_key: ?Lua.Callback = null,
     on_scroll: ?Lua.Callback = null,
     key_repeat: Repeat = .off,
     popup: ?Popup = null,
-
-    /// An anchored layer edge. A null edge centers a fixed-size layer.
-    pub const Edge = enum { top, bottom, left, right };
-
-    /// Caller-authored inset border shared by layer and popup roles.
-    pub const Border = struct {
-        width: u32,
-        color: u32,
-
-        fn parse(value: Lua.Value) !Border {
-            var width: ?u32 = null;
-            var color: ?u32 = null;
-            var fields = try value.table();
-            defer fields.deinit();
-            while (fields.next()) |entry| {
-                const key = entry.key.string() orelse return error.LayerBorder;
-                if (eq(key, "width")) {
-                    width = try number(entry.value, 64);
-                } else if (eq(key, "color")) {
-                    color = try number(entry.value, 0xffffff);
-                } else return error.LayerBorder;
-            }
-            const thickness = width orelse return error.LayerBorder;
-            if (thickness == 0) return error.LayerBorder;
-            return .{ .width = thickness, .color = color orelse return error.LayerBorder };
-        }
-    };
 
     /// Whether the role needs alpha buffers and a whole-viewport finish.
     pub fn hasFrameFinish(self: Layer) bool {
@@ -259,55 +231,55 @@ pub const Layer = struct {
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (eq(key, "view")) {
+            if (View.eq(key, "view")) {
                 config.view = try vm.retain(entry.value);
                 has_render = true;
-            } else if (eq(key, "on_key")) {
+            } else if (View.eq(key, "on_key")) {
                 config.on_key = try vm.retain(entry.value);
-            } else if (eq(key, "on_scroll")) {
+            } else if (View.eq(key, "on_scroll")) {
                 config.on_scroll = try vm.retain(entry.value);
-            } else if (eq(key, "key_repeat")) {
+            } else if (View.eq(key, "key_repeat")) {
                 config.key_repeat = try Repeat.parse(entry.value);
-            } else if (eq(key, "popup")) {
+            } else if (View.eq(key, "popup")) {
                 config.popup = try Popup.parse(vm, entry.value);
-            } else if (eq(key, "output")) {
-                config.output = try allocator.dupe(u8, try checkedText(entry.value, 96));
-            } else if (eq(key, "monospace_font")) {
-                const path = try checkedText(entry.value, 1024);
+            } else if (View.eq(key, "output")) {
+                config.output = try allocator.dupe(u8, try View.checkedText(entry.value, 96));
+            } else if (View.eq(key, "monospace_font")) {
+                const path = try View.checkedText(entry.value, 1024);
                 if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.ViewFontPath;
                 config.monospace_font = try allocator.dupe(u8, path);
-            } else if (eq(key, "edge")) {
+            } else if (View.eq(key, "edge")) {
                 const edge = entry.value.string() orelse return error.ExpectedString;
-                config.edge = if (eq(edge, "center")) null else std.meta.stringToEnum(Edge, edge) orelse return error.LayerEdge;
-            } else if (eq(key, "level")) {
+                config.edge = if (View.eq(edge, "center")) null else std.meta.stringToEnum(View.Edge, edge) orelse return error.LayerEdge;
+            } else if (View.eq(key, "level")) {
                 config.level = std.meta.stringToEnum(@FieldType(Layer, "level"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerConfig;
-            } else if (eq(key, "align")) {
+            } else if (View.eq(key, "align")) {
                 config.alignment = std.meta.stringToEnum(@FieldType(Layer, "alignment"), entry.value.string() orelse return error.ExpectedString) orelse return error.LayerConfig;
-            } else if (eq(key, "cover_output")) {
+            } else if (View.eq(key, "cover_output")) {
                 config.cover_output = entry.value.boolean() orelse return error.ExpectedBoolean;
-            } else if (eq(key, "transparent")) {
+            } else if (View.eq(key, "transparent")) {
                 config.transparent = entry.value.boolean() orelse return error.ExpectedBoolean;
-            } else if (eq(key, "reserve")) {
+            } else if (View.eq(key, "reserve")) {
                 config.reserve = entry.value.boolean() orelse return error.ExpectedBoolean;
-            } else if (eq(key, "reserve_gap")) {
-                config.reserve_gap = try number(entry.value, 64);
-            } else if (eq(key, "radius")) {
-                config.radius = try number(entry.value, 64);
-            } else if (eq(key, "border")) {
-                config.border = try Border.parse(entry.value);
-            } else if (eq(key, "corner_style")) {
+            } else if (View.eq(key, "reserve_gap")) {
+                config.reserve_gap = try View.number(entry.value, 64);
+            } else if (View.eq(key, "radius")) {
+                config.radius = try View.number(entry.value, 64);
+            } else if (View.eq(key, "border")) {
+                config.border = try View.Border.parse(entry.value);
+            } else if (View.eq(key, "corner_style")) {
                 config.corner_style = std.meta.stringToEnum(Render.CornerStyle, entry.value.string() orelse return error.ExpectedString) orelse return error.CornerStyle;
-            } else if (eq(key, "width") or eq(key, "height")) {
-                const fill = if (entry.value.string()) |text| eq(text, "fill") else false;
-                if (eq(key, "width")) {
+            } else if (View.eq(key, "width") or View.eq(key, "height")) {
+                const fill = if (entry.value.string()) |text| View.eq(text, "fill") else false;
+                if (View.eq(key, "width")) {
                     config.fill_width = fill;
-                    if (!fill) config.width = try number(entry.value, 8192);
+                    if (!fill) config.width = try View.number(entry.value, 8192);
                 } else {
                     config.fill_height = fill;
-                    if (!fill) config.height = try number(entry.value, 8192);
+                    if (!fill) config.height = try View.number(entry.value, 8192);
                 }
-            } else if (eq(key, "margin")) {
-                config.margin = try number(entry.value, 64);
+            } else if (View.eq(key, "margin")) {
+                config.margin = try View.number(entry.value, 64);
             } else return error.UnknownField;
         }
         if (config.cover_output and config.edge != null) return error.LayerConfig;
@@ -361,20 +333,20 @@ pub const Toplevel = struct {
         defer fields.deinit();
         while (fields.next()) |entry| {
             const key = entry.key.string() orelse return error.ExpectedConfigKey;
-            if (eq(key, "title") or eq(key, "app_id")) {
-                const label = try checkedText(entry.value, 128);
+            if (View.eq(key, "title") or View.eq(key, "app_id")) {
+                const label = try View.checkedText(entry.value, 128);
                 if (label.len == 0 or std.mem.indexOfScalar(u8, label, 0) != null) return error.WindowConfig;
                 const text = try allocator.dupeSentinel(u8, label, 0);
-                if (eq(key, "title")) title = text else app_id = text;
-            } else if (eq(key, "width")) {
-                width = try number(entry.value, 4096);
-            } else if (eq(key, "height")) {
-                height = try number(entry.value, 4096);
-            } else if (eq(key, "view")) {
+                if (View.eq(key, "title")) title = text else app_id = text;
+            } else if (View.eq(key, "width")) {
+                width = try View.number(entry.value, 4096);
+            } else if (View.eq(key, "height")) {
+                height = try View.number(entry.value, 4096);
+            } else if (View.eq(key, "view")) {
                 view = try vm.retain(entry.value);
-            } else if (eq(key, "on_key")) {
+            } else if (View.eq(key, "on_key")) {
                 on_key = try vm.retain(entry.value);
-            } else if (eq(key, "on_scroll")) {
+            } else if (View.eq(key, "on_scroll")) {
                 on_scroll = try vm.retain(entry.value);
             } else return error.UnknownField;
         }
@@ -434,42 +406,30 @@ pub const Action = union(enum) {
     search_caret,
 };
 
-/// The shell's two font roles. Renderers own their actual painter instances.
-pub const Font = enum { ui, monospace };
+/// Asset handles admitted by the resident capability catalogue.
+pub const Image = union(enum) { tray: u32, app: u32, clipboard: u64, screenshot, control: Icons.Name };
+/// Resident-owned typed node; the renderer sees only its common view fields.
+pub const Node = View.Node(Action, Image);
+const ViewFrame = View.Frame(Action, Image);
 
-/// One copied rectangle with optional paint, text, and click action.
-pub const Node = struct {
-    x: u32 = 0,
-    y: u32 = 0,
-    width: u32 = 0,
-    height: u32 = 0,
-    /// Explicit logical top, right, bottom, left; null preserves legacy text inset.
-    padding: ?[4]u32 = null,
-    radius: u32 = 0,
-    corner_style: Render.CornerStyle = .circular,
-    fill: ?u32 = null,
-    fill_opacity: u8 = 255,
-    hover: ?u32 = null,
-    expanded_fill: ?u32 = null,
-    selection_fill: ?u32 = null,
-    color: u32 = 0xffffff,
-    text_align: enum { left, center, right } = .center,
-    overflow: enum { clip, ellipsis } = .clip,
-    font: Font = .ui,
-    bytes: [View.text_capacity]u8 = undefined,
-    len: usize = 0,
-    action: ?Action = null,
-    semantic: ?Semantics.Control = null,
-    secondary_menu: ?u32 = null,
-    image: ?union(enum) { tray: u32, app: u32, clipboard: u64, screenshot, control: Icons.Name } = null,
-};
+/// Resolve a static control icon at the authored inner size and output scale.
+pub fn controlMask(node: Node, scale: u32) !?Render.PixelView {
+    const image = node.image orelse return null;
+    if (image != .control) return null;
+    const width = if (node.padding) |pad| node.width - pad[1] - pad[3] else node.width;
+    const height = if (node.padding) |pad| node.height - pad[0] - pad[2] else node.height;
+    const side = @min(width, height);
+    const wanted: i32 = @intCast((@as(u64, side) * scale + 60) / 120);
+    var raster = control_icon_sizes[0];
+    for (control_icon_sizes[1..]) |size| {
+        if (@abs(@as(i32, size) - wanted) < @abs(@as(i32, raster) - wanted)) raster = size;
+    }
+    return try ControlIcons.view(image.control, raster);
+}
 
 /// Bounded, validated geometry shared by painting and hit testing.
 pub const Frame = struct {
-    /// Capacity shared with the Lua frame compiler.
-    pub const max_nodes = 64;
-    nodes: [max_nodes]Node = undefined,
-    count: usize = 0,
+    tree: ViewFrame = .{},
     snowman: bool = false,
     notifications: bool = false,
     active_notification: bool = false,
@@ -521,7 +481,7 @@ pub const Frame = struct {
         {
             var field = try value.field("clipboard_offset");
             defer field.deinit();
-            if (field.value) |raw| frame.clipboard_offset = try number(raw, std.math.maxInt(u32));
+            if (field.value) |raw| frame.clipboard_offset = try View.number(raw, std.math.maxInt(u32));
         }
         {
             var field = try value.field("clipboard_preview");
@@ -543,7 +503,7 @@ pub const Frame = struct {
         {
             var field = try value.field("apps_offset");
             defer field.deinit();
-            if (field.value) |raw| frame.apps_offset = try number(raw, @import("../apps/catalog.zig").app_capacity);
+            if (field.value) |raw| frame.apps_offset = try View.number(raw, @import("../apps/catalog.zig").app_capacity);
         }
         {
             var field = try value.field("icon_requests");
@@ -555,103 +515,63 @@ pub const Frame = struct {
                 frame.icon_count += 1;
             }
         }
-        var nodes = try value.field("nodes");
-        defer nodes.deinit();
-        var items = try (nodes.value orelse return error.ExpectedTable).array(frame.nodes.len);
-        defer items.deinit();
-        while (items.next()) |value_node| {
-            var node: Node = .{};
-            var search_field = false;
-            var fields = try value_node.table();
-            defer fields.deinit();
-            while (fields.next()) |entry| {
-                const key = entry.key.string() orelse return error.ExpectedConfigKey;
-                if (eq(key, "text")) {
-                    const label = try checkedText(entry.value, node.bytes.len);
-                    @memcpy(node.bytes[0..label.len], label);
-                    node.len = label.len;
-                } else if (eq(key, "semantic_name")) {
-                    const name = try Semantics.Name.init(entry.value.string() orelse return error.ExpectedString);
-                    node.semantic = .{ .name = name, .role = .button };
-                } else if (eq(key, "search_field")) {
-                    search_field = entry.value.boolean() orelse return error.ExpectedBoolean;
-                } else if (eq(key, "padding")) {
-                    var sides = try entry.value.array(4);
-                    defer sides.deinit();
-                    var inset: [4]u32 = undefined;
-                    for (&inset) |*side| side.* = try number(sides.next() orelse return error.ViewPadding, 8192);
-                    node.padding = inset;
-                } else if (eq(key, "font")) {
-                    node.font = std.meta.stringToEnum(Font, entry.value.string() orelse return error.ExpectedString) orelse return error.ViewFont;
-                } else if (eq(key, "overflow")) {
-                    node.overflow = std.meta.stringToEnum(@FieldType(Node, "overflow"), entry.value.string() orelse return error.ExpectedString) orelse return error.TextOverflow;
-                } else if (eq(key, "text_align")) {
-                    const alignment = entry.value.string() orelse return error.ExpectedString;
-                    node.text_align = std.meta.stringToEnum(@FieldType(Node, "text_align"), alignment) orelse return error.TextAlignment;
-                } else if (eq(key, "action")) {
-                    node.action = try action(entry.value);
-                } else if (eq(key, "secondary")) {
-                    const secondary = try action(entry.value);
-                    if (secondary != .tray_menu) return error.ViewAction;
-                    node.secondary_menu = secondary.tray_menu;
-                } else if (eq(key, "image")) {
-                    if (node.image != null) return error.MultipleImageSources;
-                    node.image = .{ .tray = try number(entry.value, std.math.maxInt(u32)) };
-                } else if (eq(key, "clipboard_image")) {
-                    if (node.image != null) return error.MultipleImageSources;
-                    node.image = .{ .clipboard = std.math.cast(u64, entry.value.integer() orelse return error.ExpectedInteger) orelse return error.ViewValueBounds };
-                } else if (eq(key, "screenshot_image")) {
-                    if (node.image != null) return error.MultipleImageSources;
-                    if (!(entry.value.boolean() orelse return error.ExpectedBoolean)) return error.ViewValueBounds;
-                    node.image = .screenshot;
-                } else if (eq(key, "app_image")) {
-                    if (node.image != null) return error.MultipleImageSources;
-                    node.image = .{ .app = try number(entry.value, std.math.maxInt(u32)) };
-                } else if (eq(key, "control_icon")) {
-                    if (node.image != null) return error.MultipleImageSources;
-                    node.image = .{ .control = try ControlIcons.lookup(entry.value.string() orelse return error.ExpectedString) };
-                } else if (eq(key, "fill_opacity")) {
-                    node.fill_opacity = @intCast(try number(entry.value, 255));
-                } else if (eq(key, "corner_style")) {
-                    const style = entry.value.string() orelse return error.ExpectedString;
-                    node.corner_style = std.meta.stringToEnum(Render.CornerStyle, style) orelse return error.CornerStyle;
-                } else {
-                    matched: {
-                        inline for (.{ "x", "y", "width", "height", "radius", "fill", "hover", "expanded_fill", "color", "selection_fill" }) |field| {
-                            if (eq(key, field)) {
-                                const color_field = eq(field, "fill") or eq(field, "hover") or eq(field, "expanded_fill") or eq(field, "color") or eq(field, "selection_fill");
-                                @field(node, field) = try number(entry.value, if (color_field) 0xffffff else 8192);
-                                break :matched;
-                            }
-                        }
-                        return error.UnknownField;
-                    }
-                }
-            }
-            if (node.width == 0 or node.height == 0 or node.x + node.width > width or node.y + node.height > height)
-                return error.NodeOutOfBounds;
-            if (node.padding) |pad| {
-                if (pad[1] + pad[3] >= node.width or pad[0] + pad[2] >= node.height) return error.ViewPadding;
-            }
-            if (node.secondary_menu) |item| {
-                const primary = node.action orelse return error.ViewAction;
-                const same_item = switch (primary) {
-                    .tray_activate => |id| id == item,
-                    .tray_menu => |id| id == item,
-                    else => false,
-                };
-                if (!same_item) return error.ViewAction;
-            }
-            if (search_field) {
-                if (frame.search_field or node.action != null or node.image != null) return error.ViewAction;
-                frame.search_field = true;
-                node.action = .search_caret;
-            }
-            if (node.semantic != null and (node.action == null or search_field)) return error.ViewAction;
-            frame.nodes[frame.count] = node;
-            frame.count += 1;
-        }
+        var context: Decode = .{ .frame = &frame };
+        frame.tree = try ViewFrame.read(value, width, height, Decode, &context);
         return frame;
+    }
+};
+
+const Decode = struct {
+    frame: *Frame,
+    search_field: bool = false,
+
+    /// Resolve one resident action or asset field.
+    pub fn field(self: *Decode, node: *Node, key: []const u8, value: Lua.Value) !void {
+        if (View.eq(key, "search_field")) {
+            self.search_field = value.boolean() orelse return error.ExpectedBoolean;
+        } else if (View.eq(key, "action")) {
+            node.action = try action(value);
+        } else if (View.eq(key, "secondary")) {
+            const secondary = try action(value);
+            if (secondary != .tray_menu) return error.ViewAction;
+            node.secondary_id = secondary.tray_menu;
+        } else if (View.eq(key, "image")) {
+            if (node.image != null) return error.MultipleImageSources;
+            node.image = .{ .tray = try View.number(value, std.math.maxInt(u32)) };
+        } else if (View.eq(key, "clipboard_image")) {
+            if (node.image != null) return error.MultipleImageSources;
+            node.image = .{ .clipboard = std.math.cast(u64, value.integer() orelse return error.ExpectedInteger) orelse return error.ViewValueBounds };
+        } else if (View.eq(key, "screenshot_image")) {
+            if (node.image != null) return error.MultipleImageSources;
+            if (!(value.boolean() orelse return error.ExpectedBoolean)) return error.ViewValueBounds;
+            node.image = .screenshot;
+        } else if (View.eq(key, "app_image")) {
+            if (node.image != null) return error.MultipleImageSources;
+            node.image = .{ .app = try View.number(value, std.math.maxInt(u32)) };
+        } else if (View.eq(key, "control_icon")) {
+            if (node.image != null) return error.MultipleImageSources;
+            node.image = .{ .control = try ControlIcons.lookup(value.string() orelse return error.ExpectedString) };
+        } else return error.UnknownField;
+    }
+
+    /// Validate the resident-specific combination before admitting a node.
+    pub fn finish(self: *Decode, node: *Node) !void {
+        if (node.secondary_id) |item| {
+            const primary = node.action orelse return error.ViewAction;
+            const same_item = switch (primary) {
+                .tray_activate => |id| id == item,
+                .tray_menu => |id| id == item,
+                else => false,
+            };
+            if (!same_item) return error.ViewAction;
+        }
+        if (self.search_field) {
+            if (self.frame.search_field or node.action != null or node.image != null) return error.ViewAction;
+            self.frame.search_field = true;
+            node.action = .search_caret;
+        }
+        if (node.semantic != null and (node.action == null or self.search_field)) return error.ViewAction;
+        self.search_field = false;
     }
 };
 
@@ -762,7 +682,7 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
         errdefer spec.release(allocator, vm);
         const name = spec.output orelse return error.LayerOutputRequired;
         for (layers.items[0..layers.count]) |earlier| {
-            if (eq(name, earlier.output.?)) return error.DuplicateLayerOutput;
+            if (View.eq(name, earlier.output.?)) return error.DuplicateLayerOutput;
         }
         layers.items[layers.count] = spec;
         layers.count += 1;
@@ -791,7 +711,7 @@ pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: Snapshot.State) 
     const vm = &runtime.vm;
     var storage: [Snapshot.capacity]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try Snapshot.write(&out, state, Frame.max_nodes);
+    try Snapshot.write(&out, state, View.max_nodes);
     // zig-audit: acknowledge discard
     // reason: The retained callback consumes this protected chunk's result slot.
     _ = try vm.run(out.buffered());
@@ -838,30 +758,13 @@ pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
     while (fields.next()) |entry| {
         if (effect != .none) return error.InvalidKeyEffect;
         const name = entry.key.string() orelse return error.ExpectedConfigKey;
-        if (eq(name, "action")) {
+        if (View.eq(name, "action")) {
             effect = .{ .activate = try action(entry.value) };
         } else if (entry.value.boolean() == true) {
-            effect = if (eq(name, "redraw")) .redraw else if (eq(name, "leave")) .leave else if (eq(name, "clear_field")) .clear_field else return error.UnknownField;
+            effect = if (View.eq(name, "redraw")) .redraw else if (View.eq(name, "leave")) .leave else if (View.eq(name, "clear_field")) .clear_field else return error.UnknownField;
         } else return error.InvalidKeyEffect;
     }
     return if (key.repeated and effect != .redraw) .none else effect;
-}
-
-fn eq(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-
-fn number(value: Lua.Value, max: u32) !u32 {
-    const n = value.integer() orelse return error.ExpectedInteger;
-    if (n < 0 or n > max) return error.ViewValueBounds;
-    return @intCast(n);
-}
-
-fn checkedText(value: Lua.Value, max: usize) ![]const u8 {
-    const bytes = value.string() orelse return error.ExpectedString;
-    if (bytes.len == 0 or bytes.len > max or !std.unicode.utf8ValidateSlice(bytes)) return error.ViewTextBounds;
-    for (bytes) |b| if (b < 32 or b == 127) return error.ViewTextBounds;
-    return bytes;
 }
 
 fn appId(value: Lua.Value) !AppId {
@@ -895,31 +798,31 @@ fn action(value: Lua.Value) !Action {
     var launcher_align: ?@FieldType(SurfaceAction, "launcher_align") = null;
     while (fields.next()) |entry| {
         const key = entry.key.string() orelse return error.ExpectedConfigKey;
-        if (eq(key, "kind")) {
+        if (View.eq(key, "kind")) {
             kind = std.meta.stringToEnum(Kind, entry.value.string() orelse return error.ExpectedString);
-        } else if (eq(key, "id")) {
+        } else if (View.eq(key, "id")) {
             const n = entry.value.integer() orelse return error.ExpectedInteger;
             if (n < 0) return error.ViewAction;
             id = @intCast(n);
-        } else if (eq(key, "generation")) {
+        } else if (View.eq(key, "generation")) {
             const n = entry.value.integer() orelse return error.ExpectedInteger;
             if (n <= 0) return error.ViewAction;
             generation = @intCast(n);
-        } else if (eq(key, "row")) {
+        } else if (View.eq(key, "row")) {
             row = std.math.cast(i32, entry.value.integer() orelse return error.ExpectedInteger) orelse return error.ViewAction;
-        } else if (eq(key, "desktop_id")) {
+        } else if (View.eq(key, "desktop_id")) {
             desktop_id = try appId(entry.value);
-        } else if (eq(key, "surface_name")) {
+        } else if (View.eq(key, "surface_name")) {
             surface_name = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
-        } else if (eq(key, "resize_edge")) {
+        } else if (View.eq(key, "resize_edge")) {
             resize = std.meta.stringToEnum(Resize, entry.value.string() orelse return error.ExpectedString) orelse return error.ViewAction;
-        } else if (eq(key, "launcher_gap")) {
-            launcher_gap = @intCast(try number(entry.value, 64));
-        } else if (eq(key, "launcher_align")) {
+        } else if (View.eq(key, "launcher_gap")) {
+            launcher_gap = @intCast(try View.number(entry.value, 64));
+        } else if (View.eq(key, "launcher_align")) {
             launcher_align = std.meta.stringToEnum(@FieldType(SurfaceAction, "launcher_align"), entry.value.string() orelse return error.ExpectedString) orelse return error.ViewAction;
-        } else if (eq(key, "mode")) {
+        } else if (View.eq(key, "mode")) {
             var capture: Capture = .{};
-            const bytes = try checkedText(entry.value, capture.bytes.len);
+            const bytes = try View.checkedText(entry.value, capture.bytes.len);
             @memcpy(capture.bytes[0..bytes.len], bytes);
             capture.len = @intCast(bytes.len);
             mode = capture;

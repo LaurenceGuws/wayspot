@@ -19,6 +19,7 @@ const Watcher = @import("tray/watcher.zig").Watcher;
 const TrayFeed = @import("tray/feed.zig").Feed;
 const LayerSurface = @import("shell/layers.zig");
 const Shell = @import("shell/runtime.zig");
+const View = @import("shell/view.zig");
 const Snapshot = @import("shell/snapshot.zig");
 const Lua = @import("lua_mod");
 const Applications = @import("apps/desktop_files.zig");
@@ -1364,18 +1365,18 @@ test "Lua modules author geometry and focus intent from the active desktop" {
     snapshot.windows[1].bytes[0] = '3';
     const fallback = try Shell.renderFrame(&vm, config.layer.?, null);
     try t.expect(fallback.snowman);
-    try t.expectEqualStrings("offline", fallback.nodes[0].bytes[0..fallback.nodes[0].len]);
+    try t.expectEqualStrings("offline", fallback.tree.nodes[0].bytes[0..fallback.tree.nodes[0].len]);
     const first = try Shell.renderFrame(&vm, config.layer.?, &snapshot);
     try t.expect(first.snowman);
-    try t.expectEqual(2, first.count);
-    try t.expectEqualStrings(title, first.nodes[0].bytes[0..first.nodes[0].len]);
-    try t.expectEqual(20, first.nodes[1].y);
-    try t.expectEqual(3, first.nodes[1].action.?.focus.id);
-    try t.expectEqual(0x123456, first.nodes[1].fill.?);
+    try t.expectEqual(2, first.tree.count);
+    try t.expectEqualStrings(title, first.tree.nodes[0].bytes[0..first.tree.nodes[0].len]);
+    try t.expectEqual(20, first.tree.nodes[1].y);
+    try t.expectEqual(3, first.tree.nodes[1].action.?.focus.id);
+    try t.expectEqual(0x123456, first.tree.nodes[1].fill.?);
     snapshot.focused = 2;
     const next = try Shell.renderFrame(&vm, config.layer.?, &snapshot);
-    try t.expectEqual(0x123456, next.nodes[0].fill.?);
-    try t.expectEqual(0x444444, next.nodes[1].fill.?);
+    try t.expectEqual(0x123456, next.tree.nodes[0].fill.?);
+    try t.expectEqual(0x444444, next.tree.nodes[1].fill.?);
 }
 
 test "Lua shell rejects a filesystem import and invalid views" {
@@ -1408,7 +1409,7 @@ test "importing the catalogue or a source does not open a feed unless a view rea
     );
     const frame = try Shell.renderFrame(&vm, config.layer.?, null);
     try t.expect(!frame.snowman);
-    try t.expectEqualStrings("Wattle only", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectEqualStrings("Wattle only", frame.tree.nodes[0].bytes[0..frame.tree.nodes[0].len]);
 }
 
 test "Lua output factory fits two named layers and views see configured logical size" {
@@ -1441,9 +1442,9 @@ test "Lua output factory fits two named layers and views see configured logical 
     try t.expect(layers.items[0].fill_width and layers.items[1].fill_width);
     const first = try Shell.renderSized(&vm, layers.items[0], 1264, 44, null);
     const second = try Shell.renderSized(&vm, layers.items[1], 1008, 44, null);
-    try t.expectEqualStrings("left:1264", first.nodes[0].bytes[0..first.nodes[0].len]);
-    try t.expectEqualStrings("right:1008", second.nodes[0].bytes[0..second.nodes[0].len]);
-    try t.expectEqual(1008, second.nodes[0].width);
+    try t.expectEqualStrings("left:1264", first.tree.nodes[0].bytes[0..first.tree.nodes[0].len]);
+    try t.expectEqualStrings("right:1008", second.tree.nodes[0].bytes[0..second.tree.nodes[0].len]);
+    try t.expectEqual(1008, second.tree.nodes[0].width);
     for (layers.items[0..layers.count]) |spec| spec.release(arena.allocator(), &vm.vm);
     var healthy: ?Shell.Layer = null;
     defer if (healthy) |spec| spec.release(t.allocator, &vm.vm);
@@ -1464,7 +1465,7 @@ test "Lua output factory fits two named layers and views see configured logical 
         for (candidate.items[0..candidate.count], outputs) |spec, output|
             try t.expectEqualStrings(output.name, spec.output.?);
         const frame = try Shell.renderSized(&vm, healthy.?, 1008, 44, null);
-        try t.expectEqualStrings("HDMI-A-1:1008", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+        try t.expectEqualStrings("HDMI-A-1:1008", frame.tree.nodes[0].bytes[0..frame.tree.nodes[0].len]);
     }
 }
 
@@ -1494,13 +1495,13 @@ test "Lua key can return the same focus target as a painted button" {
     );
     const layer = config.layer.?;
     const view = try Shell.render(&vm, layer, .{ .width = 600, .height = 44, .keyboard_focused = true });
-    try t.expectEqualStrings("focused", view.nodes[0].bytes[0..view.nodes[0].len]);
+    try t.expectEqualStrings("focused", view.tree.nodes[0].bytes[0..view.tree.nodes[0].len]);
     const on_key = layer.on_key.?;
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Right" })) == .none);
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Tab" })) == .redraw);
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Escape" })) == .leave);
     const intent = try Shell.onKey(&vm, on_key, .{ .name = "Return" });
-    try t.expectEqual(view.nodes[0].action.?, intent.activate);
+    try t.expectEqual(view.tree.nodes[0].action.?, intent.activate);
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Return", .pressed = true, .repeated = true })) == .none);
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Escape", .pressed = true, .repeated = true })) == .none);
     try t.expect((try Shell.onKey(&vm, on_key, .{ .name = "Tab", .pressed = true, .repeated = true })) == .redraw);
@@ -1525,13 +1526,13 @@ test "notification count is demand tracked and distinguishes zero from unavailab
     var state: Snapshot.State = .{ .width = 80, .height = 30 };
     const offline = try Shell.render(&vm, spec, state);
     try t.expect(offline.notifications and !offline.snowman);
-    try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
+    try t.expectEqualStrings("unavailable", offline.tree.nodes[0].bytes[0..offline.tree.nodes[0].len]);
     state.notification_count = 0;
     const empty = try Shell.render(&vm, spec, state);
-    try t.expectEqualStrings("0", empty.nodes[0].bytes[0..empty.nodes[0].len]);
+    try t.expectEqualStrings("0", empty.tree.nodes[0].bytes[0..empty.tree.nodes[0].len]);
     state.notification_count = 1;
     const active = try Shell.render(&vm, spec, state);
-    try t.expectEqualStrings("1", active.nodes[0].bytes[0..active.nodes[0].len]);
+    try t.expectEqualStrings("1", active.tree.nodes[0].bytes[0..active.tree.nodes[0].len]);
 }
 
 test "Lua tray rows and Back keep private targets across paint and keys" {
@@ -1586,28 +1587,28 @@ test "Lua tray rows and Back keep private targets across paint and keys" {
     const layer = config.layer.?;
     const state: Snapshot.State = .{ .width = 80, .height = 30, .tray_feed = &feed, .tray = &feed.snapshot };
     const root = try Shell.render(&vm, layer, state);
-    const child = root.nodes[0].action.?.tray_navigate;
+    const child = root.tree.nodes[0].action.?.tray_navigate;
     try t.expectEqual(42, child.item);
     try t.expectEqual(8, child.generation);
     try t.expectEqual(11, child.direction.child);
     try t.expectEqualStrings("One\nTwo", snapshot.layout.rows[0].text());
-    try t.expectEqual(root.nodes[0].action.?, (try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })).activate);
+    try t.expectEqual(root.tree.nodes[0].action.?, (try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })).activate);
     const same_menu = try Shell.render(&vm, layer, state);
-    try t.expectEqual(root.nodes[0].action.?, same_menu.nodes[0].action.?);
+    try t.expectEqual(root.tree.nodes[0].action.?, same_menu.tree.nodes[0].action.?);
     snapshot.generation = 9;
     snapshot.depth = 1;
     snapshot.layout.parent = 11;
     snapshot.layout.rows[0] = .{ .id = 22 };
     const submenu = try Shell.render(&vm, layer, state);
-    try t.expect(submenu.nodes[0].action.?.tray_navigate.direction == .back);
-    try t.expectEqual(submenu.nodes[0].action.?, (try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })).activate);
+    try t.expect(submenu.tree.nodes[0].action.?.tray_navigate.direction == .back);
+    try t.expectEqual(submenu.tree.nodes[0].action.?, (try Shell.onKey(&vm, layer.on_key.?, .{ .name = "Return" })).activate);
     try t.expectError(error.ScriptRejected, Shell.onKey(&vm, layer.on_key.?, .{ .name = "Space" }));
     snapshot.generation = 10;
     snapshot.depth = 0;
     snapshot.layout.parent = 0;
     snapshot.layout.rows[0] = .{ .id = 11, .submenu = true };
     const returned = try Shell.render(&vm, layer, state);
-    try t.expectEqual(11, returned.nodes[0].action.?.tray_navigate.direction.child);
+    try t.expectEqual(11, returned.tree.nodes[0].action.?.tray_navigate.direction.child);
 }
 
 test "Lua tray image and click share a registration id without exposing its transport" {
@@ -1638,22 +1639,22 @@ test "Lua tray image and click share a registration id without exposing its tran
     const spec = config.layer.?;
     const offline = try Shell.render(&vm, spec, .{ .width = 64, .height = 32 });
     try t.expect(offline.tray and !offline.snowman);
-    try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
+    try t.expectEqualStrings("unavailable", offline.tree.nodes[0].bytes[0..offline.tree.nodes[0].len]);
     const live = try Shell.render(&vm, spec, .{ .width = 64, .height = 32, .tray = &snapshot });
-    try t.expectEqual(2, live.count);
-    try t.expectEqual(42, live.nodes[0].action.?.tray_activate);
-    try t.expectEqual(42, live.nodes[1].image.?.tray);
-    try t.expectEqual(8, live.nodes[1].x);
-    try t.expectEqual(6, live.nodes[1].y);
+    try t.expectEqual(2, live.tree.count);
+    try t.expectEqual(42, live.tree.nodes[0].action.?.tray_activate);
+    try t.expectEqual(42, live.tree.nodes[1].image.?.tray);
+    try t.expectEqual(8, live.tree.nodes[1].x);
+    try t.expectEqual(6, live.tree.nodes[1].y);
     @memcpy(snapshot.entries[0].menu_path[0..9], "/TrayMenu");
     snapshot.entries[0].menu_len = 9;
     const both = try Shell.render(&vm, spec, .{ .width = 64, .height = 32, .tray = &snapshot });
-    try t.expectEqual(42, both.nodes[0].action.?.tray_activate);
-    try t.expectEqual(@as(?u32, 42), both.nodes[0].secondary_menu);
+    try t.expectEqual(42, both.tree.nodes[0].action.?.tray_activate);
+    try t.expectEqual(@as(?u32, 42), both.tree.nodes[0].secondary_id);
     snapshot.entries[0].activation = false;
     const menu_only = try Shell.render(&vm, spec, .{ .width = 64, .height = 32, .tray = &snapshot });
-    try t.expectEqual(42, menu_only.nodes[0].action.?.tray_menu);
-    try t.expectEqual(@as(?u32, 42), menu_only.nodes[0].secondary_menu);
+    try t.expectEqual(42, menu_only.tree.nodes[0].action.?.tray_menu);
+    try t.expectEqual(@as(?u32, 42), menu_only.tree.nodes[0].secondary_id);
 }
 
 test "notification banner is a non-reserving, fixed-size pointer layer" {
@@ -1704,7 +1705,7 @@ test "authored role handles are opaque and lifecycle fields do not select layer 
     try t.expectEqual(mounted.width, named.width);
     for ([_]Shell.Layer{ mounted, named, banner }) |spec| {
         const rendered = try Shell.renderFrame(&vm, spec, null);
-        try t.expectEqualStrings("same view", rendered.nodes[0].bytes[0..rendered.nodes[0].len]);
+        try t.expectEqualStrings("same view", rendered.tree.nodes[0].bytes[0..rendered.tree.nodes[0].len]);
     }
     try t.expectError(error.ScriptRejected, parseLuaConfig(
         arena.allocator(),
@@ -1754,7 +1755,7 @@ test "named toplevel shares authored view and input without layer fields" {
     try t.expectEqualStrings("wayspot.workbench", spec.app_id);
     try t.expectEqual(@as(u32, 480), spec.width);
     const frame = try Shell.renderView(&vm, spec.view, .{ .width = 80, .height = 24, .keyboard_focused = true });
-    try t.expectEqual(Shell.Action.window_close, frame.nodes[0].action.?);
+    try t.expectEqual(Shell.Action.window_close, frame.tree.nodes[0].action.?);
     const effect = try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Escape", .pressed = false });
     try t.expectEqual(Shell.Action.window_close, effect.activate);
     try t.expectError(error.UnknownField, parseLuaConfig(
@@ -1799,9 +1800,9 @@ test "screenshot image authority is a window-local supplied handle" {
         if (surface.role == .window) break surface.role.window;
     } else return error.MissingPreview;
     const empty = try Shell.renderView(&vm, spec.view, .{ .width = 300, .height = 200 });
-    try t.expectEqualStrings("empty", empty.nodes[0].bytes[0..empty.nodes[0].len]);
+    try t.expectEqualStrings("empty", empty.tree.nodes[0].bytes[0..empty.tree.nodes[0].len]);
     const ready = try Shell.renderView(&vm, spec.view, .{ .width = 300, .height = 200, .screenshot_size = .{ .width = 1920, .height = 1080 } });
-    try t.expect(ready.count == 1 and ready.nodes[0].image.? == .screenshot);
+    try t.expect(ready.tree.count == 1 and ready.tree.nodes[0].image.? == .screenshot);
     try t.expectError(error.ScreenshotPreviewRequiresWindow, parseLuaConfig(
         arena.allocator(),
         &vm,
@@ -1847,11 +1848,11 @@ test "active notification and application reads copy data, not authority" {
     var state: Snapshot.State = .{ .width = 320, .height = 40 };
     const offline = try Shell.render(&vm, spec, state);
     try t.expect(offline.active_notification and offline.apps and !offline.notifications);
-    try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
+    try t.expectEqualStrings("unavailable", offline.tree.nodes[0].bytes[0..offline.tree.nodes[0].len]);
     state.notification_count = 0;
     state.apps = &.{};
     const empty = try Shell.render(&vm, spec, state);
-    try t.expectEqualStrings("empty", empty.nodes[0].bytes[0..empty.nodes[0].len]);
+    try t.expectEqualStrings("empty", empty.tree.nodes[0].bytes[0..empty.tree.nodes[0].len]);
     var fixture = History.testRequest(0, "First\nTitle");
     fixture.body = "Body";
     var notice = try History.Presentation.init(t.allocator, .{ .id = 4, .generation = 12 }, fixture);
@@ -1861,11 +1862,11 @@ test "active notification and application reads copy data, not authority" {
     state.notification_count = 1;
     state.apps = &.{.{ .id = "test.desktop", .name = "Test\napp\x7f" }};
     const frame = try Shell.render(&vm, spec, state);
-    try t.expectEqualStrings("First Title", frame.nodes[0].bytes[0..frame.nodes[0].len]);
-    try t.expectEqualStrings("Test app ", frame.nodes[1].bytes[0..frame.nodes[1].len]);
+    try t.expectEqualStrings("First Title", frame.tree.nodes[0].bytes[0..frame.tree.nodes[0].len]);
+    try t.expectEqualStrings("Test app ", frame.tree.nodes[1].bytes[0..frame.tree.nodes[1].len]);
     try t.expectEqualStrings("Test\napp\x7f", state.apps.?[0].name);
-    try t.expectEqual(12, frame.nodes[0].action.?.notification_dismiss);
-    try t.expectEqualStrings("test.desktop", frame.nodes[1].action.?.app_launch.text());
+    try t.expectEqual(12, frame.tree.nodes[0].action.?.notification_dismiss);
+    try t.expectEqualStrings("test.desktop", frame.tree.nodes[1].action.?.app_launch.text());
 }
 
 test "authored notification banner renders title-only and full notices" {
@@ -1895,7 +1896,7 @@ test "authored notification banner renders title-only and full notices" {
         var title = false;
         var text_body = false;
         var dismiss = false;
-        for (frame.nodes[0..frame.count]) |node| {
+        for (frame.tree.nodes[0..frame.tree.count]) |node| {
             const bytes = node.bytes[0..node.len];
             title = title or std.mem.eql(u8, bytes, "Title only");
             text_body = text_body or std.mem.eql(u8, bytes, "Body text");
@@ -1936,7 +1937,7 @@ test "viewport fits, reveals, and scrolls rows without choosing a row" {
         \\end } }
     );
     const frame = try Shell.render(&vm, config.layer.?, .{ .width = 150, .height = 34 });
-    try t.expectEqualStrings("viewport", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectEqualStrings("viewport", frame.tree.nodes[0].bytes[0..frame.tree.nodes[0].len]);
 }
 
 test "a Lua keyboard capture requests one exact catalogue query" {
@@ -1969,7 +1970,7 @@ test "a Lua keyboard capture requests one exact catalogue query" {
     const spec = cfg.layer.?;
     var state: Snapshot.State = .{ .width = 200, .height = 45 };
     const idle = try Shell.render(&vm, spec, state);
-    try t.expectEqualStrings("find", idle.nodes[0].action.?.keyboard_capture.text());
+    try t.expectEqualStrings("find", idle.tree.nodes[0].action.?.keyboard_capture.text());
     try t.expect(!idle.apps);
     const effect = try Shell.onKey(&vm, spec.on_key.?, .{ .name = "", .text = "é" });
     try t.expect(effect == .redraw);
@@ -1978,12 +1979,12 @@ test "a Lua keyboard capture requests one exact catalogue query" {
     state.apps = &.{.{ .id = "old.desktop", .name = "Old result" }};
     const pending = try Shell.render(&vm, spec, state);
     try t.expectEqualStrings("é", pending.apps_query.?.text());
-    try t.expectEqualStrings("pending", pending.nodes[0].bytes[0..pending.nodes[0].len]);
-    try t.expect(pending.nodes[0].action == null);
+    try t.expectEqualStrings("pending", pending.tree.nodes[0].bytes[0..pending.tree.nodes[0].len]);
+    try t.expect(pending.tree.nodes[0].action == null);
     state.apps_query = "é";
     state.apps_matches = &.{.{ .id = "new.desktop", .name = "New result" }};
     const ready = try Shell.render(&vm, spec, state);
-    try t.expectEqualStrings("new.desktop", ready.nodes[0].action.?.app_launch.text());
+    try t.expectEqualStrings("new.desktop", ready.tree.nodes[0].action.?.app_launch.text());
 }
 
 test "Lua popup owns a separate view and key handler without changing its bar" {
@@ -2010,14 +2011,14 @@ test "Lua popup owns a separate view and key handler without changing its bar" {
     const spec = config.layer.?;
     const closed = try Shell.render(&vm, spec, .{ .width = 700, .height = 40 });
     const opened = try Shell.render(&vm, spec, .{ .width = 700, .height = 40, .popup_visible = true });
-    try t.expectEqualStrings("Apps", closed.nodes[0].bytes[0..closed.nodes[0].len]);
-    try t.expectEqualStrings("Open", opened.nodes[0].bytes[0..opened.nodes[0].len]);
-    try t.expectEqual(Shell.Action.popup_toggle, opened.nodes[0].action.?);
+    try t.expectEqualStrings("Apps", closed.tree.nodes[0].bytes[0..closed.tree.nodes[0].len]);
+    try t.expectEqualStrings("Open", opened.tree.nodes[0].bytes[0..opened.tree.nodes[0].len]);
+    try t.expectEqual(Shell.Action.popup_toggle, opened.tree.nodes[0].action.?);
     const popup = spec.popup.?;
     try t.expectEqual(360, popup.width);
     try t.expectEqual(302, popup.height);
     const frame = try Shell.renderFrame(&vm, .{ .width = popup.width, .height = popup.height, .view = popup.view }, null);
-    try t.expectEqualStrings("Search apps", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectEqualStrings("Search apps", frame.tree.nodes[0].bytes[0..frame.tree.nodes[0].len]);
     try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "Escape" })) == .leave);
 }
 
@@ -2046,7 +2047,7 @@ test "a profile can define independent surfaces without a bar" {
         if (std.mem.eql(u8, entry.name.slice(), "apps")) break entry;
     } else return error.MissingSurface;
     const frame = try Shell.render(&vm, apps.role.layer, .{ .width = 320, .height = 200, .active_surface = apps.name });
-    try t.expectEqualStrings("Open", frame.nodes[0].bytes[0..frame.nodes[0].len]);
+    try t.expectEqualStrings("Open", frame.tree.nodes[0].bytes[0..frame.tree.nodes[0].len]);
     try t.expectError(error.SurfaceNameInvalid, parseLuaConfig(arena.allocator(), &vm, "return {surfaces={['../apps']=require('wattle.layer').new{view=function() end,on_key=function() end}}}"));
 }
 
@@ -2086,10 +2087,10 @@ test "clipboard excerpts are available before the exact selected preview arrives
     };
     const pending = try Shell.render(&vm, config.layer.?, state);
     try t.expectEqual(@as(?u64, 10), pending.clipboard_preview);
-    try t.expectEqualStrings("quoted \"text\": pending", pending.nodes[0].bytes[0..pending.nodes[0].len]);
+    try t.expectEqualStrings("quoted \"text\": pending", pending.tree.nodes[0].bytes[0..pending.tree.nodes[0].len]);
     result = .{ .handle = 10, .text = try Preview.decode("\x02\x00selected\nÅ") };
     const shown = try Shell.render(&vm, config.layer.?, state);
-    try t.expectEqualStrings("quoted \"text\": selected", shown.nodes[0].bytes[0..shown.nodes[0].len]);
+    try t.expectEqualStrings("quoted \"text\": selected", shown.tree.nodes[0].bytes[0..shown.tree.nodes[0].len]);
 }
 
 test "nested Lua padding insets contents without shrinking the painted button" {
@@ -2114,18 +2115,18 @@ test "nested Lua padding insets contents without shrinking the painted button" {
         \\end } }
     );
     const frame = try Shell.render(&vm, config.layer.?, .{ .width = 100, .height = 70 });
-    try t.expectEqual(3, frame.count);
-    const box = frame.nodes[0];
+    try t.expectEqual(3, frame.tree.count);
+    const box = frame.tree.nodes[0];
     try t.expectEqual(@as([4]u32, .{ 5, 5, 90, 32 }), .{ box.x, box.y, box.width, box.height });
     try t.expectEqual(@as(?[4]u32, .{ 3, 2, 1, 10 }), box.padding);
     try t.expectEqual(@as(u64, 7), box.action.?.clipboard_restore);
-    const child = frame.nodes[1];
+    const child = frame.tree.nodes[1];
     try t.expectEqual(@as([4]u32, .{ 17, 10, 74, 24 }), .{ child.x, child.y, child.width, child.height });
     try t.expectEqual(@as(?[4]u32, @splat(0)), child.padding);
-    try t.expectEqual(Shell.Font.monospace, child.font);
-    try t.expectEqual(Shell.Font.ui, frame.nodes[2].font);
-    try t.expectEqual(@as(u32, 40), frame.nodes[2].y);
-    try t.expectEqual(@as(?[4]u32, null), frame.nodes[2].padding);
+    try t.expectEqual(View.Font.monospace, child.font);
+    try t.expectEqual(View.Font.ui, frame.tree.nodes[2].font);
+    try t.expectEqual(@as(u32, 40), frame.tree.nodes[2].y);
+    try t.expectEqual(@as(?[4]u32, null), frame.tree.nodes[2].padding);
     try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 20, .height = 70 }));
 }
 
@@ -2165,16 +2166,16 @@ test "explicit Lua fields beat styles and only typography passes to descendants"
         \\end } }
     );
     const frame = try Shell.render(&vm, config.layer.?, .{ .width = 100, .height = 65 });
-    try t.expectEqual(4, frame.count);
-    const inherited = frame.nodes[1];
-    try t.expectEqual(Shell.Font.monospace, inherited.font);
+    try t.expectEqual(4, frame.tree.count);
+    const inherited = frame.tree.nodes[1];
+    try t.expectEqual(View.Font.monospace, inherited.font);
     try t.expectEqual(@as(u32, 0xabcdef), inherited.color);
     try t.expectEqual(@as(u32, 4), inherited.x);
     try t.expect(inherited.fill == null and inherited.padding == null);
-    try t.expectEqual(@as(u32, 0x405060), frame.nodes[2].color);
-    try t.expectEqual(Shell.Font.monospace, frame.nodes[2].font);
-    try t.expectEqual(@as(u32, 0x708090), frame.nodes[3].color);
-    try t.expectEqual(Shell.Font.ui, frame.nodes[3].font);
+    try t.expectEqual(@as(u32, 0x405060), frame.tree.nodes[2].color);
+    try t.expectEqual(View.Font.monospace, frame.tree.nodes[2].font);
+    try t.expectEqual(@as(u32, 0x708090), frame.tree.nodes[3].color);
+    try t.expectEqual(View.Font.ui, frame.tree.nodes[3].font);
 }
 
 test "Lua style tables cannot smuggle layout or actions" {
@@ -2206,11 +2207,11 @@ test "growing siblings divide leftover pixels and preserve exact paired hit geom
         \\}} end}}
     );
     const frame = try Shell.render(&vm, config.layer.?, .{ .width = 100, .height = 30 });
-    try t.expectEqual(3, frame.count);
-    try t.expectEqual(@as([3]u32, .{ 20, 23, 47 }), .{ frame.nodes[0].width, frame.nodes[1].width, frame.nodes[2].width });
-    try t.expectEqual(@as([3]u32, .{ 2, 25, 51 }), .{ frame.nodes[0].x, frame.nodes[1].x, frame.nodes[2].x });
-    try t.expectEqual(@as(u64, 2), frame.nodes[1].action.?.clipboard_restore);
-    try t.expect(frame.nodes[1].overflow == .ellipsis);
+    try t.expectEqual(3, frame.tree.count);
+    try t.expectEqual(@as([3]u32, .{ 20, 23, 47 }), .{ frame.tree.nodes[0].width, frame.tree.nodes[1].width, frame.tree.nodes[2].width });
+    try t.expectEqual(@as([3]u32, .{ 2, 25, 51 }), .{ frame.tree.nodes[0].x, frame.tree.nodes[1].x, frame.tree.nodes[2].x });
+    try t.expectEqual(@as(u64, 2), frame.tree.nodes[1].action.?.clipboard_restore);
+    try t.expect(frame.tree.nodes[1].overflow == .ellipsis);
     try t.expectError(error.ScriptRejected, Shell.render(&vm, config.layer.?, .{ .width = 31, .height = 30 }));
 }
 
@@ -2325,24 +2326,24 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     const layer = config.layer.?;
     const initial = try Shell.render(&vm, layer, state);
     try t.expectEqual(@as(?u64, 100), initial.clipboard_preview);
-    for (initial.nodes[0..initial.count]) |node| try t.expectEqual(@as(u8, 255), node.fill_opacity);
+    for (initial.tree.nodes[0..initial.tree.count]) |node| try t.expectEqual(@as(u8, 255), node.fill_opacity);
     // Both search modes use the same strip, inset seam, and first row.
     try t.expect((try Shell.onKey(&vm, layer.on_key.?, .{ .name = "f", .control = true })) == .redraw);
     const search = try Shell.render(&vm, layer, state);
     try t.expect(!initial.search_field and search.search_field);
-    for (initial.nodes[0..initial.count]) |node| {
+    for (initial.tree.nodes[0..initial.tree.count]) |node| {
         try t.expect(!std.mem.eql(u8, node.bytes[0..node.len], "Clipboard history"));
         if (std.mem.eql(u8, node.bytes[0..node.len], "Search copied text  [/]"))
             try t.expectEqual(@as([4]u32, .{ 12, 6, 272, 34 }), .{ node.x, node.y, node.width, node.height });
     }
-    for (search.nodes[0..search.count]) |node| {
+    for (search.tree.nodes[0..search.tree.count]) |node| {
         if (node.action != null and node.action.? == .search_caret) {
             try t.expectEqual(@as([4]u32, .{ 12, 6, 272, 34 }), .{ node.x, node.y, node.width, node.height });
             break;
         }
     } else return error.MissingClipboardSearchField;
     for ([_]*const Shell.Frame{ &initial, &search }) |frame| {
-        const painted = frame.nodes[0..frame.count];
+        const painted = frame.tree.nodes[0..frame.tree.count];
         for (painted) |node| {
             if (node.fill == 0x1a2537) {
                 try t.expectEqual(@as([4]u32, .{ 0, 0, 684, 46 }), .{ node.x, node.y, node.width, node.height });
@@ -2379,7 +2380,7 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
         try t.expectEqual(@as(?u64, 106), frame.clipboard_preview);
         var visible: usize = 0;
         var thumbs: usize = 0;
-        for (frame.nodes[0..frame.count]) |node| {
+        for (frame.tree.nodes[0..frame.tree.count]) |node| {
             if (node.fill_opacity == 36) {
                 try t.expectEqual(@as(u32, 2), node.width);
                 try t.expect(node.action == null);
@@ -2399,7 +2400,7 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     const short = try Shell.render(&vm, layer, state);
     try t.expectEqual(@as(?u64, 106), short.clipboard_preview);
     var hit = false;
-    for (short.nodes[0..short.count]) |node| {
+    for (short.tree.nodes[0..short.tree.count]) |node| {
         const action = node.action orelse continue;
         if (action == .clipboard_restore and action.clipboard_restore == 106) hit = true;
     }
@@ -2424,7 +2425,7 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
     state.clipboard.?.status = .draft_ready;
     state.clipboard.?.draft = &draft;
     const editing = try Shell.render(&vm, layer, state);
-    for (editing.nodes[0..editing.count]) |node| {
+    for (editing.tree.nodes[0..editing.tree.count]) |node| {
         const action = node.action orelse continue;
         if (action == .clipboard_caret and action.clipboard_caret == 2) {
             try t.expectEqual(@as(usize, 0), node.len);
@@ -2452,12 +2453,12 @@ test "authored sharing control is absent until a stream has an exact ticket" {
     );
     const spec = config.layer.?;
     const idle = try Shell.render(&vm, spec, .{ .width = 128, .height = 32 });
-    try t.expect(idle.nodes[0].action == null);
+    try t.expect(idle.tree.nodes[0].action == null);
     const ticket = 5000000001;
     const live = try Shell.render(&vm, spec, .{ .width = 128, .height = 32, .screencast = ticket });
-    try t.expectEqual(ticket, live.nodes[0].action.?.screencast_stop);
+    try t.expectEqual(ticket, live.tree.nodes[0].action.?.screencast_stop);
     const stopped = try Shell.render(&vm, spec, .{ .width = 128, .height = 32 });
-    try t.expect(stopped.nodes[0].action == null);
+    try t.expect(stopped.tree.nodes[0].action == null);
 }
 
 test "real consent picker only returns an explicitly selected live source" {
@@ -2495,21 +2496,21 @@ test "real consent picker only returns an explicitly selected live source" {
     };
     const enter: Shell.Key = .{ .name = "Return", .pressed = false };
     const down: Shell.Key = .{ .name = "Down", .pressed = true };
-    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    try t.expect((try Shell.render(&vm, spec, frame)).tree.count > 0);
     try t.expect((try Shell.onKey(&vm, callback, enter)) == .none);
     for (0..6) |_| {
         try t.expect((try Shell.onKey(&vm, callback, down)) == .redraw);
-        try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+        try t.expect((try Shell.render(&vm, spec, frame)).tree.count > 0);
     }
     const chosen = (try Shell.onKey(&vm, callback, enter)).activate;
     try t.expectEqual(Shell.Action{ .portal_screen = .{ .ticket = 4, .output = 25 } }, chosen);
     frame.portal_screens = screens[0..5];
-    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    try t.expect((try Shell.render(&vm, spec, frame)).tree.count > 0);
     try t.expect((try Shell.onKey(&vm, callback, enter)) == .none);
     try t.expect((try Shell.onKey(&vm, callback, down)) == .redraw);
-    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    try t.expect((try Shell.render(&vm, spec, frame)).tree.count > 0);
     offered.ticket += 1;
-    try t.expect((try Shell.render(&vm, spec, frame)).count > 0);
+    try t.expect((try Shell.render(&vm, spec, frame)).tree.count > 0);
     try t.expect((try Shell.onKey(&vm, callback, enter)) == .none);
     try t.expect((try Shell.onKey(&vm, callback, .{ .name = "Escape", .pressed = false })) == .leave);
 }
@@ -2529,11 +2530,11 @@ test "positioned decoration uses exact offsets and cannot take an input target" 
         \\end }}
     );
     const frame = try Shell.render(&vm, config.layer.?, .{ .width = 40, .height = 30 });
-    try t.expectEqual(3, frame.count);
-    try t.expectEqual(2, frame.nodes[1].x);
-    try t.expectEqual(3, frame.nodes[1].y);
-    try t.expectEqual(4, frame.nodes[2].x);
-    try t.expectEqual(7, frame.nodes[2].y);
+    try t.expectEqual(3, frame.tree.count);
+    try t.expectEqual(2, frame.tree.nodes[1].x);
+    try t.expectEqual(3, frame.tree.nodes[1].y);
+    try t.expectEqual(4, frame.tree.nodes[2].x);
+    try t.expectEqual(7, frame.tree.nodes[2].y);
     const invalid = try parseLuaConfig(t.allocator, &vm,
         \\local layout = require("wattle.layout")
         \\local action = require("snowman.focus").workspace(1)
@@ -2573,12 +2574,12 @@ test "drawing details spend remaining nodes atomically without evicting compact 
         \\end }}
     );
     const frame = try Shell.render(&vm, config.layer.?, .{ .width = 80, .height = 6 });
-    try t.expectEqual(Shell.Frame.max_nodes, frame.count);
-    try t.expectEqualStrings("1", frame.nodes[0].bytes[0..frame.nodes[0].len]);
-    try t.expectEqual(1, frame.nodes[1].x);
-    try t.expectEqual(0, frame.nodes[1].len);
-    try t.expectEqual(61, frame.nodes[frame.count - 1].x);
-    try t.expectEqual(62, frame.nodes[frame.count - 1].action.?.focus.id);
+    try t.expectEqual(View.max_nodes, frame.tree.count);
+    try t.expectEqualStrings("1", frame.tree.nodes[0].bytes[0..frame.tree.nodes[0].len]);
+    try t.expectEqual(1, frame.tree.nodes[1].x);
+    try t.expectEqual(0, frame.tree.nodes[1].len);
+    try t.expectEqual(61, frame.tree.nodes[frame.tree.count - 1].x);
+    try t.expectEqual(62, frame.tree.nodes[frame.tree.count - 1].action.?.focus.id);
 }
 
 test "an icon button's accessible name is independent of painted text" {
@@ -2593,8 +2594,8 @@ test "an icon button's accessible name is independent of painted text" {
         \\end } }
     );
     const frame = try Shell.render(&vm, config.layer.?, .{ .width = 128, .height = 32 });
-    try t.expectEqual(1, frame.count);
-    const node = frame.nodes[0];
+    try t.expectEqual(1, frame.tree.count);
+    const node = frame.tree.nodes[0];
     try t.expectEqual(0, node.len);
     try t.expectEqualStrings("Clipboard", node.semantic.?.name.text());
     try t.expect(node.semantic.?.role == .button and node.action.? == .surface_toggle);

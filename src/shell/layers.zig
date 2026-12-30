@@ -25,6 +25,7 @@ const posix = std.posix;
 const Self = @This();
 
 const Shell = @import("runtime.zig");
+const View = @import("view.zig");
 const Snapshot = @import("snapshot.zig");
 const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
@@ -32,7 +33,7 @@ const PortalCapture = @import("../portal/capture.zig");
 const Recording = @import("../portal/record_job.zig");
 const ScreenshotPreview = @import("../portal/preview.zig");
 const Toplevel = @import("toplevel.zig");
-const Presentation = @import("presentation.zig");
+const Presentation = @import("presentation.zig").Renderer(Shell.Action, Shell.Image);
 const Tooltip = @import("tooltip.zig");
 const Hit = Presentation.Hit;
 const Hits = Presentation.Hits;
@@ -43,7 +44,7 @@ const SearchPaste = @import("search_paste.zig");
 const SurfaceName = @import("../surface_name.zig");
 
 fn trayMenu(hit: Hit) ?u32 {
-    return hit.secondary_menu orelse if (hit.target == .tray_menu) hit.target.tray_menu else null;
+    return hit.secondary_id orelse if (hit.target == .tray_menu) hit.target.tray_menu else null;
 }
 
 fn same(a: []const u8, b: []const u8) bool {
@@ -2499,7 +2500,7 @@ fn portalAction(action: Shell.Action) bool {
 }
 
 fn currentAction(frame: *const Shell.Frame, action: Shell.Action) bool {
-    for (frame.nodes[0..frame.count]) |*node| {
+    for (frame.tree.nodes[0..frame.tree.count]) |*node| {
         if (node.action) |candidate| if (std.meta.eql(candidate, action)) return true;
     }
     return false;
@@ -2559,7 +2560,7 @@ pub fn togglePopup(self: *Self, now: u64) !void {
     if (self.popup == null) return error.PopupKeyboardBusy;
 }
 
-fn popupPlacement(edge: Shell.Layer.Edge, panel: Window.Extent, anchor: render.Rect, tray: bool, at_edge: bool) Window.PopupPlacement {
+fn popupPlacement(edge: View.Edge, panel: Window.Extent, anchor: render.Rect, tray: bool, at_edge: bool) Window.PopupPlacement {
     var placement: Window.PopupPlacement = .{ .x = anchor.x, .y = anchor.y, .width = anchor.width, .height = anchor.height };
     // Keep the perpendicular edge adjacent to the bar. The anchor stays
     // along the button; the visible gap belongs inside the popup buffer.
@@ -3333,8 +3334,8 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
 fn paint(panel: *Panel, frame: Window.Frame) !void {
     const draft = if (panel.clipboard) |clip| clip.draft else null;
     const projected = if (draft) |editor| editor.view(frame.logical.width, frame.logical.height) else null;
-    var inputs: [Shell.Frame.max_nodes]Presentation.NodeInput = @splat(.{});
-    for (panel.view.nodes[0..panel.view.count], inputs[0..panel.view.count]) |*node, *input| {
+    var inputs: [View.max_nodes]Presentation.NodeInput = @splat(.{});
+    for (panel.view.tree.nodes[0..panel.view.tree.count], inputs[0..panel.view.tree.count]) |*node, *input| {
         if (node.action) |action| switch (action) {
             .tray_navigate => |nav| input.expanded = nav.direction == .child and panel.open_submenu == nav.direction.child,
             .search_caret => {
@@ -3369,6 +3370,7 @@ fn paint(panel: *Panel, frame: Window.Frame) !void {
             },
             else => {},
         };
+        input.mask = try Shell.controlMask(node.*, frame.scale);
         if (node.image) |handle| switch (handle) {
             .tray => |id| if (panel.tray_snapshot) |snapshot| if (snapshot.find(id)) |entry| if (entry.pixels) |bytes| {
                 input.pixels = .{ .bytes = bytes, .width = entry.width, .height = entry.height };
@@ -3390,8 +3392,8 @@ fn paint(panel: *Panel, frame: Window.Frame) !void {
         } else null,
         .transparent = panel.config.transparent,
         .monospace_font = panel.config.monospace_font,
-        .view = &panel.view,
-        .input = inputs[0..panel.view.count],
+        .view = &panel.view.tree,
+        .input = inputs[0..panel.view.tree.count],
         .popup_gutter = panel.popup_gutter,
         .pointer = panel.pointer,
     }, try Presentation.Frame.init(frame.pixels, .{ .width = frame.logical.width, .height = frame.logical.height }, .{ .width = frame.layout.extent.width, .height = frame.layout.extent.height }, frame.layout.stride, frame.scale));

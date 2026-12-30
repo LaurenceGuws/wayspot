@@ -3,8 +3,9 @@ const std = @import("std");
 const Window = @import("wattle_panel_window").Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
-const Presentation = @import("presentation.zig");
+const Presentation = @import("presentation.zig").Renderer(Shell.Action, Shell.Image);
 const Shell = @import("runtime.zig");
+const View = @import("view.zig");
 
 /// The named painted rectangle must stay under the pointer until the deadline.
 pub const Target = struct { surface: u64, bounds: render.Rect, name: ui.semantics.Name };
@@ -69,7 +70,7 @@ pub const Popup = struct {
 
     fn paint(self: *Popup, frame: Window.Frame) !void {
         if (frame.logical.width < 16) return error.TooltipTooSmall;
-        var view: Shell.Frame = .{ .count = 1 };
+        var view: View.Frame(Shell.Action, Shell.Image) = .{ .count = 1 };
         view.nodes[0] = .{
             .width = frame.logical.width,
             .height = frame.logical.height,
