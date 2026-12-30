@@ -59,6 +59,11 @@ pub fn build(b: *Build) void {
     tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("examples/canary1/theme.lua") });
     const source_tests = b.addTest(.{ .root_module = tests, .use_llvm = false, .use_lld = false });
     b.installArtifact(executable);
+    // The standalone locker has no dependency on the resident's packages.
+    // Its local package retains its own reviewed Wayland and Wattle pins.
+    const locker = b.dependency("locker", .{ .target = target });
+    b.installArtifact(locker.artifact("snowman-lock"));
+    b.step("locker-check", "Check standalone locker offline refusals").dependOn(&locker.builder.top_level_steps.get("check").?.step);
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
     b.step("run", "Run Wayspot").dependOn(&run.step);

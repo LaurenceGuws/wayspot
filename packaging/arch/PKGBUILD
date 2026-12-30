@@ -7,7 +7,7 @@ pkgdesc='Desktop services and exact application launch'
 arch=('x86_64')
 url='https://github.com/LaurenceGuws/wayspot'
 license=('MIT' 'ISC')
-depends=('dbus' 'glibc' 'wayland' 'freetype2' 'harfbuzz' 'libxkbcommon' 'sqlite' 'libcanberra' 'sound-theme-freedesktop')
+depends=('dbus' 'glibc' 'wayland' 'freetype2' 'harfbuzz' 'libxkbcommon' 'pam' 'sqlite' 'libcanberra' 'sound-theme-freedesktop')
 makedepends=('git' 'python')
 provides=('wayspot')
 conflicts=('wayspot')
@@ -64,6 +64,8 @@ check() {
 package() {
   cd wayspot
   install -Dm755 zig-out/bin/wayspot "$pkgdir/usr/bin/wayspot"
+  install -Dm755 zig-out/bin/snowman-lock "$pkgdir/usr/bin/snowman-lock"
+  install -Dm644 locker/LICENSE "$pkgdir/usr/share/licenses/wayspot/Snowman-lock-LICENSE"
   install -Dm644 assets/icons/wayspot.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/wayspot.svg"
   install -Dm644 "$srcdir/wayspot.bash" \

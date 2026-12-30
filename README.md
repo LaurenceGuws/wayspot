@@ -590,3 +590,13 @@ their object paths when a different output disappears or returns. The standard A
 normal Clipboard toggle and painted anchor. A retired object path cannot
 activate a new button. This does not enable production, remote, speech, or
 complete screen reader support.
+
+### Standalone locker
+
+The real standalone [locker](locker/README.md) is a separate package and
+process, built as `snowman-lock`. It does not depend on the Wayspot
+resident and has no synthetic authentication mode. Wayspot's ordinary
+install stage now includes that executable, but does not install PAM
+policy or restart the desktop. For standalone builds, work in `locker/`
+with its own pinned dependencies; `zig build locker-check` at this root
+runs only the offline refusal checks.

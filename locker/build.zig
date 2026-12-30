@@ -1,0 +1,150 @@
+//! Standalone locker package: real install and separate opt-in synthetic artifacts.
+const std = @import("std");
+const Build = std.Build;
+const pam_c_flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" };
+const Kind = enum { lock, window, preview, lock_fixture, window_fixture };
+
+pub fn build(b: *Build) void {
+    const requested = b.standardTargetOptions(.{});
+    var query = requested.query;
+    query.cpu_model = .baseline;
+    query.cpu_features_add = .empty;
+    query.cpu_features_sub = .empty;
+    const target = b.resolveTargetQuery(query);
+    const optimize: std.builtin.OptimizeMode = .ReleaseSafe;
+    const native = target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux;
+    const test_llvm: ?bool = b.option(bool, "test-llvm", "Use LLVM for development and synthetic locker checks") orelse (if (native) false else null);
+    const wayland = b.dependency("wayland", .{ .target = target, .optimize = optimize });
+    const official = wayland.namedLazyPath("wayland-protocols");
+    const bindings = @import("wayland").addProtocols(b, wayland, .{
+        .target = target,
+        .optimize = optimize,
+        .extra = &.{
+            official.path(b, "staging/ext-session-lock/ext-session-lock-v1.xml"),
+            official.path(b, "staging/fractional-scale/fractional-scale-v1.xml"),
+            official.path(b, "stable/viewporter/viewporter.xml"),
+        },
+    });
+    const present = @import("wayland").addPresent(b, wayland, bindings);
+    const wattle = b.dependency("wattle", .{
+        .target = target,
+        .optimize = optimize,
+        .packages = @as([]const []const u8, &.{"ui"}),
+        .@"text-line-layout" = false,
+    });
+    const imports = [_]Build.Module.Import{
+        .{ .name = "wayland-client", .module = wayland.module("client") },
+        .{ .name = "wayland-protocols", .module = bindings },
+        .{ .name = "wayland-present", .module = present },
+        .{ .name = "wattle_render", .module = wattle.module("wattle_render") },
+        .{ .name = "wattle_ui", .module = wattle.module("wattle_ui") },
+    };
+
+    const locker = graphical(b, target, optimize, &imports, .lock, true, null);
+    b.installArtifact(locker);
+    const check = b.step("check", "Check standalone locker refusals without authenticating");
+    const locker_check = if (test_llvm orelse true) locker else graphical(b, target, optimize, &imports, .lock, false, null);
+    const guard = b.addRunArtifact(locker_check);
+    guard.clearEnvironment();
+    guard.addArg("--simulate-unlock");
+    guard.expectExitCode(1);
+    guard.expectStdErrEqual("error: InvalidArguments\n");
+    check.dependOn(&guard.step);
+
+    const trial_module = b.createModule(.{
+        .root_source_file = b.path("src/pam-trial.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    trial_module.addCMacro("SNOW_LOCK_TERMINAL", "1");
+    trial_module.addCSourceFile(.{ .file = b.path("src/auth.c"), .flags = pam_c_flags });
+    trial_module.linkSystemLibrary("pam", .{});
+    trial_module.linkSystemLibrary("bsd", .{});
+    // libbsd.so is a linker script; retain the established LLVM linker.
+    const trial = b.addExecutable(.{ .name = "snowman-pam-trial", .root_module = trial_module, .use_llvm = true, .use_lld = true });
+    const no_input = b.addRunArtifact(trial);
+    no_input.clearEnvironment();
+    no_input.setStdIn(.{ .bytes = "" });
+    no_input.expectExitCode(2);
+    no_input.expectStdErrEqual("A foreground terminal is required.\n");
+    check.dependOn(&no_input.step);
+    const no_args = b.addRunArtifact(trial);
+    no_args.clearEnvironment();
+    no_args.addArg("--simulate-unlock");
+    no_args.expectExitCode(2);
+    no_args.expectStdErrEqual("This trial accepts no arguments.\n");
+    check.dependOn(&no_args.step);
+    const local_trial = b.addRunArtifact(trial);
+    local_trial.clearEnvironment();
+    local_trial.stdio = .inherit;
+    b.step("lock-pam-trial", "One attended local PAM check in a foreground terminal").dependOn(&local_trial.step);
+
+    const window = graphical(b, target, optimize, &imports, .window, test_llvm, null);
+    const refused = b.addRunArtifact(window);
+    refused.clearEnvironment();
+    refused.expectExitCode(1);
+    refused.expectStdErrEqual("error: ForegroundTerminalRequired\n");
+    check.dependOn(&refused.step);
+    const window_run = b.addRunArtifact(window);
+    window_run.clearEnvironment();
+    for ([_][]const u8{ "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY" }) |key|
+        if (b.graph.environ_map.get(key)) |value| window_run.setEnvironmentVariable(key, value);
+    window_run.stdio = .inherit;
+    b.step("lock-pam-window", "One attended normal-window PAM check, not a session lock").dependOn(&window_run.step);
+
+    // No fixture source or PAM policy is embedded in normal product artifacts.
+    // Only a separate opt-in build may consume a prebuilt private policy from
+    // the independent snowman-fixtures repository.
+    const fixtures = b.step("fixtures", "Stage only synthetic locker artifacts");
+    const policy = b.option([]const u8, "fixture-policy", "Explicit absolute prebuilt synthetic PAM policy file");
+    if (policy) |path| {
+        if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, std.fs.path.basename(path), "snowman-lock")) {
+            fixtures.dependOn(&b.addFail("fixtures requires absolute -Dfixture-policy pointing at a private snowman-lock service").step);
+            return;
+        }
+        const test_service: Build.LazyPath = .{ .cwd_relative = path };
+        for ([_]Kind{ .preview, .lock_fixture, .window_fixture }) |kind| {
+            const exe = graphical(b, target, optimize, &imports, kind, test_llvm, if (kind == .preview) null else test_service);
+            fixtures.dependOn(&b.addInstallArtifact(exe, .{}).step);
+        }
+    } else fixtures.dependOn(&b.addFail("fixtures requires an explicit private -Dfixture-policy path").step);
+}
+
+fn graphical(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, imports: []const Build.Module.Import, kind: Kind, llvm: ?bool, fixture_policy: ?Build.LazyPath) *Build.Step.Compile {
+    const synthetic = kind == .lock_fixture or kind == .window_fixture;
+    std.debug.assert(synthetic == (fixture_policy != null));
+    const pam = kind != .preview;
+    const client = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = pam,
+        .imports = imports,
+    });
+    const options = b.addOptions();
+    options.addOption(bool, "pam", pam);
+    options.addOption(bool, "window", kind == .window or kind == .window_fixture);
+    if (pam) {
+        client.linkSystemLibrary("pam", .{});
+        client.linkSystemLibrary("xkbcommon", .{});
+        client.addCSourceFile(.{ .file = b.path("src/auth.c"), .flags = pam_c_flags });
+    }
+    if (fixture_policy) |path| {
+        client.addCMacro("SNOW_LOCK_TEST", "1");
+        options.addOptionPath("test_service", path);
+    }
+    client.addOptions("lock_options", options);
+    return b.addExecutable(.{
+        .name = switch (kind) {
+            .lock => "snowman-lock",
+            .window => "snowman-pam-window",
+            .preview => "snowman-lock-preview",
+            .lock_fixture => "snowman-lock-pam-fixture",
+            .window_fixture => "snowman-pam-window-fixture",
+        },
+        .root_module = client,
+        .use_llvm = llvm,
+        .use_lld = llvm,
+    });
+}
