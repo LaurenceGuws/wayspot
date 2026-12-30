@@ -48,7 +48,7 @@ pub fn build(b: *Build) void {
     }
     b.getInstallStep().dependOn(&b.addInstallFile(wattle.namedLazyPath("wattle_lucide_license"), "share/licenses/wayspot/Lucide-LICENSE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(wattle.namedLazyPath("wattle_feather_license"), "share/licenses/wayspot/Feather-LICENSE").step);
-    const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product });
+    const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product, .use_llvm = optimize != .debug, .use_lld = false });
     tests.addAnonymousImport("apps-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/apps.lua") });
     tests.addAnonymousImport("app-label.lua", .{ .root_source_file = b.path("examples/canary1/views/app_label.lua") });
     tests.addAnonymousImport("tray-menu-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/tray_menu.lua") });
@@ -57,11 +57,7 @@ pub fn build(b: *Build) void {
     tests.addAnonymousImport("notification-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/notification.lua") });
     tests.addAnonymousImport("scroll-thumb.lua", .{ .root_source_file = b.path("examples/canary1/views/scroll_thumb.lua") });
     tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("examples/canary1/theme.lua") });
-    const source_tests = b.addTest(.{ .root_module = tests });
-    for ([_]*Build.Step.Compile{ executable, source_tests }) |artifact| {
-        artifact.use_llvm = true;
-        artifact.use_lld = false;
-    }
+    const source_tests = b.addTest(.{ .root_module = tests, .use_llvm = false, .use_lld = false });
     b.installArtifact(executable);
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
@@ -73,7 +69,7 @@ pub fn build(b: *Build) void {
     // Wattle's independent legacy comparison remains in its default graph.
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
     addChecks(b, test_step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = producer })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = producer, .use_llvm = false, .use_lld = false })).step);
     if (cast_proof) addScreenCastProof(b, target, optimize, wallpaper_window, wattle.module("wattle_window"), product, producer);
 }
 
@@ -94,7 +90,7 @@ fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.bui
     const artifact = b.addExecutable(.{
         .name = "wayspot-screencast-proof",
         .root_module = probe,
-        .use_llvm = true,
+        .use_llvm = optimize != .debug,
         .use_lld = false,
     });
     const proof_step = b.step("screencast-proof-build", "Install only the opt-in ScreenCast witnesses");
@@ -105,7 +101,7 @@ fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.bui
     proof_step.dependOn(&b.addInstallArtifact(b.addExecutable(.{
         .name = "wayspot-pipewire-consumer-proof",
         .root_module = consumer,
-        .use_llvm = true,
+        .use_llvm = optimize != .debug,
         .use_lld = false,
     }), .{}).step);
     const portal = rootModule(b, target, optimize, "src/cast_portal_proof.zig");
@@ -118,7 +114,7 @@ fn addScreenCastProof(b: *Build, target: Build.ResolvedTarget, optimize: std.bui
     proof_step.dependOn(&b.addInstallArtifact(b.addExecutable(.{
         .name = "wayspot-cast-portal-proof",
         .root_module = portal,
-        .use_llvm = true,
+        .use_llvm = optimize != .debug,
         .use_lld = false,
     }), .{}).step);
 }
