@@ -11,6 +11,7 @@ pub const ControlIcons = Icons.Catalog(&.{
 /// Exact raster sizes available to the shell’s CPU painter.
 pub const control_icon_sizes = Icons.sizes;
 const View = @import("wayspot_view").layout;
+const Profile = @import("wayspot_view").profile;
 const Snapshot = @import("snapshot.zig");
 const Snowman = @import("../snowman.zig");
 const ClipboardList = @import("../clipboard/list.zig");
@@ -580,7 +581,7 @@ pub const Runtime = struct {
     vm: Lua,
     bootstrap: Lua.Callback,
     install_imports: Lua.Callback,
-    modules: @import("../config_file.zig").Modules = .{},
+    modules: Profile.Modules = .{},
 
     /// Keep the runtime at a stable address for its VM and callback lifetime.
     pub fn init(self: *Runtime) !void {
@@ -595,7 +596,7 @@ pub const Runtime = struct {
         });
         errdefer self.vm.deinit();
         self.modules = .{};
-        self.bootstrap = try self.vm.retain(try self.vm.run(View.source ++ "\n" ++ @embedFile("shell.lua")));
+        self.bootstrap = try self.vm.retain(try self.vm.run(Profile.lua_source ++ "\n" ++ View.source ++ "\n" ++ @embedFile("shell.lua")));
         self.install_imports = try self.vm.retain(try self.vm.call(self.bootstrap, 1, 100_000));
         // zig-audit: acknowledge discard
         // reason: The trusted bootstrap only retains the private geometry function.
@@ -610,18 +611,7 @@ pub const Runtime = struct {
 
     /// Load the user's text as its own chunk, not as text in the trusted bootstrap.
     pub fn configure(self: *Runtime, source: []const u8) !Lua.Value {
-        if (self.modules.root != null) {
-            // zig-audit: acknowledge discard
-            // reason: A private bootstrap installs the compiler adapter without returning a value.
-            _ = try self.vm.callWithSourceProvider(self.install_imports, &self.modules.provider);
-        }
-        // zig-audit: acknowledge discard
-        // reason: runWithEnvironment consumes the retained factory's result slot.
-        _ = try self.vm.call(self.bootstrap, 0, 100_000);
-        const config = try self.vm.runWithEnvironment(source);
-        var fields = try config.table();
-        fields.deinit();
-        return self.vm.callWithResult(self.bootstrap, 100_000);
+        return Profile.configure(&self.vm, self.bootstrap, self.install_imports, &self.modules, source);
     }
 };
 

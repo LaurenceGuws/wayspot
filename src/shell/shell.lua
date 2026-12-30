@@ -4,12 +4,6 @@ local in_window_view = false
 local screenshot_source
 local max_declarations = 32
 
-local function copy(from)
-    local to = {}
-    for k, v in pairs(from) do to[k] = v end
-    return to
-end
-
 local function declare(role, options)
     assert(declarations ~= nil, "declare surfaces in the profile or its output factory")
     assert(declaration_count < max_declarations, "too many surface declarations")
@@ -489,37 +483,7 @@ local modules = {
 }
 for name, module in pairs(compiler.modules) do modules[name] = module end
 
-local import_local
-local function import(name)
-    assert(type(name) == "string", "require expects a module name")
-    if name ~= "wayspot" then
-        local builtin = modules[name]
-        if builtin then return copy(builtin) end
-        local namespace = string.match(name, "^[^.]+")
-        assert(namespace ~= "wayspot" and namespace ~= "wattle" and namespace ~= "snowman", "unknown Wayspot module: " .. name)
-        assert(import_local, "unknown Wayspot module: " .. name)
-        return import_local(name)
-    end
-    -- Construct the index without opening services. Calling a source is what
-    -- declares a need for live data.
-    local root = { wattle = {}, snowman = {} }
-    for path, mod in pairs(modules) do
-        local ns, key = string.match(path, "^([^.]+)%.(.+)$")
-        if ns == "wayspot" then root[key] = copy(mod) else root[ns][key] = copy(mod) end
-    end
-    return root
-end
-
--- The author receives only ordinary Lua tools and the import catalogue.
--- The host functions and the snapshot have no names in that environment.
-local function environment()
-    return {
-        assert = assert, error = error, ipairs = ipairs, next = next, pairs = pairs,
-        select = select, tonumber = tonumber, tostring = tostring, type = type,
-        math = copy(math), string = copy(string), table = copy(table),
-        require = import,
-    }
-end
+local loader = profileLoader(modules)
 
 local function wrap(spec, window_view)
     spec = copy(spec)
@@ -593,24 +557,11 @@ end
 return function(config)
     if config == 0 then
         declarations, declaration_count = {}, 0
-        return environment()
+        return loader.environment()
     end
     if type(config) == "function" then compiler.geometry = config; return end
     if config == 1 then
-        return function(compile, provider)
-            local cache, loading = {}, {}
-            import_local = function(name)
-                if cache[name] ~= nil then return cache[name] end
-                assert(not loading[name], "cyclic local Lua import: " .. name)
-                loading[name] = true
-                local chunk, diagnostic = compile(provider, name, environment())
-                assert(chunk, diagnostic or "cannot load local Lua module: " .. name)
-                local value = chunk()
-                if value == nil then value = true end
-                cache[name], loading[name] = value, nil
-                return value
-            end
-        end
+        return loader.install
     end
     if config.layer ~= nil then config.layer = layer_spec(config.layer) end
     if config.notification_banner ~= nil then config.notification_banner = layer_spec(config.notification_banner) end

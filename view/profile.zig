@@ -3,6 +3,32 @@ const std = @import("std");
 const posix = std.posix;
 const Lua = @import("lua_mod");
 
+/// Trusted lexical profile environment and local module loader.
+pub const lua_source = @embedFile("profile.lua");
+
+/// The same absolute Wayspot configuration directory for both authored roles.
+pub fn directory(allocator: std.mem.Allocator, xdg: ?[]const u8, home: ?[]const u8) ![]u8 {
+    if (xdg) |path| if (std.fs.path.isAbsolute(path)) return std.fs.path.join(allocator, &.{ path, "wayspot" });
+    if (home) |path| if (std.fs.path.isAbsolute(path)) return std.fs.path.join(allocator, &.{ path, ".config", "wayspot" });
+    return error.ResidentConfigHomeMissing;
+}
+
+/// Load the user's text as its own bounded chunk with the trusted role bootstrap.
+pub fn configure(vm: *Lua, bootstrap: Lua.Callback, install_imports: Lua.Callback, modules: *Modules, text: []const u8) !Lua.Value {
+    if (modules.root != null) {
+        // zig-audit: acknowledge discard
+        // reason: The trusted bootstrap installs the source adapter without returning a value.
+        _ = try vm.callWithSourceProvider(install_imports, &modules.provider);
+    }
+    // zig-audit: acknowledge discard
+    // reason: runWithEnvironment consumes the retained factory's result slot.
+    _ = try vm.call(bootstrap, 0, 100_000);
+    const config = try vm.runWithEnvironment(text);
+    var fields = try config.table();
+    fields.deinit();
+    return vm.callWithResult(bootstrap, 100_000);
+}
+
 /// Read a stable regular file into caller storage; refuse truncation and nonregular paths.
 pub fn read(io: std.Io, path: []const u8, storage: []u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.ResidentConfigPathInvalid;

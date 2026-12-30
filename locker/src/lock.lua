@@ -1,21 +1,17 @@
 -- Deterministic default presentation. The host supplies only coarse state.
-local compiler = viewCompiler(function(node)
-    if node.action ~= nil then
-        assert(node.action.kind == "submit", "unknown lock presentation intent")
-    end
-    return node.action
-end)
-local layout = compiler.modules["wattle.layout"]
-local box = compiler.modules["wattle.box"]
-local text = compiler.modules["wattle.text"]
-local button = compiler.modules["wattle.button"]
+local lock = require("wayspot.lock")
+local layout = require("wattle.layout")
+local box = require("wattle.box")
+local text = require("wattle.text")
+local button = require("wattle.button")
 
-return function(frame)
-    local w, h = frame.width, frame.height
+return lock.new { view = function()
+    local w, h = lock.size()
+    local frame = lock.state()
     local root = { width=w, height=h, fill=0x10131e }
     -- A tiny or newly configured output can always receive an opaque cover.
     if w < 144 or h < 180 then
-        return { nodes=compiler.compile(box.new(root), w, h, frame.node_limit) }
+        return box.new(root)
     end
     local state, feedback = frame.interaction, frame.feedback
     local title = frame.window and (frame.synthetic and "Test input only" or "Sign-in check")
@@ -42,7 +38,7 @@ return function(frame)
     local control = { height=44, fill=fill, color=0x10131e, text=caption }
     local submit
     if feedback == "checking" then submit=text.new(control)
-    else control.action={kind="submit"}; submit=button.new(control) end
+    else control.action=lock.submit(); submit=button.new(control) end
     root.children={
         box.new({height=top}),
         layout.row({height=card_h, children={
@@ -54,5 +50,5 @@ return function(frame)
             }}),
         }}),
     }
-    return { nodes=compiler.compile(layout.column(root), w, h, frame.node_limit) }
-end
+    return layout.column(root)
+end }

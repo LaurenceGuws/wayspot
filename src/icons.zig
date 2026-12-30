@@ -1,7 +1,7 @@
 //! Resolve installed PNG icons off the render loop; tray and desktop entry inputs have different authority.
 const std = @import("std");
 const codec = @import("wattle_image");
-const regularFile = @import("config_file.zig");
+const regularFile = @import("wayspot_view").profile;
 
 const index_limit = 64 * 1024;
 const Limits = struct {

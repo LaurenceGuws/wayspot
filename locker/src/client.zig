@@ -517,7 +517,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     defer if (options.pam) snow_auth_finish();
     var view: art = undefined;
-    try view.init(init.gpa);
+    const profile = if (options.pam and !synthetic and !window) try art.profilePath(init) else null;
+    defer if (profile) |path| init.gpa.free(path);
+    try view.init(init.gpa, if (profile) |path| .{ .io = init.io, .path = path } else null);
     defer view.deinit();
     var client: Client = .{ .gpa = init.gpa, .view = &view };
     defer {

@@ -2,7 +2,7 @@
 const std = @import("std");
 const posix = std.posix;
 const Control = @import("control.zig");
-const config_file = @import("config_file.zig");
+const config_file = @import("wayspot_view").profile;
 const Stop = @import("stop.zig");
 const ScreenshotPreview = @import("portal/preview.zig");
 const Portal = @import("portal/root.zig").Service;
@@ -110,16 +110,9 @@ fn readConfig(init: std.process.Init, allocator: std.mem.Allocator, vm: *Shell.R
         selected.* = try allocator.dupe(u8, path);
         return readProfile(init.io, allocator, vm, path);
     }
-    const xdg = init.environ_map.get("XDG_CONFIG_HOME") orelse "";
-    const root = if (std.fs.path.isAbsolute(xdg))
-        try std.fs.path.join(init.gpa, &.{ xdg, "wayspot" })
-    else blk: {
-        const home = init.environ_map.get("HOME") orelse "";
-        if (!std.fs.path.isAbsolute(home)) {
-            std.log.err("set an absolute XDG_CONFIG_HOME or HOME, or pass a resident config path", .{});
-            return error.ResidentConfigHomeMissing;
-        }
-        break :blk try std.fs.path.join(init.gpa, &.{ home, ".config", "wayspot" });
+    const root = config_file.directory(init.gpa, init.environ_map.get("XDG_CONFIG_HOME"), init.environ_map.get("HOME")) catch |err| {
+        if (err == error.ResidentConfigHomeMissing) std.log.err("set an absolute XDG_CONFIG_HOME or HOME, or pass a resident config path", .{});
+        return err;
     };
     defer init.gpa.free(root);
 
@@ -1095,20 +1088,20 @@ test "resident config admits only bounded regular file bytes" {
     var bytes: [config_capacity]u8 = undefined;
     for ([_][]const u8{ "config", "linked" }) |name| {
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, name });
-        try std.testing.expectEqualStrings(good, try @import("config_file.zig").read(io, path, &bytes));
+        try std.testing.expectEqualStrings(good, try @import("wayspot_view").profile.read(io, path, &bytes));
     }
     for ([_][]const u8{ "directory", "fifo", "linked-fifo" }) |name| {
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, name });
-        try std.testing.expectError(error.ResidentConfigNotRegularFile, @import("config_file.zig").read(io, path, &bytes));
+        try std.testing.expectError(error.ResidentConfigNotRegularFile, @import("wayspot_view").profile.read(io, path, &bytes));
     }
     var padded: [config_capacity]u8 = @splat(' ');
     @memcpy(padded[0..good.len], good);
     try fixture.dir.writeFile(io, .{ .sub_path = "below", .data = padded[0 .. padded.len - 1] });
     try fixture.dir.writeFile(io, .{ .sub_path = "limit", .data = &padded });
     const below = try std.fmt.bufPrint(&path_buf, "{s}/below", .{root});
-    try std.testing.expectEqualSlices(u8, padded[0 .. padded.len - 1], try @import("config_file.zig").read(io, below, &bytes));
+    try std.testing.expectEqualSlices(u8, padded[0 .. padded.len - 1], try @import("wayspot_view").profile.read(io, below, &bytes));
     const limit = try std.fmt.bufPrint(&path_buf, "{s}/limit", .{root});
-    try std.testing.expectError(error.StreamTooLong, @import("config_file.zig").read(io, limit, &bytes));
+    try std.testing.expectError(error.StreamTooLong, @import("wayspot_view").profile.read(io, limit, &bytes));
 }
 
 test "profile requires local modules explicitly, caches exports, and refuses escaped files" {
