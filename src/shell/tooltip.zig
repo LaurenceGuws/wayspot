@@ -83,16 +83,7 @@ pub const Popup = struct {
         try self.presentation.paint(.{
             .frame_style = .{ .radius = 6, .corner_style = .circular, .border = .{ .width = 1, .color = 0x455168 } },
             .view = &view,
-            .search = &.{},
-            .search_focused = false,
-            .draft = null,
-            .visible_image = null,
-            .tray_snapshot = null,
-            .app_icons = null,
-            .open_submenu = null,
-            .popup_gutter = null,
-            .pointer = null,
-        }, frame);
+        }, try Presentation.Frame.init(frame.pixels, .{ .width = frame.logical.width, .height = frame.logical.height }, .{ .width = frame.layout.extent.width, .height = frame.layout.extent.height }, frame.layout.stride, frame.scale));
     }
 };
 

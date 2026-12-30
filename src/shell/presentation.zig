@@ -1,18 +1,12 @@
 //! Paints an authored shell frame and records hit geometry from that same pass.
 //! This owner has no surface, input dispatch, Lua VM or service lifecycle.
 const std = @import("std");
-const Window = @import("wattle_panel_window").Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const visual = @import("wattle_text_visual");
 const grapheme = @import("wattle_unicode");
 const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
 const Shell = @import("runtime.zig");
-const ClipboardEditor = @import("../clipboard/editor.zig");
-const ImagePreview = @import("../clipboard/image_preview.zig");
-const Tray = @import("../tray/host.zig");
-const AppIcons = @import("../apps/icons.zig").Cache;
-const SearchField = @import("search_field.zig");
 const Self = @This();
 
 allocator: std.mem.Allocator,
@@ -26,9 +20,6 @@ search_scroll: f32 = 0,
 staged: Hits = .{},
 painted: Hits = .{},
 
-/// Preview pixels stay owned by the surface's clipboard state.
-pub const PreviewImage = struct { handle: u64, raster: ImagePreview.Raster };
-
 /// Optional alpha-buffer finish, shared by layers and popups.
 pub const FrameStyle = struct {
     radius: u32,
@@ -36,22 +27,50 @@ pub const FrameStyle = struct {
     border: ?Shell.Layer.Border,
 };
 
-/// Borrowed inputs for one paint; the caller retains all view and service state.
+/// Borrowed physical buffer and its logical geometry; no Window owner required.
+pub const Frame = struct {
+    target: render.Target,
+    logical: render.Extent,
+    scale: u32,
+
+    /// Convert a native-endian pixel lease into a checked render target.
+    pub fn init(pixels: []u32, logical: render.Extent, physical: render.Extent, stride: usize, scale: u32) !Frame {
+        const bytes = std.mem.sliceAsBytes(pixels);
+        return .{
+            .target = try render.Target.init(bytes, .{ .width_px = physical.width, .height_px = physical.height, .stride_bytes = stride, .max_bytes = bytes.len }),
+            .logical = logical,
+            .scale = scale,
+        };
+    }
+};
+
+/// One borrowed node's native content, projected by the service owner.
+pub const NodeInput = struct {
+    pixels: ?Pixels = null,
+    expanded: bool = false,
+    field: union(enum) { none, unavailable, editable: Field } = .none,
+};
+
+/// Exact field bytes, edit revision and scroll policy for one paint occurrence.
+pub const Field = struct {
+    bytes: []const u8,
+    caret_byte: ?u32 = null,
+    selection: ?[2]u32 = null,
+    selected_break: bool = false,
+    placeholder: []const u8 = "",
+    revision: u64,
+    mode: union(enum) { single, multiline: ?usize },
+};
+
+/// Borrowed inputs for one paint; the caller retains all native content.
 pub const Scene = struct {
     frame_style: ?FrameStyle = null,
     transparent: bool = false,
     monospace_font: ?[]const u8 = null,
     view: *const Shell.Frame,
-    search: *const SearchField,
-    search_focused: bool,
-    draft: ?*ClipboardEditor,
-    visible_image: ?*const PreviewImage,
-    screenshot: ?Pixels = null,
-    tray_snapshot: ?*const Tray.Snapshot,
-    app_icons: ?*AppIcons,
-    open_submenu: ?i32,
-    popup_gutter: ?PopupGutter,
-    pointer: ?[2]f64,
+    input: []const NodeInput = &.{},
+    popup_gutter: ?PopupGutter = null,
+    pointer: ?[2]f64 = null,
 };
 
 /// Publish hit geometry only after Wattle accepts the buffer commit.
@@ -82,11 +101,6 @@ pub const Hit = struct {
     field: ?FieldHit = null,
     secondary_menu: ?u32 = null,
     semantic: ?ui.semantics.Control = null,
-
-    /// The menu item selected by this occurrence, if any.
-    pub fn trayMenu(hit: Hit) ?u32 {
-        return hit.secondary_menu orelse if (hit.target == .tray_menu) hit.target.tray_menu else null;
-    }
 };
 /// Use half-open logical bounds for hover and pointer delivery.
 pub fn hitContains(b: render.Rect, x: f64, y: f64) bool {
@@ -133,7 +147,7 @@ pub const PopupGutter = struct {
     size: u8,
 
     /// Extend the role size to include the transparent gutter.
-    pub fn surface(self: PopupGutter, width: u32, height: u32) Window.Extent {
+    pub fn surface(self: PopupGutter, width: u32, height: u32) render.Extent {
         return switch (self.edge) {
             .top, .bottom => .{ .width = width, .height = height + self.size },
             .left, .right => .{ .width = width + self.size, .height = height },
@@ -141,7 +155,7 @@ pub const PopupGutter = struct {
     }
 
     /// Return the interactive body inside the configured surface.
-    pub fn content(self: PopupGutter, extent: Window.Extent) render.Rect {
+    pub fn content(self: PopupGutter, extent: render.Extent) render.Rect {
         return switch (self.edge) {
             .top => .{ .x = 0, .y = self.size, .width = extent.width, .height = extent.height -| self.size },
             .bottom => .{ .x = 0, .y = 0, .width = extent.width, .height = extent.height -| self.size },
@@ -150,28 +164,31 @@ pub const PopupGutter = struct {
         };
     }
 
-    fn finish(frame: Window.Frame, body: render.Rect, mark_opaque: bool) void {
-        const width = frame.layout.extent.width;
-        const height = frame.layout.extent.height;
+    fn finish(frame: Frame, body: render.Rect, mark_opaque: bool) void {
+        const target = frame.target;
+        const width = target.width_px;
         const left: usize = @intCast(body.x);
         const top: usize = @intCast(body.y);
         const right = left + body.width;
         const bottom = top + body.height;
-        const stride = frame.layout.stride / @sizeOf(u32);
-        for (0..height) |row| {
-            const pixels = frame.pixels[row * stride ..][0..width];
+        for (0..target.height_px) |row| {
+            const bytes = target.pixels[row * target.stride_bytes ..][0 .. @as(usize, width) * 4];
             if (row < top or row >= bottom) {
-                @memset(pixels, 0);
+                @memset(bytes, 0);
             } else {
-                @memset(pixels[0..left], 0);
-                if (mark_opaque) for (pixels[left..right]) |*pixel| {
-                    pixel.* |= 0xff000000;
-                };
-                @memset(pixels[right..], 0);
+                @memset(bytes[0 .. left * 4], 0);
+                if (mark_opaque) markOpaquePixels(bytes[left * 4 .. right * 4]);
+                @memset(bytes[right * 4 ..], 0);
             }
         }
     }
 };
+
+// Native-endian XRGB/ARGB: retain all color bytes and replace alpha only.
+fn markOpaquePixels(bytes: []u8) void {
+    const alpha: usize = if (@import("builtin").cpu.arch.endian() == .little) 3 else 0;
+    for (0..bytes.len / 4) |i| bytes[i * 4 + alpha] = 255;
+}
 
 /// Drop shaped editable text and its retained scroll origin.
 pub fn clearFieldCache(self: *Self) void {
@@ -260,15 +277,7 @@ fn ellipsize(painter: *ui.Painter, text: []const u8, available: f32, out: []u8) 
     return out[0 .. end + ellipsis.len];
 }
 
-const EditableLine = struct {
-    bytes: []const u8,
-    caret_byte: ?u32,
-    selection: ?[2]u32,
-    selected_break: bool = false,
-    placeholder: []const u8 = "",
-};
-
-fn paintEditableLine(panel: *Self, inner: render.Canvas, painter: *ui.Painter, line: EditableLine, node: Shell.Node, y: f32, scroll: *f32) !?f32 {
+fn paintEditableLine(panel: *Self, inner: render.Canvas, painter: *ui.Painter, line: Field, node: Shell.Node, y: f32, scroll: *f32) !?f32 {
     const cache = try panel.editableCache();
     const prepared = cache.prepare(painter, line.bytes) catch |err| {
         if (!ui.field_line.isLayoutRefusal(err)) return err;
@@ -313,25 +322,6 @@ fn paintEditableLine(panel: *Self, inner: render.Canvas, painter: *ui.Painter, l
     return origin;
 }
 
-fn paintDraftLine(panel: *Self, inner: render.Canvas, painter: *ui.Painter, line: *const ClipboardEditor.View.Line, node: Shell.Node, y: f32, revision: u64) !void {
-    if (line.caret_byte != null) {
-        const start = line.source(0);
-        if (panel.field_start != start) panel.field_scroll = 0;
-        panel.field_start = start;
-    }
-    const origin = (try paintEditableLine(panel, inner, painter, .{
-        .bytes = line.slice(),
-        .caret_byte = line.caret_byte,
-        .selection = line.selection,
-        .selected_break = line.selected_break,
-    }, node, y, &panel.field_scroll)) orelse return;
-    panel.staged.append(.{
-        .bounds = inner.bounds,
-        .target = .{ .clipboard_caret = line.number },
-        .field = .{ .revision = revision, .origin = origin, .font = node.font, .scale = panel.scale },
-    });
-}
-
 fn labelPainter(self: *Self, font: Shell.Font, monospace_font: ?[]const u8) !*ui.Painter {
     const slot = &self.painters[@backingInt(font)];
     if (slot.* == null) {
@@ -367,14 +357,15 @@ pub fn labelWidth(self: *Self, scale: u32, bytes: []const u8) !f32 {
 }
 
 /// Draw the authored frame and stage matching hits; the caller admits them on presentation.
-pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
+pub fn paint(self: *Self, scene: Scene, frame: Frame) !void {
     if (self.scale != frame.scale) {
         self.resetPainters();
         self.scale = frame.scale;
     }
-    const pixels = std.mem.sliceAsBytes(frame.pixels);
-    const target = try render.Target.init(pixels, .{ .width_px = frame.layout.extent.width, .height_px = frame.layout.extent.height, .stride_bytes = frame.layout.stride, .max_bytes = pixels.len });
-    const logical: render.Extent = .{ .width = frame.logical.width, .height = frame.logical.height };
+    const target = frame.target;
+    const logical = frame.logical;
+    try target.validate();
+    if (scene.input.len != 0 and scene.input.len != scene.view.count) return error.PaintInputCount;
     // An alpha surface owns the whole configured viewport, including the
     // last fractional-scale pixel. This also covers square bordered layers.
     const finish_frame = scene.frame_style != null;
@@ -386,22 +377,21 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
     var opaque_count: usize = 0;
     const physical: render.Extent = .{ .width = target.width_px, .height = target.height_px };
     const transparent_geometry = if (scene.transparent) try render.Geometry.root(physical, viewport) else null;
-    if (scene.transparent) @memset(frame.pixels, 0);
+    if (scene.transparent) @memset(target.pixels, 0);
     const pass = try self.renderer.begin(target, viewport);
     var painting = true;
     errdefer if (painting) pass.abort() catch |err| std.log.warn("layer paint retirement: {t}", .{err});
     if (!scene.transparent) try pass.clear(rgb(0x10131e));
     const canvas = try pass.canvas();
     self.staged.count = 0;
-    const draft = scene.draft;
-    const projected = if (draft) |editor| editor.view(frame.logical.width, frame.logical.height) else null;
     const content_rect = if (scene.popup_gutter) |gutter| gutter.content(frame.logical) else render.Rect{
         .x = 0,
         .y = 0,
         .width = frame.logical.width,
         .height = frame.logical.height,
     };
-    for (scene.view.nodes[0..scene.view.count]) |node| {
+    for (scene.view.nodes[0..scene.view.count], 0..) |node, index| {
+        const input = if (scene.input.len == 0) NodeInput{} else scene.input[index];
         if (node.x + node.width > content_rect.width or node.y + node.height > content_rect.height) continue;
         const rect: render.Rect = .{
             .x = content_rect.x + @as(i32, @intCast(node.x)),
@@ -411,9 +401,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
         };
         const child = try canvas.child(rect);
         const hovered = node.action != null and if (scene.pointer) |at| hitContains(rect, at[0], at[1]) else false;
-        const expanded = if (node.action) |action| action == .tray_navigate and
-            action.tray_navigate.direction == .child and scene.open_submenu == action.tray_navigate.direction.child else false;
-        const background = if (expanded) node.expanded_fill orelse node.fill else if (hovered) node.hover orelse node.fill else node.fill;
+        const background = if (input.expanded) node.expanded_fill orelse node.fill else if (hovered) node.hover orelse node.fill else node.fill;
         if (transparent_geometry) |geometry| {
             // The CPU painter writes XRGB. Record opaque backing from the same
             // rectangles instead of treating any RGB value as a transparency key.
@@ -441,7 +429,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
             .height = node.height - pad[0] - pad[2],
         } else .{ .x = 0, .y = 0, .width = node.width, .height = node.height };
         // The inner canvas clips content, not the background or painted hit area.
-        const field = if (node.action) |action| action == .clipboard_caret or action == .search_caret else false;
+        const field = input.field != .none;
         const inner = if (node.padding != null and (node.image != null or node.len != 0 or field)) try child.child(content) else child;
         if (node.image) |handle| {
             const icon: ?Pixels = switch (handle) {
@@ -464,23 +452,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
                     }, rgb(node.color));
                     break :control null;
                 },
-                .tray => |id| tray_pixels: {
-                    const snapshot = scene.tray_snapshot orelse break :tray_pixels null;
-                    const entry = snapshot.find(id) orelse break :tray_pixels null;
-                    const bytes = entry.pixels orelse break :tray_pixels null;
-                    break :tray_pixels .{ .bytes = bytes, .width = entry.width, .height = entry.height };
-                },
-                .clipboard => |id| clipboard_pixels: {
-                    const current = scene.visible_image orelse break :clipboard_pixels null;
-                    if (current.handle != id) break :clipboard_pixels null;
-                    break :clipboard_pixels .{ .bytes = current.raster.pixels, .width = current.raster.size.width, .height = current.raster.size.height };
-                },
-                .screenshot => scene.screenshot,
-                .app => |id| app_pixels: {
-                    const cache = scene.app_icons orelse break :app_pixels null;
-                    const image = cache.image(id) orelse break :app_pixels null;
-                    break :app_pixels .{ .bytes = image.pixels, .width = image.width, .height = image.height };
-                },
+                else => input.pixels,
             };
             if (icon) |source| try drawIcon(inner, content, source);
         }
@@ -491,30 +463,26 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
             const width: f32 = @floatFromInt(content.width);
             const height: f32 = @floatFromInt(content.height);
             const y = @max(0, (height - painter.lineHeight()) / 2);
-            if (field and node.action.? == .search_caret) {
-                const search = scene.search;
-                const bytes = search.text();
-                const selected = try search.editor.selected(bytes);
-                if (try paintEditableLine(self, inner, painter, .{
-                    .bytes = bytes,
-                    .caret_byte = if (scene.search_focused) @intCast(search.editor.cursor) else null,
-                    .selection = if (scene.search_focused) if (selected) |range| .{ @intCast(range.start), @intCast(range.end) } else null else null,
-                    .placeholder = label,
-                }, node, y, &self.search_scroll)) |origin| {
+            if (field) {
+                const editable = switch (input.field) {
+                    .editable => |value| value,
+                    else => continue,
+                };
+                const single = editable.mode == .single;
+                if (!single and editable.caret_byte != null) {
+                    const start = editable.mode.multiline;
+                    if (self.field_start != start) self.field_scroll = 0;
+                    self.field_start = start;
+                }
+                const scroll = if (single) &self.search_scroll else &self.field_scroll;
+                if (try paintEditableLine(self, inner, painter, editable, node, y, scroll)) |origin| {
+                    const action = node.action orelse return error.PaintFieldAction;
                     self.staged.append(.{
-                        .bounds = rect,
-                        .target = .search_caret,
-                        .field = .{ .revision = search.revision, .origin = origin + @as(f32, @floatFromInt(inner.bounds.x - rect.x)), .font = node.font, .scale = self.scale },
+                        .bounds = if (single) rect else inner.bounds,
+                        .target = action,
+                        .field = .{ .revision = editable.revision, .origin = origin + (if (single) @as(f32, @floatFromInt(inner.bounds.x - rect.x)) else 0), .font = node.font, .scale = self.scale },
                     });
                 }
-                continue;
-            }
-            if (field) {
-                const view = if (projected) |*value| value else continue;
-                const line = for (view.lines[0..view.len]) |*row| {
-                    if (row.number == node.action.?.clipboard_caret and std.mem.eql(u8, row.slice(), label)) break row;
-                } else continue;
-                try paintDraftLine(self, inner, painter, line, node, y, draft.?.revision);
                 continue;
             }
             var shortened: [Shell.text_capacity + ellipsis.len]u8 = undefined;
@@ -532,12 +500,11 @@ pub fn paint(self: *Self, scene: Scene, frame: Window.Frame) !void {
     try pass.end();
     painting = false;
     if (scene.transparent) {
-        const stride = frame.layout.stride / @sizeOf(u32);
         for (backing_rects[0..opaque_count]) |area| {
             const left: usize = @intCast(area.x);
             const top: usize = @intCast(area.y);
             for (top..top + area.height) |y| {
-                for (frame.pixels[y * stride + left ..][0..area.width]) |*pixel| pixel.* |= 0xff000000;
+                markOpaquePixels(target.pixels[y * target.stride_bytes + left * 4 ..][0 .. @as(usize, area.width) * 4]);
             }
         }
     }
@@ -615,21 +582,9 @@ test "fractional popup paint stages hits without changing the presented frame" {
     var view: Shell.Frame = .{ .count = 1 };
     view.nodes[0] = .{ .x = 2, .y = 2, .width = 4, .height = 4, .fill = 0xff0000, .action = .{ .focus = .{ .kind = .workspace, .id = 1 } } };
     var pixels: [18 * 18]u32 = undefined;
-    const frame: Window.Frame = .{
-        .logical = .{ .width = 12, .height = 12 },
-        .scale = 180,
-        .layout = .{ .extent = .{ .width = 18, .height = 18 }, .stride = 18 * 4, .bytes = @sizeOf(@TypeOf(pixels)) },
-        .pixels = &pixels,
-    };
+    const frame = try Frame.init(&pixels, .{ .width = 12, .height = 12 }, .{ .width = 18, .height = 18 }, 18 * 4, 180);
     const scene: Scene = .{
         .view = &view,
-        .search = &.{},
-        .search_focused = false,
-        .draft = null,
-        .visible_image = null,
-        .tray_snapshot = null,
-        .app_icons = null,
-        .open_submenu = null,
         .popup_gutter = .{ .edge = .top, .size = 2 },
         .pointer = null,
     };
@@ -649,4 +604,44 @@ test "fractional popup paint stages hits without changing the presented frame" {
     presentation.present();
     try t.expect(presentation.painted.at(2, 4) == null);
     try t.expectEqual(view.nodes[0].action, presentation.painted.at(7, 4));
+}
+
+test "borrowed field revision and inner geometry are committed together" {
+    const t = std.testing;
+    const renderer = try render.Renderer.init(t.allocator, .{ .limits = .{
+        .max_textures = 64,
+        .max_texture_bytes = 4 * 1024 * 1024,
+        .max_total_texture_bytes = 16 * 1024 * 1024,
+    } });
+    defer renderer.deinit();
+    var presentation: Self = .{ .allocator = t.allocator, .renderer = renderer };
+    defer presentation.resetPainters();
+    var view: Shell.Frame = .{ .count = 2 };
+    view.nodes[0] = .{ .x = 2, .y = 2, .width = 60, .height = 24, .padding = .{ 0, 4, 0, 4 }, .action = .search_caret };
+    view.nodes[1] = .{ .x = 2, .y = 28, .width = 60, .height = 24, .padding = .{ 0, 4, 0, 4 }, .action = .{ .clipboard_caret = 3 } };
+    var inputs = [_]NodeInput{
+        .{ .field = .{ .editable = .{ .bytes = "abc", .caret_byte = 3, .revision = 11, .mode = .single } } },
+        .{ .field = .{ .editable = .{ .bytes = "def", .caret_byte = 3, .revision = 19, .mode = .{ .multiline = 5 } } } },
+    };
+    var pixels: [64 * 56]u32 = undefined;
+    const frame = try Frame.init(&pixels, .{ .width = 64, .height = 56 }, .{ .width = 64, .height = 56 }, 64 * 4, 120);
+    const scene: Scene = .{ .view = &view, .input = &inputs };
+    try presentation.paint(scene, frame);
+    try t.expectEqual(@as(usize, 0), presentation.painted.count);
+    presentation.present();
+    try t.expectEqual(@as(usize, 2), presentation.painted.count);
+    const first = presentation.painted.items[0];
+    const second = presentation.painted.items[1];
+    try t.expectEqual(@as(u64, 11), first.field.?.revision);
+    try t.expectEqual(@as(u64, 19), second.field.?.revision);
+    try t.expectEqual(@as(i32, 2), first.bounds.x);
+    try t.expectEqual(@as(i32, 6), second.bounds.x);
+    try t.expectEqual(@as(?u32, 0), presentation.textOffset(first, "abc", 6));
+    inputs[0].field = .unavailable;
+    inputs[1].field.editable.revision = 20;
+    try presentation.paint(scene, frame);
+    try t.expectEqual(@as(u64, 19), presentation.painted.items[1].field.?.revision);
+    presentation.present();
+    try t.expectEqual(@as(usize, 1), presentation.painted.count);
+    try t.expectEqual(@as(u64, 20), presentation.painted.items[0].field.?.revision);
 }

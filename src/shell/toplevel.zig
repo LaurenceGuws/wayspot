@@ -68,23 +68,17 @@ fn compose(self: *Self, vm: *Shell.Runtime, names: []const Name) !void {
 }
 
 fn paint(self: *Self, frame: Window.Frame) !void {
+    var inputs: [Shell.Frame.max_nodes]Presentation.NodeInput = @splat(.{});
+    if (self.screenshot) |raster| {
+        for (self.view.nodes[0..self.view.count], inputs[0..self.view.count]) |node, *input| {
+            if (node.image != null and node.image.? == .screenshot) input.pixels = .{ .bytes = raster.pixels, .width = raster.size.width, .height = raster.size.height };
+        }
+    }
     try self.presentation.paint(.{
         .view = &self.view,
-        .search = &.{},
-        .search_focused = false,
-        .draft = null,
-        .visible_image = null,
-        .screenshot = if (self.screenshot) |raster| .{
-            .bytes = raster.pixels,
-            .width = raster.size.width,
-            .height = raster.size.height,
-        } else null,
-        .tray_snapshot = null,
-        .app_icons = null,
-        .open_submenu = null,
-        .popup_gutter = null,
+        .input = inputs[0..self.view.count],
         .pointer = self.pointer,
-    }, frame);
+    }, try Presentation.Frame.init(frame.pixels, .{ .width = frame.logical.width, .height = frame.logical.height }, .{ .width = frame.layout.extent.width, .height = frame.layout.extent.height }, frame.layout.stride, frame.scale));
 }
 
 fn hover(self: *Self, point: ?[2]f64) void {

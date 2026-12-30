@@ -36,10 +36,14 @@ const Tooltip = @import("tooltip.zig");
 const Hit = Presentation.Hit;
 const Hits = Presentation.Hits;
 const PopupGutter = Presentation.PopupGutter;
-const PreviewImage = Presentation.PreviewImage;
+const PreviewImage = struct { handle: u64, raster: ImagePreview.Raster };
 const SearchField = @import("search_field.zig");
 const SearchPaste = @import("search_paste.zig");
 const SurfaceName = @import("../surface_name.zig");
+
+fn trayMenu(hit: Hit) ?u32 {
+    return hit.secondary_menu orelse if (hit.target == .tray_menu) hit.target.tray_menu else null;
+}
 
 fn same(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -133,7 +137,7 @@ const Panel = struct {
 
     fn compose(panel: *Panel, vm: *Shell.Runtime) bool {
         const outer = panel.extent orelse return false;
-        const body = if (panel.popup_gutter) |gutter| gutter.content(outer) else render.Rect{
+        const body = if (panel.popup_gutter) |gutter| gutter.content(.{ .width = outer.width, .height = outer.height }) else render.Rect{
             .x = 0,
             .y = 0,
             .width = outer.width,
@@ -2646,7 +2650,8 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
     const placement = popupPlacement(edge, extent, anchor, tray_item != null, spec.gap != null);
     const height = if (tray_item != null) self.trayPopupHeight(parent, spec, 0) else spec.height;
     const config = spec.layer(height);
-    const surface = try Window.Surface.create(self.display, gutter.surface(spec.width, height), .{ .layer_popup = .{
+    const outer = gutter.surface(spec.width, height);
+    const surface = try Window.Surface.create(self.display, .{ .width = outer.width, .height = outer.height }, .{ .layer_popup = .{
         .parent = parent.surface,
         .placement = placement,
         .keyboard = .parent,
@@ -2678,7 +2683,7 @@ fn openAnchoredPopup(self: *Self, parent: *Panel, anchor: render.Rect, tray_item
 
 fn paintedTrayAnchor(parent: *const Panel, item: u32) ?render.Rect {
     for (parent.presentation.painted.items[0..parent.presentation.painted.count]) |hit| {
-        if (hit.trayMenu() == item) return hit.bounds;
+        if (trayMenu(hit) == item) return hit.bounds;
     }
     return null;
 }
@@ -2810,7 +2815,10 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
                 popupPlacement(parent.config.edge orelse return error.InvalidPopupParent, parent.extent orelse return error.LayerNotReady, anchor, true, spec.gap != null)
             else
                 panel.tray_placement.?;
-            const extent = if (panel.popup_gutter) |gutter| gutter.surface(panel.config.width, height) else Window.Extent{ .width = panel.config.width, .height = height };
+            const extent = if (panel.popup_gutter) |gutter| outer: {
+                const size = gutter.surface(panel.config.width, height);
+                break :outer Window.Extent{ .width = size.width, .height = size.height };
+            } else Window.Extent{ .width = panel.config.width, .height = height };
             try panel.surface.repositionPopup(extent, placement);
             live.anchor = anchor;
             panel.config.height = height;
@@ -2877,7 +2885,7 @@ fn turnPopup(self: *Self, now: u64) !void {
     if (surface.logical) |extent| {
         if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
             if (panel.popup_gutter) |gutter| {
-                const body = gutter.content(extent);
+                const body = gutter.content(.{ .width = extent.width, .height = extent.height });
                 try surface.setInputRect(@intCast(body.x), @intCast(body.y), .{ .width = body.width, .height = body.height });
             }
             panel.extent = extent;
@@ -3203,12 +3211,12 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 if (button.code == 273 and (panel.config.on_key != null or panel.config.popup != null)) {
                     const hit = panel.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                     if (button.pressed) {
-                        panel.secondary_pressed = if (hit) |target| if (target.trayMenu() != null) target else null else null;
+                        panel.secondary_pressed = if (hit) |target| if (trayMenu(target) != null) target else null else null;
                         if (panel.secondary_pressed != null) continue;
                     } else if (panel.secondary_pressed) |prior| {
                         panel.secondary_pressed = null;
                         if (hit != null and std.meta.eql(prior, hit.?)) {
-                            self.chooseTrayPopup(panel, prior.trayMenu().?, now) catch |err|
+                            self.chooseTrayPopup(panel, trayMenu(prior).?, now) catch |err|
                                 std.log.info("tray menu not opened: {t}", .{err});
                         }
                         continue;
@@ -3322,6 +3330,57 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
 }
 
 fn paint(panel: *Panel, frame: Window.Frame) !void {
+    const draft = if (panel.clipboard) |clip| clip.draft else null;
+    const projected = if (draft) |editor| editor.view(frame.logical.width, frame.logical.height) else null;
+    var inputs: [Shell.Frame.max_nodes]Presentation.NodeInput = @splat(.{});
+    for (panel.view.nodes[0..panel.view.count], inputs[0..panel.view.count]) |*node, *input| {
+        if (node.action) |action| switch (action) {
+            .tray_navigate => |nav| input.expanded = nav.direction == .child and panel.open_submenu == nav.direction.child,
+            .search_caret => {
+                const search = &panel.search_frame;
+                const bytes = search.text();
+                const selected = try search.editor.selected(bytes);
+                input.field = .{ .editable = .{
+                    .bytes = bytes,
+                    .caret_byte = if (panel.search_focused) @intCast(search.editor.cursor) else null,
+                    .selection = if (panel.search_focused) if (selected) |range| .{ @intCast(range.start), @intCast(range.end) } else null else null,
+                    .placeholder = node.bytes[0..node.len],
+                    .revision = search.revision,
+                    .mode = .single,
+                } };
+            },
+            .clipboard_caret => |number| {
+                input.field = .unavailable;
+                if (projected) |*view| {
+                    for (view.lines[0..view.len]) |*line| {
+                        if (line.number != number or !std.mem.eql(u8, line.slice(), node.bytes[0..node.len])) continue;
+                        input.field = .{ .editable = .{
+                            .bytes = line.slice(),
+                            .caret_byte = line.caret_byte,
+                            .selection = line.selection,
+                            .selected_break = line.selected_break,
+                            .revision = draft.?.revision,
+                            .mode = .{ .multiline = line.source(0) },
+                        } };
+                        break;
+                    }
+                }
+            },
+            else => {},
+        };
+        if (node.image) |handle| switch (handle) {
+            .tray => |id| if (panel.tray_snapshot) |snapshot| if (snapshot.find(id)) |entry| if (entry.pixels) |bytes| {
+                input.pixels = .{ .bytes = bytes, .width = entry.width, .height = entry.height };
+            },
+            .clipboard => |id| if (panel.visible_image) |*image| if (image.handle == id) {
+                input.pixels = .{ .bytes = image.raster.pixels, .width = image.raster.size.width, .height = image.raster.size.height };
+            },
+            .app => |id| if (panel.app_icons) |cache| if (cache.image(id)) |image| {
+                input.pixels = .{ .bytes = image.pixels, .width = image.width, .height = image.height };
+            },
+            else => {},
+        };
+    }
     try panel.presentation.paint(.{
         .frame_style = if (panel.config.hasFrameFinish()) .{
             .radius = panel.config.radius,
@@ -3331,16 +3390,10 @@ fn paint(panel: *Panel, frame: Window.Frame) !void {
         .transparent = panel.config.transparent,
         .monospace_font = panel.config.monospace_font,
         .view = &panel.view,
-        .search = &panel.search_frame,
-        .search_focused = panel.search_focused,
-        .draft = if (panel.clipboard) |clip| clip.draft else null,
-        .visible_image = if (panel.visible_image) |*image| image else null,
-        .tray_snapshot = panel.tray_snapshot,
-        .app_icons = panel.app_icons,
-        .open_submenu = panel.open_submenu,
+        .input = inputs[0..panel.view.count],
         .popup_gutter = panel.popup_gutter,
         .pointer = panel.pointer,
-    }, frame);
+    }, try Presentation.Frame.init(frame.pixels, .{ .width = frame.logical.width, .height = frame.logical.height }, .{ .width = frame.layout.extent.width, .height = frame.layout.extent.height }, frame.layout.stride, frame.scale));
 }
 
 test "reopened app views refresh installed and removed applications despite persistent icon demand" {
@@ -3533,7 +3586,7 @@ test "root popup touches the bar while its interactive content leaves a gap" {
 
     const gutter: PopupGutter = .{ .edge = .bottom, .size = 4 };
     const surface = gutter.surface(260, 71);
-    try t.expectEqual(Window.Extent{ .width = 260, .height = 75 }, surface);
+    try t.expectEqual(render.Extent{ .width = 260, .height = 75 }, surface);
     try t.expectEqual(render.Rect{ .x = 0, .y = 0, .width = 260, .height = 71 }, gutter.content(surface));
 
     const legacy = popupPlacement(.bottom, panel, button, true, false);
