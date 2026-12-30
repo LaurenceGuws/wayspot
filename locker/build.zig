@@ -12,8 +12,8 @@ pub fn build(b: *Build) void {
     query.cpu_features_sub = .empty;
     const target = b.resolveTargetQuery(query);
     const optimize: std.builtin.OptimizeMode = .ReleaseSafe;
-    const native = target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux;
-    const test_llvm: ?bool = b.option(bool, "test-llvm", "Use LLVM for development and synthetic locker checks") orelse (if (native) false else null);
+    const is_x86_64_linux = target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux;
+    const test_llvm: ?bool = b.option(bool, "test-llvm", "Use LLVM for development and synthetic locker checks") orelse (if (is_x86_64_linux) false else null);
     const wayland = b.dependency("wayland", .{ .target = target, .optimize = optimize });
     const official = wayland.namedLazyPath("wayland-protocols");
     const bindings = @import("wayland").addProtocols(b, wayland, .{
