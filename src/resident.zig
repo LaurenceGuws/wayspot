@@ -19,6 +19,7 @@ const Watcher = @import("tray/watcher.zig").Watcher;
 const TrayFeed = @import("tray/feed.zig").Feed;
 const LayerSurface = @import("shell/layers.zig");
 const Shell = @import("shell/runtime.zig");
+const Snapshot = @import("shell/snapshot.zig");
 const Lua = @import("lua_mod");
 const Applications = @import("apps/desktop_files.zig");
 const IconSource = @import("icons.zig");
@@ -1521,7 +1522,7 @@ test "notification count is demand tracked and distinguishes zero from unavailab
         \\} }
     );
     const spec = config.layer.?;
-    var state: Shell.ViewState = .{ .width = 80, .height = 30 };
+    var state: Snapshot.State = .{ .width = 80, .height = 30 };
     const offline = try Shell.render(&vm, spec, state);
     try t.expect(offline.notifications and !offline.snowman);
     try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
@@ -1583,7 +1584,7 @@ test "Lua tray rows and Back keep private targets across paint and keys" {
     snapshot.layout.rows[1] = .{ .id = 15, .enabled = false };
     snapshot.layout.rows[2] = .{ .id = 19, .separator = true };
     const layer = config.layer.?;
-    const state: Shell.ViewState = .{ .width = 80, .height = 30, .tray_feed = &feed, .tray = &feed.snapshot };
+    const state: Snapshot.State = .{ .width = 80, .height = 30, .tray_feed = &feed, .tray = &feed.snapshot };
     const root = try Shell.render(&vm, layer, state);
     const child = root.nodes[0].action.?.tray_navigate;
     try t.expectEqual(42, child.item);
@@ -1843,7 +1844,7 @@ test "active notification and application reads copy data, not authority" {
         \\} }
     );
     const spec = config.layer.?;
-    var state: Shell.ViewState = .{ .width = 320, .height = 40 };
+    var state: Snapshot.State = .{ .width = 320, .height = 40 };
     const offline = try Shell.render(&vm, spec, state);
     try t.expect(offline.active_notification and offline.apps and !offline.notifications);
     try t.expectEqualStrings("unavailable", offline.nodes[0].bytes[0..offline.nodes[0].len]);
@@ -1966,7 +1967,7 @@ test "a Lua keyboard capture requests one exact catalogue query" {
         \\}}
     );
     const spec = cfg.layer.?;
-    var state: Shell.ViewState = .{ .width = 200, .height = 45 };
+    var state: Snapshot.State = .{ .width = 200, .height = 45 };
     const idle = try Shell.render(&vm, spec, state);
     try t.expectEqualStrings("find", idle.nodes[0].action.?.keyboard_capture.text());
     try t.expect(!idle.apps);
@@ -2077,7 +2078,7 @@ test "clipboard excerpts are available before the exact selected preview arrives
     @memcpy(entries[1].excerpt_bytes[0..excerpt.len], excerpt);
     entries[1].excerpt_len = excerpt.len;
     var result: Preview.Result = .{ .handle = 9, .text = try Preview.decode("\x02\x00previous") };
-    const state: Shell.ViewState = .{
+    const state: Snapshot.State = .{
         .width = 150,
         .height = 60,
         .transient = true,
@@ -2242,13 +2243,13 @@ test "the authored Apps and Tray use the same viewport with different wheel sele
     const path = try std.fs.path.join(arena.allocator(), &.{ root, "test.lua" });
     const config = try readProfile(io, arena.allocator(), &vm, path);
     const apps = config.surfaces[0].role.layer;
-    const catalogue: []const Shell.App = &.{
+    const catalogue: []const Applications.SearchResults.Row = &.{
         .{ .id = "a.desktop", .name = "Alpha" },   .{ .id = "b.desktop", .name = "Beta" },
         .{ .id = "c.desktop", .name = "Charlie" }, .{ .id = "d.desktop", .name = "Delta" },
         .{ .id = "e.desktop", .name = "Echo" },    .{ .id = "f.desktop", .name = "Foxtrot" },
         .{ .id = "g.desktop", .name = "Golf" },    .{ .id = "h.desktop", .name = "Hotel" },
     };
-    const apps_state: Shell.ViewState = .{ .width = 360, .height = 302, .transient = true, .apps = catalogue };
+    const apps_state: Snapshot.State = .{ .width = 360, .height = 302, .transient = true, .apps = catalogue };
     try t.expect((try Shell.render(&vm, apps, apps_state)).apps);
     try t.expect((try Shell.onKey(&vm, apps.on_key.?, .{ .name = "Up", .pressed = true })) == .redraw);
     try t.expect((try Shell.render(&vm, apps, apps_state)).apps);
@@ -2275,7 +2276,7 @@ test "the authored Apps and Tray use the same viewport with different wheel sele
         row.label[0] = 'A' + @as(u8, @intCast(i));
     }
     const popup = config.layer.?.popup.?;
-    const tray_state: Shell.ViewState = .{ .width = 260, .height = 102, .tray_feed = &feed, .tray = &feed.snapshot };
+    const tray_state: Snapshot.State = .{ .width = 260, .height = 102, .tray_feed = &feed, .tray = &feed.snapshot };
     try t.expect((try Shell.renderView(&vm, popup.view, tray_state)).tray);
     try t.expectEqual(11, (try Shell.onKey(&vm, popup.on_key, .{ .name = "Return" })).activate.tray_invoke.row);
     try t.expect((try Shell.onKey(&vm, popup.on_key, .{ .name = "Down", .pressed = true })) == .redraw);
@@ -2315,7 +2316,7 @@ test "real clipboard view keeps selection across a smaller viewport and a new pa
         .bytes = 3,
         .image = false,
     };
-    var state: Shell.ViewState = .{
+    var state: Snapshot.State = .{
         .width = 684,
         .height = 426,
         .transient = true,
@@ -2485,7 +2486,7 @@ test "real consent picker only returns an explicitly selected live source" {
         screen.* = .{ .id = 20 + i, .len = 1 };
         screen.label[0] = '0' + @as(u8, @intCast(i));
     }
-    var frame: Shell.ViewState = .{
+    var frame: Snapshot.State = .{
         .width = 552,
         .height = 300,
         .transient = true,

@@ -7,6 +7,7 @@ const visual = @import("wattle_text_visual");
 const grapheme = @import("wattle_unicode");
 const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
 const Shell = @import("runtime.zig");
+const View = @import("view.zig");
 const Self = @This();
 
 allocator: std.mem.Allocator,
@@ -92,7 +93,7 @@ pub fn textOffset(self: *Self, hit: Hit, bytes: []const u8, x: f64) ?u32 {
     return (cache.hit(position * scale) catch return null).byte;
 }
 
-const EditableLineCache = ui.field_line.Cache(Shell.text_capacity);
+const EditableLineCache = ui.field_line.Cache(View.text_capacity);
 const FieldHit = struct { revision: u64, origin: f32, font: Shell.Font, scale: u32 };
 /// Action and logical bounds recorded by the same frame paint.
 pub const Hit = struct {
@@ -252,7 +253,7 @@ const ellipsis = "…";
 fn ellipsize(painter: *ui.Painter, text: []const u8, available: f32, out: []u8) ![]const u8 {
     if (try painter.width(text) <= available) return text;
     if (try painter.width(ellipsis) > available) return "";
-    var ends: [Shell.text_capacity]usize = undefined;
+    var ends: [View.text_capacity]usize = undefined;
     var count: usize = 0;
     var clusters = try grapheme.Iterator.init(text);
     while (clusters.next()) |cluster| {
@@ -301,7 +302,7 @@ fn paintEditableLine(panel: *Self, inner: render.Canvas, painter: *ui.Painter, l
     if (line.selection) |span| {
         // Wattle resolves potentially disjoint visual spans from the shaped
         // line, not from logical byte widths or the click target.
-        var intervals: [Shell.text_capacity]visual.Interval = undefined;
+        var intervals: [View.text_capacity]visual.Interval = undefined;
         for (try prepared.selection(try cache.displayOffset(span[0]), try cache.displayOffset(span[1]), &intervals)) |piece| {
             const left = painter.logicalPosition(piece.left);
             const right = painter.logicalPosition(piece.right);
@@ -485,7 +486,7 @@ pub fn paint(self: *Self, scene: Scene, frame: Frame) !void {
                 }
                 continue;
             }
-            var shortened: [Shell.text_capacity + ellipsis.len]u8 = undefined;
+            var shortened: [View.text_capacity + ellipsis.len]u8 = undefined;
             if (node.overflow == .ellipsis)
                 label = try ellipsize(painter, label, width - 2 * legacy_inset, &shortened);
             const x: f32 = switch (node.text_align) {
@@ -559,7 +560,7 @@ test "ellipsis is shaped as part of a fitting prefix and never splits a grapheme
     for ([_]f32{ 1, 1.5 }) |scale| {
         const painter = try ui.Painter.init(t.allocator, renderer, .{ .font_size = 14, .scale = scale });
         defer painter.deinit();
-        var scratch: [Shell.text_capacity + ellipsis.len]u8 = undefined;
+        var scratch: [View.text_capacity + ellipsis.len]u8 = undefined;
         const cluster = "e\u{301}";
         const sample = cluster ++ "WWWWW";
         const budget = try painter.width(cluster ++ ellipsis);

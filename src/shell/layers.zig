@@ -25,6 +25,7 @@ const posix = std.posix;
 const Self = @This();
 
 const Shell = @import("runtime.zig");
+const Snapshot = @import("snapshot.zig");
 const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
 const PortalCapture = @import("../portal/capture.zig");
@@ -71,7 +72,7 @@ const Panel = struct {
     snapshot: ?Snowman.Snapshot = null,
     notifications: ?*const Notification = null,
     notification_icon: ?u32 = null,
-    apps: ?[]const Shell.App = null,
+    apps: ?[]const Applications.SearchResults.Row = null,
     catalogue: ?*const Applications.Discovery = null,
     app_icons: ?*AppIcons = null,
     apps_query: Shell.AppQuery = .{},
@@ -92,7 +93,7 @@ const Panel = struct {
     secondary_pressed: ?Hit = null,
     clipboard: ?struct {
         page: ClipboardList.Page = .{},
-        status: Shell.ClipboardView.Status = .loading,
+        status: Snapshot.ClipboardView.Status = .loading,
         base: u64,
         session: u64,
         time_seconds: i64 = 0,
@@ -107,7 +108,7 @@ const Panel = struct {
         preferred: usize = 0,
         after_preview: ?union(enum) { restore: [32]u8, edit: ClipboardEdit, draft: History.Key } = null,
         draft: ?*ClipboardEditor = null,
-        draft_notice: ?Shell.ClipboardView.DraftNotice = null,
+        draft_notice: ?Snapshot.ClipboardView.DraftNotice = null,
     } = null,
     visible_image: ?PreviewImage = null,
     popup_visible: bool = false,
@@ -273,7 +274,7 @@ const Panel = struct {
         return true;
     }
 
-    fn replaceApps(panel: *Panel, catalogue: *const Applications.Discovery, apps: []const Shell.App) void {
+    fn replaceApps(panel: *Panel, catalogue: *const Applications.Discovery, apps: []const Applications.SearchResults.Row) void {
         if (panel.catalogue == catalogue) return;
         panel.catalogue = catalogue;
         panel.apps = apps;
@@ -462,7 +463,7 @@ banner_generation: ?u64 = null,
 banner_deadline: ?u64 = null,
 dismiss_generation: ?u64 = null,
 launch_app: ?Shell.AppId = null,
-apps: ?[]const Shell.App = null,
+apps: ?[]const Applications.SearchResults.Row = null,
 catalogue: ?*const Applications.Discovery = null,
 app_icons: ?*AppIcons = null,
 tray_snapshot: ?*const Tray.Snapshot = null,
@@ -1476,7 +1477,7 @@ pub fn takeAppsRequest(self: *Self) bool {
 }
 
 /// Rebind every borrowed catalogue before the resident releases its predecessor.
-pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []const Shell.App) void {
+pub fn setApps(self: *Self, catalogue: *const Applications.Discovery, apps: []const Applications.SearchResults.Row) void {
     if (self.catalogue == catalogue) return;
     self.catalogue = catalogue;
     self.apps = apps;
@@ -1689,7 +1690,7 @@ fn restoreClipboard(self: *Self, panel: *Panel, parent: *Panel, handle: u64, at:
     self.refreshTransient(panel);
 }
 
-fn clipboardReady(status: Shell.ClipboardView.Status) bool {
+fn clipboardReady(status: Snapshot.ClipboardView.Status) bool {
     return switch (status) {
         .ready, .refused, .edit_refused, .draft_saved, .draft_unchanged, .draft_unavailable => true,
         else => false,

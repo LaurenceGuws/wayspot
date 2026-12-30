@@ -11,28 +11,15 @@ pub const ControlIcons = Icons.Catalog(&.{
 /// Exact raster sizes available to the shell’s CPU painter.
 pub const control_icon_sizes = Icons.sizes;
 const Semantics = @import("wattle_ui").semantics;
-const RowLayout = @import("wattle_ui").RowLayout;
-const RowRange = @import("wattle_ui").RowRange;
+const View = @import("view.zig");
+const Snapshot = @import("snapshot.zig");
 const Snowman = @import("../snowman.zig");
-const Tray = @import("../tray/host.zig");
-const TrayFeed = @import("../tray/feed.zig").Feed;
 const ClipboardList = @import("../clipboard/list.zig");
-const ClipboardDraft = @import("../clipboard/draft.zig");
-const ClipboardEditor = @import("../clipboard/editor.zig");
-const Preview = @import("../clipboard/preview.zig");
-const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
 const Recording = @import("../portal/record_job.zig");
-const Notice = @import("../notifications/history.zig").Presentation;
 
 const Applications = @import("../apps/desktop_files.zig");
-const AppIcons = @import("../apps/icons.zig").Cache;
 
-// Text is escaped byte by byte; leave room for all admitted collections at once.
-const snapshot_bytes = 128 * 1024;
-
-/// One application record borrowed from the resident catalogue.
-pub const App = Applications.SearchResults.Row;
 /// Exact desktop ID copied through the Lua and painted-action boundary.
 pub const AppId = struct {
     bytes: [Applications.id_capacity]u8 = @splat(0),
@@ -450,9 +437,6 @@ pub const Action = union(enum) {
 /// The shell's two font roles. Renderers own their actual painter instances.
 pub const Font = enum { ui, monospace };
 
-/// Maximum UTF-8 bytes for one authored caption before presentation overflow.
-pub const text_capacity = 128;
-
 /// One copied rectangle with optional paint, text, and click action.
 pub const Node = struct {
     x: u32 = 0,
@@ -472,7 +456,7 @@ pub const Node = struct {
     text_align: enum { left, center, right } = .center,
     overflow: enum { clip, ellipsis } = .clip,
     font: Font = .ui,
-    bytes: [text_capacity]u8 = undefined,
+    bytes: [View.text_capacity]u8 = undefined,
     len: usize = 0,
     action: ?Action = null,
     semantic: ?Semantics.Control = null,
@@ -671,37 +655,6 @@ pub const Frame = struct {
     }
 };
 
-// No trailing gap is required after the last painted row. Wattle supplies
-// the same slot capacity and paint rectangle, whether or not the list fills it.
-fn rowGeometry(args: [4]i64) ?[3]i64 {
-    const height = std.math.cast(u16, args[0]) orelse return null;
-    const row_height = std.math.cast(u16, args[1]) orelse return null;
-    const gap = std.math.cast(u16, args[2]) orelse return null;
-    if (height > 8192 or row_height == 0 or row_height > 8192 or gap > 8192) return null;
-    const pitch = row_height + gap;
-    const complete = (@as(u32, height) + gap) / pitch * pitch;
-    const rows = RowLayout.init(.{ .x = 0, .y = 0, .width = 1, .height = complete }, pitch, gap) catch return null;
-    const index = std.math.cast(usize, args[3]) orelse return null;
-    if (index == 0) return .{ @intCast(rows.count()), 0, 0 };
-    const row = rows.row(index - 1) orelse return null;
-    return .{ @intCast(rows.count()), row.y, row.height };
-}
-
-// The private VM adapter uses Lua's one-based rows. State and policy remain authored.
-fn layoutGeometry(args: [5]i64) ?[3]i64 {
-    switch (args[0]) {
-        0 => return rowGeometry(args[1..5].*),
-        1 => {
-            const total = std.math.cast(usize, args[1]) orelse return null;
-            const slots = std.math.cast(usize, args[2]) orelse return null;
-            const first = std.math.cast(usize, @max(args[3], 1) - 1) orelse return null;
-            const range = RowRange.fit(total, slots, first);
-            return .{ @intCast(range.first + 1), @intCast(range.len), @intCast(range.last_start + 1) };
-        },
-        else => return null,
-    }
-}
-
 /// Private interpreter and bootstrap, owned by one resident.
 pub const Runtime = struct {
     vm: Lua,
@@ -714,7 +667,7 @@ pub const Runtime = struct {
         // A topology turn can own old and candidate layer declarations together.
         // One open popup may also borrow its parent's previous declaration.
         const callback_limit = (2 * max_layers + 1) * 7 + max_surfaces * 3 + 3;
-        try self.vm.initWithLibraries(.{ .source_bytes = snapshot_bytes, .callbacks = callback_limit }, .{
+        try self.vm.initWithLibraries(.{ .source_bytes = Snapshot.capacity, .callbacks = callback_limit }, .{
             .base = true,
             .string = true,
             .table = true,
@@ -722,11 +675,11 @@ pub const Runtime = struct {
         });
         errdefer self.vm.deinit();
         self.modules = .{};
-        self.bootstrap = try self.vm.retain(try self.vm.run(@embedFile("shell.lua")));
+        self.bootstrap = try self.vm.retain(try self.vm.run(View.source ++ "\n" ++ @embedFile("shell.lua")));
         self.install_imports = try self.vm.retain(try self.vm.call(self.bootstrap, 1, 100_000));
         // zig-audit: acknowledge discard
         // reason: The trusted bootstrap only retains the private geometry function.
-        _ = try self.vm.callWithIntegerFunction(self.bootstrap, 5, 3, layoutGeometry);
+        _ = try self.vm.callWithIntegerFunction(self.bootstrap, 5, 3, View.geometry);
         self.vm.discardResult();
     }
 
@@ -786,7 +739,7 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
     try out.writeAll("return {");
     for (outputs) |output| {
         try out.writeAll("{name=");
-        try literal(&out, output.name);
+        try View.literal(&out, output.name);
         if (output.logical) |logical| try out.print(",logical={{x={d},y={d},width={d},height={d}}}", .{
             logical.x, logical.y, logical.width, logical.height,
         });
@@ -818,32 +771,6 @@ pub fn plan(runtime: *Runtime, allocator: std.mem.Allocator, factory: Lua.Callba
 }
 
 // This is a display projection, never a launcher name or a wire identity.
-fn displayLabel(storage: []u8, source: []const u8) []const u8 {
-    const prefix = utf8Prefix(source, storage.len);
-    for (prefix, 0..) |byte, i| storage[i] = if (byte < 32 or byte == 127) ' ' else byte;
-    return storage[0..prefix.len];
-}
-
-fn trimmedLabel(storage: []u8, source: []const u8) []const u8 {
-    return std.mem.trim(u8, displayLabel(storage, source), " ");
-}
-
-fn utf8Prefix(bytes: []const u8, cap: usize) []const u8 {
-    var end = @min(bytes.len, cap);
-    if (end < bytes.len) while (end > 0 and bytes[end] & 0xc0 == 0x80) {
-        end -= 1;
-    };
-    return bytes[0..end];
-}
-
-/// Captions are always quoted data. Escape every byte, not just quotes, so
-/// compositor-provided text cannot contribute syntax to the bootstrap call.
-fn literal(out: *std.Io.Writer, bytes: []const u8) !void {
-    try out.writeByte('"');
-    for (bytes) |byte| try out.print("\\{d:0>3}", .{byte});
-    try out.writeByte('"');
-}
-
 /// Rebuild the view from the latest desktop state, not from a paint callback.
 pub fn renderFrame(runtime: *Runtime, layer: Layer, snapshot: ?*const Snowman.Snapshot) !Frame {
     return renderSized(runtime, layer, layer.width, layer.height, snapshot);
@@ -854,292 +781,23 @@ pub fn renderSized(runtime: *Runtime, layer: Layer, width: u32, height: u32, sna
     return render(runtime, layer, .{ .width = width, .height = height, .desktop = snapshot });
 }
 
-/// Host inputs for one render. Lua reads capabilities through their imports.
-pub const ViewState = struct {
-    width: u32,
-    height: u32,
-    desktop: ?*const Snowman.Snapshot = null,
-    keyboard_focused: bool = false,
-    keyboard_mode: ?[]const u8 = null,
-    popup_visible: bool = false,
-    active_surface: ?SurfaceName = null,
-    visible_windows: []const SurfaceName = &.{},
-    screenshot_size: ?Render.Extent = null,
-    transient: bool = false,
-    notification_count: ?u8 = null,
-    recording: ?Recording.View = null,
-    screencast: ?u64 = null,
-    portal_request: ?*const Portal.View = null,
-    portal_screens: []const Snowman.CaptureScreens.Entry = &.{},
-    portal_region: ?*const Region.Drag = null,
-    active_notification: ?*const Notice = null,
-    notification_icon: ?u32 = null,
-    tray: ?*const Tray.Snapshot = null,
-    tray_feed: ?*const TrayFeed = null,
-    apps: ?[]const App = null,
-    field_text: []const u8 = "",
-    apps_query: []const u8 = "",
-    apps_matches: []const App = &.{},
-    apps_window: ?Applications.SearchResults = null,
-    catalogue: ?*const Applications.Discovery = null,
-    app_icons: ?*const AppIcons = null,
-    clipboard: ?ClipboardView = null,
-};
-
-/// Borrow clipboard rows and at most one selected multiline preview for this view.
-pub const ClipboardView = struct {
-    /// Presentation state of the one live watcher request.
-    pub const Status = enum {
-        loading,
-        ready,
-        restoring,
-        refused,
-        unavailable,
-        updating,
-        edit_refused,
-        draft_loading,
-        draft_ready,
-        draft_saving,
-        draft_unconfirmed,
-        draft_unavailable,
-        draft_saved,
-        draft_unchanged,
-    };
-    /// A recoverable draft refusal, independent of the stored text.
-    pub const DraftNotice = enum { limit, empty, full, changed, refused };
-    status: Status,
-    base: u64,
-    time_seconds: i64,
-    entries: []const ClipboardList.Entry,
-    preferred: usize = 0,
-    session: u64 = 0,
-    first: u32 = 0,
-    total: ?u32 = null,
-    reset_selection: bool = false,
-    listed_offset: u32 = 0,
-    listed_query: []const u8 = "",
-    preview: ?*const Preview.Result = null,
-    preview_image: ?@import("wattle_render").Extent = null,
-    draft: ?*const ClipboardEditor.View = null,
-    draft_notice: ?DraftNotice = null,
-};
-
 /// Render from the current Wayland and resident-owned facts.
-pub fn render(runtime: *Runtime, layer: Layer, state: ViewState) !Frame {
+pub fn render(runtime: *Runtime, layer: Layer, state: Snapshot.State) !Frame {
     return renderView(runtime, layer.view, state);
 }
 
 /// Compose the same view tree for a layer, popup, or normal window.
-pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: ViewState) !Frame {
+pub fn renderView(runtime: *Runtime, view: Lua.Callback, state: Snapshot.State) !Frame {
     const vm = &runtime.vm;
-    var storage: [snapshot_bytes]u8 = undefined;
+    var storage: [Snapshot.capacity]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
-    try out.print("return {{width={d},height={d},keyboard_focused={},popup_visible={},transient={},node_limit={d}", .{ state.width, state.height, state.keyboard_focused, state.popup_visible, state.transient, Frame.max_nodes });
-    try out.writeAll(",field_text=");
-    try literal(&out, state.field_text);
-    if (state.active_surface) |*name| {
-        try out.writeAll(",active_surface=");
-        try literal(&out, name.slice());
-    }
-    if (state.visible_windows.len != 0) {
-        try out.writeAll(",visible_windows={");
-        for (state.visible_windows) |*name| {
-            try out.writeByte('[');
-            try literal(&out, name.slice());
-            try out.writeAll("]=true,");
-        }
-        try out.writeByte('}');
-    }
-    if (state.screenshot_size) |size| try out.print(",screenshot_size={{width={d},height={d}}}", .{ size.width, size.height });
-    if (state.keyboard_mode) |mode| {
-        try out.writeAll(",keyboard_mode=");
-        try literal(&out, mode);
-    }
-    if (state.screencast) |ticket| try out.print(",screencast={d}", .{ticket});
-    if (state.recording) |recording| try out.print(",recording={{phase='{t}',generation={d},seconds={d}}}", .{ recording.phase, recording.generation, recording.seconds });
-    if (state.portal_region) |drag| {
-        if (drag.box()) |box| try out.print(",portal_region={{x={d},y={d},width={d},height={d},ready={}}}", .{
-            box.x, box.y, box.width, box.height, drag.crop() != null,
-        });
-    }
-    if (state.portal_request) |request| {
-        try out.print(",portal_request={{ticket={d},target='{t}',phase='{t}',purpose='{t}',area_enabled={},app_id=", .{ request.ticket, request.target, request.phase, request.purpose, request.area_enabled });
-        try literal(&out, request.appId());
-        var app_label: [80]u8 = undefined;
-        try out.writeAll(",app_label=");
-        try literal(&out, trimmedLabel(&app_label, request.appId()));
-        try out.writeByte('}');
-        try out.writeAll(",portal_screens={");
-        for (state.portal_screens) |*screen| {
-            try out.print("{{id={d},name=", .{screen.id});
-            try literal(&out, screen.name());
-            try out.writeAll("},");
-        }
-        try out.writeByte('}');
-    }
-    if (state.notification_count) |count| try out.print(",notification_count={d}", .{count});
-    if (state.active_notification) |notice| {
-        try out.print(",active_notification={{generation={d},received_at={d},summary=", .{ notice.generation, notice.received_at });
-        try literal(&out, utf8Prefix(notice.summary, 512));
-        try out.writeAll(",body=");
-        try literal(&out, utf8Prefix(notice.body, 1024));
-        var label: [text_capacity]u8 = undefined;
-        try out.writeAll(",label=");
-        try literal(&out, trimmedLabel(&label, notice.summary));
-        try out.writeAll(",app=");
-        try literal(&out, trimmedLabel(label[0..80], notice.app_name));
-        if (state.notification_icon) |id| try out.print(",icon={d}", .{id});
-        try out.writeAll(",body_label=");
-        try literal(&out, trimmedLabel(&label, notice.body));
-        try out.writeByte('}');
-    }
-    if (state.clipboard) |clip| {
-        try out.writeAll(",clipboard_listed_query=");
-        try literal(&out, clip.listed_query);
-        try out.print(",clipboard_status='{s}',clipboard_preferred={d},clipboard_entries={{", .{ @tagName(clip.status), clip.preferred + 1 });
-        for (clip.entries, 0..) |*entry, index| {
-            try out.print(
-                "{{handle={d},age={d},bytes={d},image={},pinned={},editable={},excerpt=",
-                .{ clip.base + index, @max(0, clip.time_seconds -| entry.created), entry.bytes, entry.image, entry.key.pinned, !entry.image and entry.bytes <= ClipboardDraft.capacity },
-            );
-            try literal(&out, entry.excerpt());
-            try out.writeAll("},");
-        }
-        try out.writeByte('}');
-        try out.print(",clipboard_first={d},clipboard_total={d},clipboard_session={d},clipboard_page={d}" ++
-            ",clipboard_reset={},clipboard_listed_offset={d}", .{
-            @as(u64, clip.first) + 1, clip.total orelse @as(u32, @intCast(clip.entries.len)),
-            clip.session,             clip.base,
-            clip.reset_selection,     clip.listed_offset,
-        });
-        if (clip.draft_notice) |notice| try out.print(",clipboard_draft_notice='{s}'", .{@tagName(notice)});
-        if (clip.draft) |draft| {
-            try out.print(",clipboard_draft={{empty={},lines={{", .{draft.empty});
-            for (draft.lines[0..draft.len]) |*row| {
-                try out.print("{{number={d},active={},text=", .{ row.number, row.active });
-                try literal(&out, row.slice());
-                try out.writeAll("},");
-            }
-            try out.writeAll("}}");
-        }
-        if (clip.preview) |preview| {
-            try out.print(",clipboard_preview_handle={d}", .{preview.handle});
-            if (clip.preview_image) |size| try out.print(",clipboard_preview_image={{clipboard={d},width={d},height={d}}}", .{ preview.handle, size.width, size.height });
-            if (preview.text) |*text| {
-                try out.print(",clipboard_preview_truncated={},clipboard_preview_text=", .{text.truncated});
-                try literal(&out, text.slice());
-                try out.writeAll(",clipboard_preview_lines={");
-                var lines = std.mem.splitScalar(u8, text.slice(), '\n');
-                var label: [text_capacity]u8 = undefined;
-                while (lines.next()) |line| {
-                    try out.writeAll("{text=");
-                    try literal(&out, try Preview.displayLine(line, &label));
-                    if (line.len > label.len) try out.writeAll(",shortened=true");
-                    try out.writeAll("},");
-                }
-                try out.writeByte('}');
-            }
-        }
-    }
-    if (state.apps) |apps| {
-        try out.writeAll(",apps_query=");
-        try literal(&out, state.apps_query);
-        try out.writeAll(",apps=");
-        try writeApps(&out, apps, state.app_icons);
-        if (state.apps_window) |page| {
-            try out.print(",apps_first={d},apps_total={d},apps_matches=", .{ page.offset + 1, page.total });
-            try writeApps(&out, page.slice(), state.app_icons);
-        } else {
-            try out.print(",apps_first=1,apps_total={d}", .{if (state.catalogue) |owner| owner.list.count else apps.len});
-            if (state.apps_query.len != 0) {
-                try out.writeAll(",apps_matches=");
-                try writeApps(&out, state.apps_matches, state.app_icons);
-            }
-        }
-    }
-    if (state.tray) |data| {
-        var label: [text_capacity]u8 = undefined;
-        try out.writeAll(",tray_items={");
-        for (data.entries[0..data.count]) |*entry| {
-            try out.print("{{id={d},can_activate={},can_menu={},title=", .{ entry.id, entry.canActivate(), entry.menuPath().len != 0 });
-            try literal(&out, trimmedLabel(&label, entry.titleText()));
-            if (entry.pixels != null) try out.print(",icon={d}", .{entry.id});
-            try out.writeAll("},");
-        }
-        try out.writeByte('}');
-    }
-    if (state.tray_feed) |feed| if (feed.menu()) |menu| {
-        try out.print(",tray_menu={{item={d},generation={d},parent={d},depth={d},title=", .{ menu.item_id, menu.generation, menu.layout.parent, menu.depth });
-        var label: [text_capacity]u8 = undefined;
-        try literal(&out, if (feed.snapshot.find(menu.item_id)) |entry| trimmedLabel(&label, entry.titleText()) else "");
-        try out.writeAll(",rows={");
-        for (menu.layout.rows[0..menu.layout.count]) |*row| {
-            try out.print("{{id={d},enabled={},separator={},submenu={},label=", .{ row.id, row.enabled, row.separator, row.submenu });
-            try literal(&out, displayLabel(&label, row.text()));
-            if (row.checked) |checked| try out.print(",checked={}", .{checked});
-            try out.writeAll("},");
-        }
-        try out.writeAll("}}");
-    };
-    if (state.desktop) |data| {
-        try out.writeAll(",desktop={ workspaces = {");
-        for (data.workspaces[0..data.workspace_count]) |workspace| {
-            try out.print("{{id={d},active={},occupied={},window_count={d}", .{
-                workspace.id, workspace.id == data.workspace, workspace.occupied, workspace.window_count,
-            });
-            if (workspace.plan) |preview| {
-                try out.print(",plan={{width={d},height={d},retained={},tiles={{", .{ preview.width, preview.height, preview.retained });
-                for (preview.tiles[0..workspace.window_count]) |rect| try out.print(
-                    "{{x={d},y={d},width={d},height={d}}},",
-                    .{ rect.x, rect.y, rect.width, rect.height },
-                );
-                try out.writeAll("}}");
-            }
-            try out.writeAll("},");
-        }
-        try out.writeAll("}, windows = {");
-        var label: [text_capacity]u8 = undefined;
-        for (data.windows[0..data.window_count]) |window| {
-            try out.print("{{id={d},active={},title=", .{ window.id, window.id == data.focused });
-            try literal(&out, displayLabel(&label, window.text()));
-            if (state.catalogue) |catalogue| if (catalogue.windowApp(window.appId())) |app| {
-                try out.writeAll(",desktop_id=");
-                try literal(&out, app.id);
-                try writeAppIcon(&out, app.icon, state.app_icons);
-            };
-            try out.writeAll("},");
-        }
-        try out.writeAll("} }");
-    }
-    try out.writeByte('}');
+    try Snapshot.write(&out, state, Frame.max_nodes);
     // zig-audit: acknowledge discard
     // reason: The retained callback consumes this protected chunk's result slot.
     _ = try vm.run(out.buffered());
     defer vm.discardResult();
     const value = try vm.callWithResult(view, 100_000);
     return Frame.read(value, state.width, state.height);
-}
-
-fn writeApps(out: *std.Io.Writer, apps: []const App, cache: ?*const AppIcons) !void {
-    try out.writeByte('{');
-    var label: [96]u8 = undefined;
-    for (apps[0..@min(apps.len, Applications.SearchResults.capacity)]) |app| {
-        if (app.id.len == 0 or app.id.len > Applications.id_capacity) continue;
-        try out.writeAll("{id=");
-        try literal(out, app.id);
-        try out.writeAll(",name=");
-        try literal(out, displayLabel(&label, app.name));
-        try writeAppIcon(out, app.icon, cache);
-        try out.writeAll("},");
-    }
-    try out.writeByte('}');
-}
-
-fn writeAppIcon(out: *std.Io.Writer, name: ?[]const u8, cache: ?*const AppIcons) !void {
-    const icon_name = name orelse return;
-    const icons = cache orelse return;
-    const handle = icons.lookup(icon_name) orelse return;
-    try out.print(",icon={d}", .{handle});
 }
 
 /// The authored key callback can redraw, leave, or return a normal focus action.
@@ -1163,10 +821,10 @@ pub fn onKey(runtime: *Runtime, callback: Lua.Callback, key: Key) !KeyEffect {
     var storage: [640]u8 = undefined;
     var out: std.Io.Writer = .fixed(&storage);
     try out.writeAll("return {name=");
-    try literal(&out, key.name);
+    try View.literal(&out, key.name);
     if (key.text.len != 0) {
         try out.writeAll(",text=");
-        try literal(&out, key.text);
+        try View.literal(&out, key.text);
     }
     try out.print(",pressed={},repeated={},shift={},control={},alt={},logo={}}}", .{ key.pressed, key.repeated, key.shift, key.control, key.alt, key.logo });
     // zig-audit: acknowledge discard
