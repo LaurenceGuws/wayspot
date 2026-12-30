@@ -4,6 +4,8 @@
     .version = "0.1.0",
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .view = .{ .path = "../view" },
+        .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#17621965618a46960dad59f0603ec1b4b634f5de", .hash = "lua_mod-0.1.0-dev-Y3AD4bmmAAAtXKDdydBwjbHtdxLuRIYZePytHmcOOIP5" },
         .wattle = .{
             .url = "git+https://github.com/LaurenceGuws/wattle.git#58e80818918f6206316a5f58eb560725f7e0b897",
             .hash = "wattle-0.1.0-LJ0dhEfuuAHTazJSkcXuBYPh1rduoSe74NwDkWtJTnYj",

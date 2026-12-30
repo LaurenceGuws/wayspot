@@ -1,0 +1,7 @@
+.{
+    .name = .wayspot_view,
+    .version = "0.1.0",
+    .fingerprint = 0x5dc8786dbdaf9000,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{ "build.zig", "build.zig.zon", "LICENSE", "root.zig", "view.zig", "view.lua", "presentation.zig", "fonts" },
+}

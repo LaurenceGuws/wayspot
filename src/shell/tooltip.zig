@@ -3,9 +3,9 @@ const std = @import("std");
 const Window = @import("wattle_panel_window").Window;
 const render = @import("wattle_render");
 const ui = @import("wattle_ui");
-const Presentation = @import("presentation.zig").Renderer(Shell.Action, Shell.Image);
+const Presentation = @import("wayspot_view").presentation.Renderer(Shell.Action, Shell.Image);
 const Shell = @import("runtime.zig");
-const View = @import("view.zig");
+const View = @import("wayspot_view").layout;
 
 /// The named painted rectangle must stay under the pointer until the deadline.
 pub const Target = struct { surface: u64, bounds: render.Rect, name: ui.semantics.Name };

@@ -25,7 +25,7 @@ const posix = std.posix;
 const Self = @This();
 
 const Shell = @import("runtime.zig");
-const View = @import("view.zig");
+const View = @import("wayspot_view").layout;
 const Snapshot = @import("snapshot.zig");
 const Region = @import("../portal/region.zig");
 const Portal = @import("../portal/request.zig");
@@ -33,7 +33,7 @@ const PortalCapture = @import("../portal/capture.zig");
 const Recording = @import("../portal/record_job.zig");
 const ScreenshotPreview = @import("../portal/preview.zig");
 const Toplevel = @import("toplevel.zig");
-const Presentation = @import("presentation.zig").Renderer(Shell.Action, Shell.Image);
+const Presentation = @import("wayspot_view").presentation.Renderer(Shell.Action, Shell.Image);
 const Tooltip = @import("tooltip.zig");
 const Hit = Presentation.Hit;
 const Hits = Presentation.Hits;

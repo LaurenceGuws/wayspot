@@ -10,7 +10,7 @@ pub const ControlIcons = Icons.Catalog(&.{
 });
 /// Exact raster sizes available to the shell’s CPU painter.
 pub const control_icon_sizes = Icons.sizes;
-const View = @import("view.zig");
+const View = @import("wayspot_view").layout;
 const Snapshot = @import("snapshot.zig");
 const Snowman = @import("../snowman.zig");
 const ClipboardList = @import("../clipboard/list.zig");

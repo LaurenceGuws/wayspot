@@ -5,7 +5,7 @@ const render = @import("wattle_render");
 const ui = @import("wattle_ui");
 const visual = @import("wattle_text_visual");
 const grapheme = @import("wattle_unicode");
-const mono_font = @embedFile("JetBrainsMonoNL-Regular.ttf");
+const mono_font = @embedFile("fonts/JetBrainsMonoNL-Regular.ttf");
 const View = @import("view.zig");
 
 /// One paint and hit owner over the caller's exact typed action and asset schema.

@@ -42,6 +42,9 @@ pub fn build(b: *Build) void {
     const lua = b.dependency("lua_mod", .{ .target = target, .optimize = optimize, .@"lua-link" = lua_link });
     product.addImport("lua_mod", lua.module("lua"));
     tests.addImport("lua_mod", lua.module("lua"));
+    const view = @import("view").module(b, b.dependency("view", .{}), target, optimize, wattle, lua.module("lua"));
+    product.addImport("wayspot_view", view);
+    tests.addImport("wayspot_view", view);
     // Only bundled selection publishes a license path; the module owns selection.
     if (lua.builder.named_lazy_paths.get("lua-license")) |license| {
         b.getInstallStep().dependOn(&b.addInstallFile(license, "share/licenses/lua/lua.h").step);
@@ -70,6 +73,7 @@ pub fn build(b: *Build) void {
 
     const test_step = b.step("test", "Run Wayspot tests");
     test_step.dependOn(&b.addRunArtifact(source_tests).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = view, .use_llvm = false, .use_lld = false })).step);
     // Keep tests for the Wattle packages still used by services.
     // Wattle's independent legacy comparison remains in its default graph.
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
@@ -174,7 +178,6 @@ fn addDependencies(
         root.addImport("wattle_text_visual", wattle.module("wattle_text_visual"));
         root.addImport("wattle_unicode", wattle.module("wattle_unicode"));
         root.addImport("wattle_ui_grapheme_editor", wattle.module("wattle_ui_grapheme_editor"));
-        root.addAnonymousImport("JetBrainsMonoNL-Regular.ttf", .{ .root_source_file = b.path("assets/fonts/JetBrainsMonoNL-Regular.ttf") });
         root.addImport("wattle_render", wattle.module("wattle_render"));
         root.addImport("wattle_image", wattle.module("wattle_image"));
         root.addImport("canberra_c", sound_c);
@@ -196,6 +199,7 @@ fn addChecks(b: *Build, test_step: *Build.Step) void {
             b.path("build.zig"),
             b.path("build.zig.zon"),
             b.path("src"),
+            b.path("view"),
         },
         .check = true,
     });

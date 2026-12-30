@@ -1,6 +1,6 @@
 //! Borrowed resident service facts serialized for one authored Lua view.
 const std = @import("std");
-const View = @import("view.zig");
+const View = @import("wayspot_view").layout;
 const Snowman = @import("../snowman.zig");
 const Tray = @import("../tray/host.zig");
 const TrayFeed = @import("../tray/feed.zig").Feed;

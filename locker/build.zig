@@ -30,20 +30,32 @@ pub fn build(b: *Build) void {
         .target = target,
         .optimize = optimize,
         .packages = @as([]const []const u8, &.{"ui"}),
-        .@"text-line-layout" = false,
+        .@"text-visual-layout" = true,
+        .@"ui-grapheme-editor" = true,
     });
+    const lua = b.dependency("lua_mod", .{ .target = target, .optimize = optimize });
+    const view = @import("view").module(b, b.dependency("view", .{}), target, optimize, wattle, lua.module("lua"));
     const imports = [_]Build.Module.Import{
         .{ .name = "wayland-client", .module = wayland.module("client") },
         .{ .name = "wayland-protocols", .module = bindings },
         .{ .name = "wayland-present", .module = present },
         .{ .name = "wattle_render", .module = wattle.module("wattle_render") },
         .{ .name = "wattle_ui", .module = wattle.module("wattle_ui") },
+        .{ .name = "wayspot_view", .module = view },
+        .{ .name = "lua_mod", .module = lua.module("lua") },
     };
 
     const locker = graphical(b, target, optimize, &imports, .lock, true, null);
     b.installArtifact(locker);
     const check = b.step("check", "Check standalone locker refusals without authenticating");
     const locker_check = if (test_llvm orelse true) locker else graphical(b, target, optimize, &imports, .lock, false, null);
+    const view_tests = b.createModule(.{
+        .root_source_file = b.path("src/view.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &imports,
+    });
+    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = view_tests, .use_llvm = test_llvm, .use_lld = test_llvm })).step);
     const guard = b.addRunArtifact(locker_check);
     guard.clearEnvironment();
     guard.addArg("--simulate-unlock");

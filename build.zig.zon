@@ -4,6 +4,7 @@
     .fingerprint = 0x1bbfcaf57fa6a14e, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .view = .{ .path = "view" },
         .locker = .{ .path = "locker" },
         .snowman_client = .{ .url = "https://github.com/LaurenceGuws/artifacts/releases/download/snowman-client-v0.1.3/snowman-client-0.1.3.tar.gz", .hash = "snowman_client-0.1.3-8VrPihKHAQDHjfTVCzSFpDWIPVDPrjs3Ee-aAJAHO5om" },
         .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#17621965618a46960dad59f0603ec1b4b634f5de", .hash = "lua_mod-0.1.0-dev-Y3AD4bmmAAAtXKDdydBwjbHtdxLuRIYZePytHmcOOIP5" },
@@ -21,5 +22,6 @@
         "examples",
         "src",
         "locker",
+        "view",
     },
 }

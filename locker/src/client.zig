@@ -19,7 +19,7 @@ const xdg = protocol.xdg;
 const window = options.window;
 const synthetic = @hasDecl(options, "test_service");
 const wp = protocol.wp;
-const art = @import("landscape.zig");
+const art = @import("view.zig");
 const render = @import("wattle_render");
 // Retain the exact independently qualified three-output slot capacity.
 const max_heads = 3;
@@ -60,6 +60,7 @@ const Head = struct {
     pressed: bool = false,
     enter_down: bool = false,
     painted: ?art.State = null,
+    hit: ?art.Hit = null,
     feedback: ?art.Feedback = null,
     client: *Client = undefined,
 
@@ -105,6 +106,7 @@ const Head = struct {
                 if (self.width != w or self.height != h) {
                     self.client.cancel();
                     self.hover = false;
+                    self.hit = null;
                     self.width = w;
                     self.height = h;
                 }
@@ -133,6 +135,7 @@ const Head = struct {
         self.width = size.width;
         self.height = size.height;
         self.serial = size.serial;
+        self.hit = null;
         self.hover = false;
         self.pressed = false;
         self.enter_down = false;
@@ -156,10 +159,11 @@ const Head = struct {
         const buffer = try self.pool.?.acquire(width, height, .xrgb8888) orelse return;
         const bytes = buffer.pixels();
         const target = try render.Target.init(bytes, .{ .width_px = width, .height_px = height, .stride_bytes = buffer.stride, .max_bytes = bytes.len });
-        try art.paint(self.client.gpa, target, state, feedback);
+        try self.client.view.paint(target, .{ .width = self.width, .height = self.height }, self.scale, state, feedback, window, synthetic);
         if (self.serial != null) try self.viewport.setDestination(conn.requests(), @intCast(self.width), @intCast(self.height));
         if (self.serial) |serial| try self.role.ackConfigure(conn.requests(), serial);
         try presenter.present(buffer, .{});
+        self.hit = self.client.view.present();
         self.serial = null;
         self.painted_scale = self.scale;
         self.painted = state;
@@ -168,13 +172,14 @@ const Head = struct {
 
     fn motion(self: *Head, x: i32, y: i32) void {
         if (self.serial != null or self.painted == null) return;
-        self.hover = art.Layout.init(self.width, self.height).hit(@as(f32, @floatFromInt(x)) / 256, @as(f32, @floatFromInt(y)) / 256);
+        self.hover = if (self.hit) |hit| art.contains(hit, @as(f64, @floatFromInt(x)) / 256, @as(f64, @floatFromInt(y)) / 256) else false;
         if (!self.hover) self.pressed = false;
     }
 };
 
 const Client = struct {
     gpa: std.mem.Allocator,
+    view: *art,
     compositor: ?wl.Compositor = null,
     shm: ?*present.Shm = null,
     viewporter: ?wp.Viewporter = null,
@@ -511,7 +516,10 @@ pub fn main(init: std.process.Init) !u8 {
         if (!snow_auth_init(if (directory) |dir| dir.ptr else null)) return error.LockInputProtection;
     }
     defer if (options.pam) snow_auth_finish();
-    var client: Client = .{ .gpa = init.gpa };
+    var view: art = undefined;
+    try view.init(init.gpa);
+    defer view.deinit();
+    var client: Client = .{ .gpa = init.gpa, .view = &view };
     defer {
         for (&client.heads) |*head| head.deinit();
         if (client.shm) |shm| shm.destroy();
