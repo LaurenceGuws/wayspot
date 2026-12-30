@@ -591,12 +591,17 @@ normal Clipboard toggle and painted anchor. A retired object path cannot
 activate a new button. This does not enable production, remote, speech, or
 complete screen reader support.
 
-### Standalone locker
+### Session locker
 
-The real standalone [locker](locker/README.md) is a separate package and
-process, built as `snowman-lock`. It does not depend on the Wayspot
-resident and has no synthetic authentication mode. Wayspot's ordinary
-install stage now includes that executable, but does not install PAM
-policy or restart the desktop. For standalone builds, work in `locker/`
-with its own pinned dependencies; `zig build locker-check` at this root
-runs only the offline refusal checks.
+Configure `wayspot lock` as Snowman's lock provider using the absolute
+Wayspot executable path and `lock` as its argument. Request a lock through
+`snowman desktop lock`. The provider runs directly in its own on-demand
+Wayspot process with the compositor's dedicated Wayland connection. It
+shares the resident's authored presentation components and has no resident
+dependency or synthetic authentication mode.
+
+The [locker package](locker/README.md) retains its independent build for
+existing `snowman-lock` deployments and test fixtures. The ordinary Wayspot
+install stages `wayspot` with its lock command. It does not install PAM
+policy or restart the desktop. `zig build lock-check locker-check` runs
+the integrated and standalone offline refusal checks.

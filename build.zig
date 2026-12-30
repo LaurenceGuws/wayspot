@@ -62,11 +62,16 @@ pub fn build(b: *Build) void {
     tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("examples/canary1/theme.lua") });
     const source_tests = b.addTest(.{ .root_module = tests, .use_llvm = false, .use_lld = false });
     b.installArtifact(executable);
-    // The standalone locker has no dependency on the resident's packages.
-    // Its local package retains its own reviewed Wayland and Wattle pins.
+    // The lock command runs the real locker directly with the shared UI.
     const locker = b.dependency("locker", .{ .target = target });
-    b.installArtifact(locker.artifact("snowman-lock"));
+    product.addImport("locker", @import("locker").applicationModule(b, locker, target, optimize, wattle, view, lua.module("lua")));
     b.step("locker-check", "Check standalone locker offline refusals").dependOn(&locker.builder.top_level_steps.get("check").?.step);
+    const lock_refusal = b.addRunArtifact(executable);
+    lock_refusal.clearEnvironment();
+    lock_refusal.addArg("lock");
+    lock_refusal.expectExitCode(1);
+    lock_refusal.expectStdErrMatch("ProviderSocketRequired");
+    b.step("lock-check", "Check integrated locker admission without authenticating").dependOn(&lock_refusal.step);
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
     b.step("run", "Run Wayspot").dependOn(&run.step);

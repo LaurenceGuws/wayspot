@@ -48,6 +48,7 @@ const Action = enum {
     screenshot,
     portal_wait_ready,
     record,
+    lock,
     completion,
 };
 
@@ -102,6 +103,7 @@ const command_tree: G.Command = .{
         }, .options = &.{
             .{ .name = "hide-cursor", .description = "Leave the pointer out of the recording" },
         } },
+        .{ .name = "lock", .description = "Run the session lock provider on its dedicated connection", .action = .lock, .delimiter = .forbidden },
         .{ .name = "clipboard", .description = "Capture private clipboard history", .require_child = true, .children = &.{
             .{ .name = "watch", .description = "Watch regular copies in a private directory", .action = .clipboard_watch, .literal_arguments = true, .arguments = &.{
                 .{ .name = "PRIVATE_DIRECTORY", .description = "Existing owner-only history directory" },
@@ -275,6 +277,7 @@ noinline fn perform(init: std.process.Init, call: G.Invocation, argv: []const []
         .open_app => return runApplications(init, argv, false),
         .list_apps => return runApplications(init, argv[1..], true),
         .record => try @import("portal/screencast.zig").record(init, call.argument(0).?.text, if (call.option("hide-cursor") == null) .embedded else .hidden),
+        .lock => return @import("locker").run(init, argv[1..]),
         .portal_wait_ready => {
             const result = @import("portal/readiness.zig").run(init) catch |err| {
                 std.log.warn("Wayspot portal readiness refused: {t}", .{err});
@@ -605,6 +608,7 @@ test "grammar preserves capability routing and literal argument boundaries" {
         .{ .argv = &.{ "wallpaper", "rotate" }, .action = .rotate },
         .{ .argv = &.{ "wallpaper", "--" }, .action = .wallpaper },
         .{ .argv = &.{"tray"}, .action = .tray },
+        .{ .argv = &.{"lock"}, .action = .lock },
         .{ .argv = &.{"resident"}, .action = .resident },
         .{ .argv = &.{ "resident", "status" }, .action = .status },
         .{ .argv = &.{ "resident", "reload" }, .action = .reload },
@@ -621,6 +625,8 @@ test "grammar preserves capability routing and literal argument boundaries" {
         &.{ "tray", "extra" },    &.{ "resident", "status", "extra" },       &.{ "clipboard", "watch" },    &.{ "notifications", "unknown" },
         &.{ "completion", "sh" }, &.{ "resident", "profile.lua", "--help" }, &.{ "resident", "--unknown" },
     }) |argv| try std.testing.expect(admit(argv, &scratch) == .failure);
+    try std.testing.expect(admit(&.{ "lock", "--simulate-unlock" }, &scratch) == .failure);
+    try std.testing.expect(admit(&.{ "lock", "--fixture-kind" }, &scratch) == .failure);
     try std.testing.expect(admit(&.{"--help"}, &scratch) == .help);
     try std.testing.expectEqualStrings("resident", admit(&.{ "resident", "--help" }, &scratch).help.current().name);
     try std.testing.expectEqualStrings("resident", admit(&.{ "resident", "-h" }, &scratch).help.current().name);

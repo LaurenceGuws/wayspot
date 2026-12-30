@@ -1,6 +1,8 @@
 # Standalone locker
 
-Wayspot owns the independent `snowman-lock` application. The compositor
+Wayspot owns the on-demand `wayspot lock` application. The same real
+application can be built independently as `snowman-lock` for existing
+deployments. The compositor
 still owns session-lock admission, coverage, and recovery. The locker
 accepts the existing dedicated inherited Wayland connection, fixed system
 PAM service, real user authentication and account check. No resident,
@@ -49,7 +51,8 @@ zig build --prefix "$PREFIX" install
 zig build check
 ```
 
-The installed executable remains `snowman-lock`. Local PAM policy is not
+This independent package installs `snowman-lock`; the ordinary Wayspot
+package installs the integrated `wayspot lock` command. Local PAM policy is not
 installed or modified by this build. The attended `lock-pam-trial` and
 `lock-pam-window` steps remain deliberate one-shot checks; neither starts a
 session lock. The ordinary check and install do not invoke them.

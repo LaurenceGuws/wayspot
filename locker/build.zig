@@ -35,15 +35,24 @@ pub fn build(b: *Build) void {
     });
     const lua = b.dependency("lua_mod", .{ .target = target, .optimize = optimize });
     const view = @import("view").module(b, b.dependency("view", .{}), target, optimize, wattle, lua.module("lua"));
-    const imports = [_]Build.Module.Import{
+    const wayland_imports = [_]Build.Module.Import{
         .{ .name = "wayland-client", .module = wayland.module("client") },
         .{ .name = "wayland-protocols", .module = bindings },
         .{ .name = "wayland-present", .module = present },
+    };
+    const imports = wayland_imports ++ [_]Build.Module.Import{
         .{ .name = "wattle_render", .module = wattle.module("wattle_render") },
         .{ .name = "wattle_ui", .module = wattle.module("wattle_ui") },
         .{ .name = "wayspot_view", .module = view },
         .{ .name = "lua_mod", .module = lua.module("lua") },
     };
+    // Share the exact Wayland bindings with the integrated application. Its
+    // other imports come from the enclosing Wayspot build.
+    for (wayland_imports) |entry| {
+        // zig-audit: acknowledge panic
+        // reason: Build graph construction cannot continue without the named imports.
+        b.modules.put(b.allocator, entry.name, entry.module) catch @panic("OOM");
+    }
 
     const locker = graphical(b, target, optimize, &imports, .lock, true, null);
     b.installArtifact(locker);
@@ -132,11 +141,40 @@ pub fn build(b: *Build) void {
 }
 
 fn graphical(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, imports: []const Build.Module.Import, kind: Kind, llvm: ?bool, fixture_policy: ?Build.LazyPath) *Build.Step.Compile {
+    const client = clientModule(b, b.path("src/main.zig"), b.path("src/auth.c"), target, optimize, imports, kind, fixture_policy);
+    return b.addExecutable(.{
+        .name = switch (kind) {
+            .lock => "snowman-lock",
+            .window => "snowman-pam-window",
+            .preview => "snowman-lock-preview",
+            .lock_fixture => "snowman-lock-pam-fixture",
+            .window_fixture => "snowman-pam-window-fixture",
+        },
+        .root_module = client,
+        .use_llvm = llvm,
+        .use_lld = llvm,
+    });
+}
+
+/// Real locker role, using the enclosing product's shared UI and Lua modules.
+pub fn applicationModule(b: *Build, source: *Build.Dependency, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, wattle: *Build.Dependency, view: *Build.Module, lua: *Build.Module) *Build.Module {
+    return clientModule(b, source.path("src/main.zig"), source.path("src/auth.c"), target, optimize, &.{
+        .{ .name = "wayland-client", .module = source.module("wayland-client") },
+        .{ .name = "wayland-protocols", .module = source.module("wayland-protocols") },
+        .{ .name = "wayland-present", .module = source.module("wayland-present") },
+        .{ .name = "wattle_render", .module = wattle.module("wattle_render") },
+        .{ .name = "wattle_ui", .module = wattle.module("wattle_ui") },
+        .{ .name = "wayspot_view", .module = view },
+        .{ .name = "lua_mod", .module = lua },
+    }, .lock, null);
+}
+
+fn clientModule(b: *Build, root: Build.LazyPath, auth: Build.LazyPath, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, imports: []const Build.Module.Import, kind: Kind, fixture_policy: ?Build.LazyPath) *Build.Module {
     const synthetic = kind == .lock_fixture or kind == .window_fixture;
     std.debug.assert(synthetic == (fixture_policy != null));
     const pam = kind != .preview;
     const client = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = root,
         .target = target,
         .optimize = optimize,
         .link_libc = pam,
@@ -155,23 +193,12 @@ fn graphical(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.Opti
     if (pam) {
         client.linkSystemLibrary("pam", .{});
         client.linkSystemLibrary("xkbcommon", .{});
-        client.addCSourceFile(.{ .file = b.path("src/auth.c"), .flags = pam_c_flags });
+        client.addCSourceFile(.{ .file = auth, .flags = pam_c_flags });
     }
     if (fixture_policy) |path| {
         client.addCMacro("SNOW_LOCK_TEST", "1");
         options.addOptionPath("test_service", path);
     }
     client.addOptions("lock_options", options);
-    return b.addExecutable(.{
-        .name = switch (kind) {
-            .lock => "snowman-lock",
-            .window => "snowman-pam-window",
-            .preview => "snowman-lock-preview",
-            .lock_fixture => "snowman-lock-pam-fixture",
-            .window_fixture => "snowman-pam-window-fixture",
-        },
-        .root_module = client,
-        .use_llvm = llvm,
-        .use_lld = llvm,
-    });
+    return client;
 }
