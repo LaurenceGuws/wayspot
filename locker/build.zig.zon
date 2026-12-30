@@ -7,8 +7,8 @@
         .view = .{ .path = "../view" },
         .lua_mod = .{ .url = "git+https://github.com/LaurenceGuws/lua-mod.git#17621965618a46960dad59f0603ec1b4b634f5de", .hash = "lua_mod-0.1.0-dev-Y3AD4bmmAAAtXKDdydBwjbHtdxLuRIYZePytHmcOOIP5" },
         .wattle = .{
-            .url = "git+https://github.com/LaurenceGuws/wattle.git#3d945a27a6dc12e517e35568f96948e6b2c08868",
-            .hash = "wattle-0.1.0-LJ0dhMxKuQFToUKFe7-BB13r7PR7BLIjzxV2JHcdSJHu",
+            .url = "git+https://github.com/LaurenceGuws/wattle.git#983e156d897df6b01fa227d6eaaa67b6c2345547",
+            .hash = "wattle-0.1.0-LJ0dhM-LuwEic7joKRQyfratNMltPQeypJHaDbi-J0xT",
         },
         .wayland = .{
             .url = "git+https://github.com/LaurenceGuws/zig-wayland-native.git#374e41d868e1369fa51287e405082d2084a123c6",
