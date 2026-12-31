@@ -1436,6 +1436,84 @@ test "display map watches full logical bounds, including a negative origin and a
     try t.expect(report.displays() == null);
 }
 
+test "display picker preserves exact timings and resets a local mode choice on revision change" {
+    const t = std.testing;
+    const Snowman = @import("snowman.zig");
+    const bytes =
+        \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","serial":1,"data":{
+        \\"incarnation_id":"0123456789abcdef0123456789abcdef","windows_mapped_filter":true,"display_revision":31,
+        \\"monitors":[{"id":5,"name":"DP-1","enabled":true,"logical_output_id":7,"width_px":1920,"height_px":1080,"refresh_mhz":60000,
+        \\"modes":[{"width":1920,"height":1080,"refresh_mhz":59940,"preferred":false},
+        \\{"width":1920,"height":1080,"refresh_mhz":60000,"preferred":true}],"modes_truncated":true},
+        \\{"id":6,"name":"DP-2","enabled":false,"logical_output_id":null,"modes":[],"modes_truncated":false}],
+        \\"outputs":[{"id":7,"work_area":{"x":0,"y":0,"width":1920,"height":1018},
+        \\"bounds":{"x":0,"y":0,"width":1920,"height":1080},"scale":{"numerator":1,"denominator":1}}],
+        \\"workspaces":[],"windows":[]}}
+    ;
+    const report = try Snowman.Report.init(t.allocator, bytes ++ "\n");
+    defer report.deinit();
+    var display = report.displays().?;
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm, @embedFile("displays.lua"));
+    const spec = config.layer.?;
+    const state: Snapshot.State = .{ .width = spec.width, .height = spec.height, .displays = &display };
+    const initial = try Shell.render(&vm, spec, state);
+    try t.expect(initial.displays);
+    try t.expect((try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Return" })) == .redraw);
+    const modes = try Shell.render(&vm, spec, state);
+    var matched: usize = 0;
+    for (modes.tree.nodes[0..modes.tree.count]) |node| {
+        for ([_][]const u8{ "1920 × 1080    59.940 Hz", "1920 × 1080    60.000 Hz", "Inventory truncated; only reported modes shown", "Preferred", "Current" }) |label|
+            if (std.mem.eql(u8, node.bytes[0..node.len], label)) {
+                matched += 1;
+            };
+    }
+    try t.expectEqual(5, matched);
+    try t.expect((try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Return" })) == .redraw);
+    const chosen = try Shell.render(&vm, spec, state);
+    matched = 0;
+    for (chosen.tree.nodes[0..chosen.tree.count]) |node| {
+        if (std.mem.eql(u8, node.bytes[0..node.len], "Local choice only: 1920 × 1080    59.940 Hz")) matched += 1;
+    }
+    try t.expectEqual(1, matched);
+    display.revision += 1;
+    const changed = try Shell.render(&vm, spec, state);
+    for (changed.tree.nodes[0..changed.tree.count]) |node| {
+        try t.expect(!std.mem.startsWith(u8, node.bytes[0..node.len], "Local choice only:"));
+    }
+    try t.expect((try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Return" })) == .redraw);
+    const reset = try Shell.render(&vm, spec, state);
+    matched = 0;
+    for (reset.tree.nodes[0..reset.tree.count]) |node| {
+        if (std.mem.eql(u8, node.bytes[0..node.len], "Enter selects locally; Esc returns to map")) matched += 1;
+    }
+    try t.expectEqual(1, matched);
+    try t.expect((try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Escape" })) == .redraw);
+    const map = try Shell.render(&vm, spec, state);
+    try t.expect(map.displays);
+    try t.expect(try Shell.onScroll(&vm, spec.on_scroll.?, 15));
+    try t.expect((try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Return" })) == .redraw);
+    const empty = try Shell.render(&vm, spec, state);
+    matched = 0;
+    for (empty.tree.nodes[0..empty.tree.count]) |node| {
+        if (std.mem.eql(u8, node.bytes[0..node.len], "No advertised alternatives")) matched += 1;
+    }
+    try t.expectEqual(1, matched);
+    display.entries[1].modes = null;
+    const unavailable = try Shell.render(&vm, spec, state);
+    for (unavailable.tree.nodes[0..unavailable.tree.count]) |node|
+        try t.expect(!std.mem.eql(u8, node.bytes[0..node.len], "No advertised alternatives"));
+    try t.expect((try Shell.onKey(&vm, spec.on_key.?, .{ .name = "Return" })) == .redraw);
+    const pending = try Shell.render(&vm, spec, state);
+    matched = 0;
+    for (pending.tree.nodes[0..pending.tree.count]) |node| {
+        if (std.mem.eql(u8, node.bytes[0..node.len], "Awaiting mode inventory")) matched += 1;
+    }
+    try t.expectEqual(1, matched);
+}
+
 test "Lua shell rejects a filesystem import and invalid views" {
     const t = std.testing;
     var vm: Shell.Runtime = undefined;

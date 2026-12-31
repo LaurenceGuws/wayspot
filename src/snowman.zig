@@ -112,6 +112,8 @@ pub const Displays = struct {
     const Entry = struct {
         id: u64,
         name: []const u8,
+        modes: ?[]const desktop.Mode = null,
+        modes_truncated: bool = false,
         output: ?struct {
             id: u64,
             bounds: Rect,
@@ -207,8 +209,8 @@ pub const Endpoint = struct {
     }
 
     /// Open one joined desktop watch, returning its owned descriptor.
-    pub fn subscribe(self: *const Endpoint, allocator: std.mem.Allocator) !i32 {
-        return self.send(allocator, .{ .schema = wire.schema, .operation = .desktop_get, .mapped = true, .follow = true });
+    pub fn subscribe(self: *const Endpoint, allocator: std.mem.Allocator, include_modes: bool) !i32 {
+        return self.send(allocator, watchRequest(include_modes));
     }
 
     /// Obtain current local seat context before a shortcut can take focus.
@@ -227,6 +229,20 @@ pub const Endpoint = struct {
         });
     }
 };
+
+fn watchRequest(include_modes: bool) wire.Request {
+    return .{ .schema = wire.schema, .operation = .desktop_get, .mapped = true, .follow = true, .include_modes = if (include_modes) true else null };
+}
+
+test "compact watch is compatible with servers predating the optional mode inventory" {
+    const t = std.testing;
+    const compact = try std.json.Stringify.valueAlloc(t.allocator, watchRequest(false), .{ .emit_null_optional_fields = false });
+    defer t.allocator.free(compact);
+    try t.expect(std.mem.indexOf(u8, compact, "include_modes") == null);
+    const detailed = try std.json.Stringify.valueAlloc(t.allocator, watchRequest(true), .{ .emit_null_optional_fields = false });
+    defer t.allocator.free(detailed);
+    try t.expect(std.mem.indexOf(u8, detailed, "\"include_modes\":true") != null);
+}
 
 fn focusOperation(target: Target) wire.Operation {
     return switch (target.kind) {
@@ -341,7 +357,12 @@ pub const Report = struct {
                 if (entry.id == id) return null;
                 if (entry.output) |other| if (monitor.enabled and other.id == monitor.logical_output_id) return null;
             }
-            var entry: Displays.Entry = .{ .id = id, .name = monitor.name };
+            var entry: Displays.Entry = .{
+                .id = id,
+                .name = monitor.name,
+                .modes = monitor.modes,
+                .modes_truncated = monitor.modes_truncated orelse false,
+            };
             if (monitor.enabled) {
                 const output = for (data.outputs) |output| {
                     if (output.id == monitor.logical_output_id) break output;

@@ -263,6 +263,13 @@ pub fn write(out: *std.Io.Writer, state: State, node_limit: usize) !void {
         for (layout.rows()) |monitor| {
             try out.print("{{id={d},enabled={},name=", .{ monitor.id, monitor.output != null });
             try View.literal(out, monitor.name);
+            if (monitor.modes) |modes| {
+                try out.print(",modes_truncated={},modes={{", .{monitor.modes_truncated});
+                for (modes) |mode| try out.print("{{width={d},height={d},refresh_mhz={d},preferred={}}},", .{
+                    mode.width, mode.height, mode.refresh_mhz, mode.preferred,
+                });
+                try out.writeByte('}');
+            }
             if (monitor.output) |output| {
                 const b = output.bounds;
                 try out.print(",output_id={d},width_px={d},height_px={d},refresh_mhz={d}", .{

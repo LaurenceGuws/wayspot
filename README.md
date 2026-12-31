@@ -378,7 +378,11 @@ It imports built-in modules by the capability they expose:
   Enabled monitors also have `output_id`, full logical `bounds` (x, y, width,
   height), `scale` (numerator, denominator), `width_px`, `height_px` and
   `refresh_mhz` (zero if unknown). Disabled monitors have no active mode or
-  logical rectangle. The view follows layout changes on the same watch.
+  logical rectangle. Each monitor also supplies optional `modes` (width,
+  height, refresh_mhz, preferred) and `modes_truncated`. A missing mode list
+  means unavailable; an empty list means no advertised alternatives. Views
+  requesting the layout upgrade the resident's existing watch to include
+  modes, and return to compact observation when no view requires them.
 - `snowman.focus` makes workspace and window focus actions. Wayspot only
   sends the action after a matching click.
 
@@ -396,7 +400,12 @@ a different role: an explicitly bar-anchored popup.
 Try the [read-only display map](examples/displays.lua) instead of the usual
 resident in a private Snowman session: `./zig-out/bin/wayspot resident examples/displays.lua`.
 Tiles share a logical coordinate system, including negative origins. Scroll
-the list below them for physical modes and scale. No display settings change.
+the list below them for physical modes and scale. Click Browse modes
+to acquire keyboard focus (or right-click the panel), use Up/Down or wheel
+to choose a connector, then Enter to inspect its advertised timings.
+Choose a timing with Up/Down or wheel and Enter to mark a local choice;
+Escape returns to the layout. Choices reset when display observations change.
+No display settings change.
 
 The `layers` factory creates one bar per output using
 `wattle.outputs.list()`. Each output has a name and optional `logical` and

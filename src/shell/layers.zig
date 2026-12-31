@@ -484,6 +484,9 @@ tray_watcher: ?*TrayWatcher = null,
 endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 watch_attempted: bool = false,
+watch_modes: bool = false,
+watch_modes_requested: bool = false,
+watch_modes_pending: bool = false,
 latest_report: ?Snowman.Report = null,
 // Borrowed from latest_report; panel references point at this stable slot.
 displays: ?Snowman.Displays = null,
@@ -839,7 +842,7 @@ pub fn openPortalPrompt(self: *Self, name: SurfaceName, request: Portal.View, no
     self.portal_prompt = .{ .name = name, .request = request };
     errdefer self.portal_prompt = null;
     const endpoint = self.endpoint orelse try Snowman.Endpoint.init(self.environment, (try self.displayPoll()).fd);
-    const watch = try endpoint.subscribe(self.allocator);
+    const watch = try endpoint.subscribe(self.allocator, self.watch_modes);
     errdefer Snowman.close(watch);
     try self.openOverlay(.{ .name = name }, spec, now);
     // Get a fresh inventory even when no taskbar exists or no window changed.
@@ -1269,7 +1272,8 @@ pub fn observe(self: *Self) !void {
     const revision = if (self.displays) |layout| layout.revision else null;
     self.latest_report = report;
     self.displays = report.displays();
-    const changed = revision != (if (self.displays) |layout| layout.revision else null);
+    const changed = self.watch_modes_pending or revision != (if (self.displays) |layout| layout.revision else null);
+    self.watch_modes_pending = false;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         const current = report.project(panel.output[0..panel.output_len]);
         if (panel.snapshot) |*previous| {
@@ -1582,10 +1586,14 @@ pub fn snowmanUnavailable(self: *Self) void {
     if (self.popup) |*live| if (live.active().view.snowman) self.refreshPopup();
 }
 
-fn subscribe(self: *Self, env: *const std.process.Environ.Map) !void {
+fn subscribe(self: *Self, env: *const std.process.Environ.Map, modes: bool) !void {
     const endpoint = try Snowman.Endpoint.init(env, (try self.displayPoll()).fd);
-    self.watch = try endpoint.subscribe(self.allocator);
+    const watch = try endpoint.subscribe(self.allocator, modes);
+    Snowman.close(self.watch);
+    self.watch = watch;
     self.endpoint = endpoint;
+    self.watch_modes = modes;
+    self.watch_modes_pending = true;
 }
 
 /// Retire one focus receipt; only the watch changes highlights.
@@ -2336,8 +2344,12 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     if (self.startup_deadline) |end| {
         if (self.mounted) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
     }
-    var needs_watch = if (self.overlay) |*live| live.panel.view.displays else false;
-    if (self.popup) |*live| needs_watch = needs_watch or live.active().view.snowman;
+    var needs_modes = if (self.overlay) |*live| live.panel.view.displays else false;
+    var needs_watch = needs_modes;
+    if (self.popup) |*live| {
+        needs_watch = needs_watch or live.active().view.snowman;
+        needs_modes = needs_modes or live.active().view.displays;
+    }
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.surface.logical) |extent| {
             if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
@@ -2351,10 +2363,12 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
             }
         }
         needs_watch = needs_watch or panel.view.snowman;
+        needs_modes = needs_modes or panel.view.displays;
     };
-    if (!self.watch_attempted and needs_watch) {
+    if ((!self.watch_attempted and needs_watch) or (self.watch >= 0 and needs_modes != self.watch_modes_requested)) {
         self.watch_attempted = true;
-        self.subscribe(env) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
+        self.watch_modes_requested = needs_modes;
+        self.subscribe(env, needs_modes) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
     }
     if (self.staging) {
         var ready = self.mounted;
