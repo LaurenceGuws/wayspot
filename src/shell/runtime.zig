@@ -432,6 +432,7 @@ pub fn controlMask(node: Node, scale: u32) !?Render.PixelView {
 pub const Frame = struct {
     tree: ViewFrame = .{},
     snowman: bool = false,
+    displays: bool = false,
     notifications: bool = false,
     active_notification: bool = false,
     notification_icon_requested: bool = false,
@@ -459,7 +460,7 @@ pub const Frame = struct {
             defer use.deinit();
             frame.notifications = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;
         }
-        inline for (.{ "active_notification", "notification_icon_requested", "apps" }) |name| {
+        inline for (.{ "displays", "active_notification", "notification_icon_requested", "apps" }) |name| {
             var use = try value.field(name);
             defer use.deinit();
             @field(frame, name) = (use.value orelse return error.ExpectedBoolean).boolean() orelse return error.ExpectedBoolean;

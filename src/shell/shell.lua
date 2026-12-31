@@ -26,6 +26,7 @@ local input, extent, output_list, needs_snowman, needs_notifications, needs_tray
 local function list(name)
     needs_snowman = true
     if not input then return nil, "unavailable" end
+    if input[name .. "_status"] then return input[name], "truncated" end
     return input[name]
 end
 
@@ -470,6 +471,14 @@ local modules = {
             return extent.width, extent.height
         end,
     },
+    ["snowman.displays"] = {
+        get = function()
+            needs_snowman = true
+            extent.needs_displays = true
+            if not extent.displays then return nil, "unavailable" end
+            return extent.displays
+        end,
+    },
     ["snowman.workspaces"] = {
         list = function() return list("workspaces") end,
     },
@@ -527,7 +536,7 @@ local function wrap(spec, window_view)
         local nodes = compiler.compile(tree, frame.width, frame.height, frame.node_limit)
         screenshot_source, in_window_view = nil, false
         tray_context, portal_context = nil, nil
-        return { nodes = nodes, snowman = needs_snowman, notifications = needs_notifications,
+        return { nodes = nodes, snowman = needs_snowman, displays = frame.needs_displays or false, notifications = needs_notifications,
                  active_notification = frame.needs_active or false, notification_icon_requested = frame.needs_notification_icon or false,
                  apps = frame.needs_apps or false,
                  apps_query = frame.requested_query, apps_offset = frame.requested_app_offset, icon_requests = frame.icon_requests, tray = needs_tray,

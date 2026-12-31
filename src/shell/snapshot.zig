@@ -25,6 +25,7 @@ pub const State = struct {
     width: u32,
     height: u32,
     desktop: ?*const Snowman.Snapshot = null,
+    displays: ?*const Snowman.Displays = null,
     keyboard_focused: bool = false,
     keyboard_mode: ?[]const u8 = null,
     popup_visible: bool = false,
@@ -257,8 +258,29 @@ pub fn write(out: *std.Io.Writer, state: State, node_limit: usize) !void {
         }
         try out.writeAll("}}");
     };
+    if (state.displays) |layout| {
+        try out.print(",displays={{revision={d},monitors={{", .{layout.revision});
+        for (layout.rows()) |monitor| {
+            try out.print("{{id={d},enabled={},name=", .{ monitor.id, monitor.output != null });
+            try View.literal(out, monitor.name);
+            if (monitor.output) |output| {
+                const b = output.bounds;
+                try out.print(",output_id={d},width_px={d},height_px={d},refresh_mhz={d}", .{
+                    output.id, output.width_px, output.height_px, output.refresh_mhz,
+                });
+                try out.print(",bounds={{x={d},y={d},width={d},height={d}}},scale={{numerator={d},denominator={d}}}", .{
+                    b.x, b.y, b.width, b.height, output.scale.numerator, output.scale.denominator,
+                });
+            }
+            try out.writeAll("},");
+        }
+        try out.writeAll("}}");
+    }
     if (state.desktop) |data| {
-        try out.writeAll(",desktop={ workspaces = {");
+        try out.writeAll(",desktop={");
+        if (data.workspaces_truncated) try out.writeAll("workspaces_status='truncated',");
+        if (data.windows_truncated) try out.writeAll("windows_status='truncated',");
+        try out.writeAll("workspaces = {");
         for (data.workspaces[0..data.workspace_count]) |workspace| {
             try out.print("{{id={d},active={},occupied={},window_count={d}", .{
                 workspace.id, workspace.id == data.workspace, workspace.occupied, workspace.window_count,

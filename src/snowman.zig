@@ -102,6 +102,32 @@ pub const CaptureScreens = struct {
     }
 };
 
+/// One complete monitor inventory at a single display revision. Names borrow
+/// the decoded report. A powered-off connector has no active output.
+pub const Displays = struct {
+    revision: u64,
+    entries: [32]Entry = undefined,
+    count: usize = 0,
+
+    const Entry = struct {
+        id: u64,
+        name: []const u8,
+        output: ?struct {
+            id: u64,
+            bounds: Rect,
+            scale: desktop.Scale,
+            width_px: i32,
+            height_px: i32,
+            refresh_mhz: i32,
+        } = null,
+    };
+
+    /// All connected monitors in reported order, including disabled ones.
+    pub fn rows(self: *const Displays) []const Entry {
+        return self.entries[0..self.count];
+    }
+};
+
 /// One bounded projection of the current output's desktop state.
 pub const Snapshot = struct {
     incarnation: [32]u8 = undefined,
@@ -109,8 +135,10 @@ pub const Snapshot = struct {
     focused: ?u64 = null,
     workspaces: [max_records]WorkspaceEntry = undefined,
     workspace_count: usize = 0,
+    workspaces_truncated: bool = false,
     windows: [max_records]Caption = undefined,
     window_count: usize = 0,
+    windows_truncated: bool = false,
 
     const WorkspaceEntry = struct {
         id: u64,
@@ -160,13 +188,11 @@ pub const Endpoint = struct {
     pub fn init(env: *const std.process.Environ.Map, display_fd: i32) !Endpoint {
         const runtime = env.get("XDG_RUNTIME_DIR") orelse return error.DesktopEndpoint;
         const display = env.get("WAYLAND_DISPLAY") orelse return error.DesktopEndpoint;
-        if (!std.fs.path.isAbsolute(runtime) or display.len == 0 or
-            std.mem.indexOfScalar(u8, runtime, 0) != null or std.mem.indexOfAny(u8, display, "/\\\x00") != null)
-            return error.DesktopEndpoint;
         const peer = try client.peerIdentity(display_fd);
         if (peer.uid != linux.geteuid()) return error.DesktopPeer;
         var result: Endpoint = .{ .path = undefined, .path_len = 0, .peer = peer };
-        const path = try std.fmt.bufPrint(&result.path, "{s}/snowman-command-{s}.sock", .{ runtime, display });
+        var buffer = std.heap.FixedBufferAllocator.init(&result.path);
+        const path = try client.sessionPath(buffer.allocator(), .command, runtime, display);
         result.path_len = path.len;
         return result;
     }
@@ -294,10 +320,55 @@ pub const Report = struct {
         return result;
     }
 
+    /// The session identity belongs to the whole report, not a panel.
+    pub fn incarnation(self: Report) [32]u8 {
+        return self.parsed.value.data.incarnation_id[0..32].*;
+    }
+
+    /// Borrow the entire layout or nothing. Older reports can lack mode or
+    /// bounds; a taskbar's work area is never a substitute for output bounds.
+    pub fn displays(self: Report) ?Displays {
+        const data = self.parsed.value.data;
+        const monitors = data.monitors orelse return null;
+        var result: Displays = .{ .revision = data.display_revision orelse return null };
+        if (monitors.len > result.entries.len or data.outputs.len > monitors.len) return null;
+        var active: usize = 0;
+        for (monitors) |monitor| {
+            const id = monitor.id orelse return null;
+            if (id == 0 or monitor.name.len == 0 or monitor.name.len > 96 or !std.unicode.utf8ValidateSlice(monitor.name)) return null;
+            for (monitor.name) |byte| if (byte < 32 or byte == 127) return null;
+            for (result.rows()) |entry| {
+                if (entry.id == id) return null;
+                if (entry.output) |other| if (monitor.enabled and other.id == monitor.logical_output_id) return null;
+            }
+            var entry: Displays.Entry = .{ .id = id, .name = monitor.name };
+            if (monitor.enabled) {
+                const output = for (data.outputs) |output| {
+                    if (output.id == monitor.logical_output_id) break output;
+                } else return null;
+                const bounds = output.bounds orelse return null;
+                if (output.id == 0 or bounds.width == 0 or bounds.height == 0) return null;
+                entry.output = .{
+                    .id = output.id,
+                    .bounds = bounds,
+                    .scale = output.scale orelse return null,
+                    .width_px = monitor.width_px orelse return null,
+                    .height_px = monitor.height_px orelse return null,
+                    .refresh_mhz = monitor.refresh_mhz orelse return null,
+                };
+                if (entry.output.?.width_px <= 0 or entry.output.?.height_px <= 0 or entry.output.?.refresh_mhz < 0) return null;
+                active += 1;
+            }
+            result.entries[result.count] = entry;
+            result.count += 1;
+        }
+        return if (active == data.outputs.len) result else null;
+    }
+
     /// Copy this output's workspace and windows for its view.
     pub fn project(self: Report, output: []const u8) Snapshot {
         const report = self.parsed.value;
-        var result: Snapshot = .{ .incarnation = report.data.incarnation_id[0..32].* };
+        var result: Snapshot = .{ .incarnation = self.incarnation() };
         result.focused = if (report.data.human) |human| human.focused_window else null;
         const output_id: ?u64 = for (report.data.monitors orelse &.{}) |m| {
             if (m.enabled and std.mem.eql(u8, output, m.name)) break m.logical_output_id;
@@ -305,7 +376,10 @@ pub const Report = struct {
         for (report.data.workspaces) |item| {
             if (item.owner != null or item.id == 0) continue;
             if (output_id != null and item.presented_output_id == output_id) result.workspace = item.id;
-            if (result.workspace_count == max_records) continue;
+            if (result.workspace_count == max_records) {
+                result.workspaces_truncated = true;
+                continue;
+            }
             result.workspaces[result.workspace_count] = .{
                 .id = item.id,
                 .occupied = item.mapped_window_count != 0,
@@ -316,7 +390,11 @@ pub const Report = struct {
         }
         for (report.data.windows) |item| {
             if (!item.mapped or item.id == 0) continue;
-            if (result.workspace != item.workspace_id or result.window_count == max_records) continue;
+            if (result.workspace != item.workspace_id) continue;
+            if (result.window_count == max_records) {
+                result.windows_truncated = true;
+                break;
+            }
             var record: Snapshot.Caption = .{ .id = item.id };
             if (item.app_id.len <= record.app_id.len and std.unicode.utf8ValidateSlice(item.app_id) and
                 std.mem.indexOfScalar(u8, item.app_id, 0) == null)
@@ -383,6 +461,30 @@ test "desktop task projection uses exact output and human-owned workspaces" {
     try std.testing.expect(!snapshot.contains(.{ .kind = .workspace, .id = 2 }));
     try std.testing.expect(!snapshot.contains(.{ .kind = .window, .id = 8 }));
     try std.testing.expectEqualStrings("Editor", snapshot.windows[0].text());
+}
+
+test "taskbar overflow still locates the presented workspace beyond the visible rows" {
+    const bytes =
+        \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","serial":1,"data":{
+        \\"incarnation_id":"0123456789abcdef0123456789abcdef","windows_mapped_filter":true,
+        \\"monitors":[{"name":"left","enabled":true,"logical_output_id":4}],"workspaces":[],"windows":[]}}
+    ;
+    var report = try Report.init(std.testing.allocator, bytes ++ "\n");
+    defer report.deinit();
+    var workspaces: [max_records + 1]desktop.Workspace = undefined;
+    var windows: [max_records + 1]desktop.Window = undefined;
+    for (&workspaces, &windows, 1..) |*space, *window, id| {
+        space.* = .{ .id = id, .owner = null, .mapped_window_count = 0, .presented_output_id = null };
+        window.* = .{ .id = id, .workspace_id = workspaces.len, .mapped = true, .title = "Window", .app_id = "app" };
+    }
+    workspaces[max_records].presented_output_id = 4;
+    workspaces[max_records].mapped_window_count = windows.len;
+    report.parsed.value.data.workspaces = &workspaces;
+    report.parsed.value.data.windows = &windows;
+    const snapshot = report.project("left");
+    try std.testing.expect(snapshot.workspaces_truncated and snapshot.windows_truncated);
+    try std.testing.expectEqual(workspaces.len, snapshot.workspace.?);
+    try std.testing.expectEqual(max_records, snapshot.window_count);
 }
 
 test "workspace plans use live work areas or the union of last-reported rectangles" {

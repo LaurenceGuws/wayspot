@@ -52,6 +52,7 @@ pub fn build(b: *Build) void {
     b.getInstallStep().dependOn(&b.addInstallFile(wattle.namedLazyPath("wattle_lucide_license"), "share/licenses/wayspot/Lucide-LICENSE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(wattle.namedLazyPath("wattle_feather_license"), "share/licenses/wayspot/Feather-LICENSE").step);
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product, .use_llvm = optimize != .debug, .use_lld = false });
+    tests.addAnonymousImport("displays.lua", .{ .root_source_file = b.path("examples/displays.lua") });
     tests.addAnonymousImport("apps-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/apps.lua") });
     tests.addAnonymousImport("app-label.lua", .{ .root_source_file = b.path("examples/canary1/views/app_label.lua") });
     tests.addAnonymousImport("tray-menu-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/tray_menu.lua") });

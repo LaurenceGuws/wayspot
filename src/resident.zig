@@ -1372,6 +1372,70 @@ test "Lua modules author geometry and focus intent from the active desktop" {
     try t.expectEqual(0x444444, next.tree.nodes[1].fill.?);
 }
 
+test "display map watches full logical bounds, including a negative origin and a disabled monitor" {
+    const t = std.testing;
+    const Snowman = @import("snowman.zig");
+    const bytes =
+        \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","serial":1,"data":{
+        \\"incarnation_id":"0123456789abcdef0123456789abcdef","windows_mapped_filter":true,"display_revision":13,
+        \\"monitors":[{"id":13,"name":"DP-1","enabled":true,"logical_output_id":7,"width_px":1920,"height_px":1080,"refresh_mhz":240000},
+        \\{"id":15,"name":"HDMI-A-1","enabled":true,"logical_output_id":3,"width_px":3840,"height_px":2160,"refresh_mhz":60000},
+        \\{"id":16,"name":"DP-3","enabled":false,"logical_output_id":null}],
+        \\"outputs":[{"id":3,"work_area":{"x":0,"y":0,"width":2560,"height":1376},
+        \\"bounds":{"x":0,"y":0,"width":2560,"height":1440},"scale":{"numerator":3,"denominator":2}},
+        \\{"id":7,"work_area":{"x":-1920,"y":0,"width":1920,"height":1018},
+        \\"bounds":{"x":-1920,"y":0,"width":1920,"height":1080},"scale":{"numerator":1,"denominator":1}}],
+        \\"workspaces":[],"windows":[]}}
+    ;
+    const report = try Snowman.Report.init(t.allocator, bytes ++ "\n");
+    defer report.deinit();
+    const display = report.displays().?;
+    try t.expectEqual(13, display.revision);
+    try t.expectEqual(3, display.count);
+    try t.expectEqual(15, display.rows()[1].id);
+    try t.expectEqual(3, display.rows()[1].output.?.id);
+    try t.expect(display.rows()[2].output == null);
+
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const config = try parseLuaConfig(t.allocator, &vm, @embedFile("displays.lua"));
+    const layer = config.layer.?;
+    const waiting = try Shell.renderFrame(&vm, layer, null);
+    try t.expect(waiting.snowman and waiting.displays);
+    const frame = try Shell.render(&vm, layer, .{ .width = layer.width, .height = layer.height, .displays = &display });
+    try t.expect(frame.snowman and frame.displays);
+    var matched: usize = 0;
+    for (frame.tree.nodes[0..frame.tree.count]) |*node| {
+        const label = node.bytes[0..node.len];
+        // Both tiles share one scale and a two-pixel gutter. Neither subtracts panel reservations.
+        if (node.fill == 0x81e5c4) {
+            try t.expectEqual(@as([3]u32, .{ 102, 211, 118 }), .{ node.x, node.width, node.height });
+            matched += 1;
+        }
+        if (node.fill == 0x98bdff) {
+            try t.expectEqual(@as([3]u32, .{ 315, 282, 158 }), .{ node.x, node.width, node.height });
+            matched += 1;
+        }
+        for ([_][]const u8{ "1920 × 1080 at -1920, 0    1×", "3840 × 2160   60 Hz", "2560 × 1440 at 0, 0    1.5×", "Disabled" }) |expected| {
+            if (std.mem.eql(u8, label, expected)) matched += 1;
+        }
+    }
+    try t.expectEqual(6, matched);
+    var full = display;
+    for (full.entries[2..], 2..) |*monitor, index| {
+        monitor.* = display.entries[1];
+        monitor.id = 100 + index;
+        monitor.output.?.id = 200 + index;
+        monitor.output.?.bounds.x = @intCast((index - 1) * 2560);
+    }
+    full.count = full.entries.len;
+    const large = try Shell.render(&vm, layer, .{ .width = layer.width, .height = layer.height, .displays = &full });
+    try t.expect(large.displays);
+    report.parsed.value.data.outputs[0].bounds = null;
+    try t.expect(report.displays() == null);
+}
+
 test "Lua shell rejects a filesystem import and invalid views" {
     const t = std.testing;
     var vm: Shell.Runtime = undefined;

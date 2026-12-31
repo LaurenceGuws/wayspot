@@ -71,6 +71,7 @@ const Panel = struct {
     extent: ?Window.Extent = null,
     view: Shell.Frame = .{},
     snapshot: ?Snowman.Snapshot = null,
+    displays: ?*const ?Snowman.Displays = null,
     notifications: ?*const Notification = null,
     notification_icon: ?u32 = null,
     apps: ?[]const Applications.SearchResults.Row = null,
@@ -148,7 +149,11 @@ const Panel = struct {
         if (body.width == 0 or body.height == 0) return false;
         const extent: Window.Extent = .{ .width = body.width, .height = body.height };
         const snapshot = if (panel.snapshot) |*value| value else null;
-        for (0..2) |_| {
+        // A conditional view may start reading the map after mount. Recompose
+        // once on first use, instead of encoding every monitor on every bar frame.
+        const layout = if (panel.displays) |live| if (live.*) |*value| value else null else null;
+        var include_layout = panel.view.displays or panel.view_extent == null;
+        for (0..3) |_| {
             const focused = panel.keyboard == .focused;
             const draft_view = if (panel.clipboard) |clip|
                 if (clip.draft) |draft| draft.view(extent.width, extent.height) else null
@@ -158,6 +163,7 @@ const Panel = struct {
                 .width = extent.width,
                 .height = extent.height,
                 .desktop = snapshot,
+                .displays = if (include_layout) layout else null,
                 .keyboard_focused = focused,
                 .popup_visible = panel.popup_visible,
                 .active_surface = panel.active_surface,
@@ -201,6 +207,10 @@ const Panel = struct {
                 std.log.warn("Lua layer view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
                 return false;
             };
+            if (frame.displays and !include_layout and layout != null) {
+                include_layout = true;
+                continue;
+            }
             if (panel.catalogue) |catalogue| if (frame.apps_query) |query| {
                 if (panel.updateAppWindow(catalogue, query, frame.apps_offset) catch |err| {
                     std.log.warn("application search rejected: {t}", .{err});
@@ -475,6 +485,8 @@ endpoint: ?Snowman.Endpoint = null,
 watch: i32 = -1,
 watch_attempted: bool = false,
 latest_report: ?Snowman.Report = null,
+// Borrowed from latest_report; panel references point at this stable slot.
+displays: ?Snowman.Displays = null,
 receipt: i32 = -1,
 receipt_target: Snowman.Target = undefined,
 paste: ?SearchPaste = null,
@@ -622,6 +634,7 @@ pub fn reloadViews(self: *Self, vm: *Shell.Runtime, plan: ?Shell.Plan, surfaces:
                 .output_len = panel.output_len,
                 .extent = panel.extent,
                 .snapshot = panel.snapshot,
+                .displays = panel.displays,
                 .notifications = panel.notifications,
                 .recording = panel.recording,
                 .screencast = panel.screencast,
@@ -867,7 +880,7 @@ pub fn castTarget(self: *const Self, output: u64) ?@import("../portal/cast_sessi
         if (result != null) return null;
         const logical = info.logical orelse return null;
         const pixels = info.pixels orelse return null;
-        result = .{ .incarnation = report.project(info.name).incarnation, .target = .{
+        result = .{ .incarnation = report.incarnation(), .target = .{
             .output = output,
             .occurrence = @backingInt(info.id),
             .origin = .{ logical.x, logical.y },
@@ -1164,6 +1177,7 @@ fn installOverlay(self: *Self, name: SurfaceName, spec: Shell.Layer, surface: *W
         .presentation = .{ .allocator = self.allocator, .renderer = self.renderer },
         .output_len = target.len,
         .standalone = true,
+        .displays = &self.displays,
         .active_surface = name,
         .recording = self.recording,
         .portal_request = if (self.portal_prompt) |prompt| if (std.meta.eql(prompt.name, name)) prompt.request else null else null,
@@ -1240,37 +1254,44 @@ pub fn advanceDisplay(self: *Self, revents: i16) !void {
     try self.display.advance(interest);
 }
 
-/// Read one receipt; each subscribed view gets only its own output's projection.
+/// Read one receipt for the shared layout and per-output taskbar projections.
 pub fn observe(self: *Self) !void {
     var buffer: [Snowman.max_reply]u8 = undefined;
     const bytes = (try Snowman.receive(self.watch, &buffer)) orelse return;
     const report = try Snowman.Report.init(self.allocator, bytes);
-    errdefer report.deinit();
+    if (self.latest_report) |previous| {
+        if (!std.meta.eql(previous.incarnation(), report.incarnation())) {
+            report.deinit();
+            return error.DesktopIncarnationChanged;
+        }
+        previous.deinit();
+    }
+    const revision = if (self.displays) |layout| layout.revision else null;
+    self.latest_report = report;
+    self.displays = report.displays();
+    const changed = revision != (if (self.displays) |layout| layout.revision else null);
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         const current = report.project(panel.output[0..panel.output_len]);
         if (panel.snapshot) |*previous| {
             const prior: *const Snowman.Snapshot = previous;
-            if (!same(&prior.incarnation, &current.incarnation)) return error.DesktopIncarnationChanged;
-            if (prior.workspace == current.workspace and prior.focused == current.focused and
+            if (!(changed and panel.view.displays) and
+                prior.windows_truncated == current.windows_truncated and prior.workspaces_truncated == current.workspaces_truncated and
+                prior.workspace == current.workspace and prior.focused == current.focused and
                 std.meta.eql(prior.workspaces[0..prior.workspace_count], current.workspaces[0..current.workspace_count]) and
                 std.meta.eql(prior.windows[0..prior.window_count], current.windows[0..current.window_count])) continue;
         }
         panel.snapshot = current;
         if (panel.view.snowman) panel.refresh(self.vm);
     };
-    if (self.overlay) |*live| if (live.panel.portal_request != null) {
+    if (self.overlay) |*live| {
         const panel = &live.panel;
-        const current = report.project(panel.output[0..panel.output_len]);
-        if (panel.snapshot) |*prior| {
-            if (!same(&prior.incarnation, &current.incarnation)) return error.DesktopIncarnationChanged;
-        }
-        panel.snapshot = current;
-        panel.portal_screens = report.captureScreens();
-        self.refreshTransient(panel);
-    };
+        if (panel.portal_request != null) {
+            panel.snapshot = report.project(panel.output[0..panel.output_len]);
+            panel.portal_screens = report.captureScreens();
+            self.refreshTransient(panel);
+        } else if (changed and panel.view.displays) self.refreshTransient(panel);
+    }
     if (self.popup) |*live| if (live.active().view.snowman) self.refreshPopup();
-    if (self.latest_report) |previous| previous.deinit();
-    self.latest_report = report;
 }
 
 fn popupPanel(self: *Self, parent: *Panel) ?*Panel {
@@ -1286,6 +1307,7 @@ fn refreshPopup(self: *Self) void {
         if (menu.layout.parent != panel.tray_level) return;
     };
     panel.snapshot = live.parent.snapshot;
+    panel.displays = &self.displays;
     panel.keyboard = live.parent.keyboard;
     panel.notifications = self.notifications;
     panel.recording = self.recording;
@@ -1544,11 +1566,13 @@ pub fn snowmanUnavailable(self: *Self) void {
     Snowman.close(self.watch);
     if (self.latest_report) |report| report.deinit();
     self.latest_report = null;
+    self.displays = null;
     Snowman.close(self.receipt);
     self.watch = -1;
     self.receipt = -1;
     self.endpoint = null;
     self.closePortalPrompt();
+    if (self.overlay) |*live| if (live.panel.view.displays) self.refreshTransient(&live.panel);
     self.deadline = null;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         panel.snapshot = null;
@@ -2265,6 +2289,7 @@ fn syncPanels(self: *Self) !bool {
             .output_len = name.len,
             .output_id = id,
             .plan_vm = if (owned) self.vm else null,
+            .displays = &self.displays,
             .snapshot = if (self.latest_report) |report| report.project(name) else null,
             .recording = self.recording,
             .screencast = self.screencast,
@@ -2311,6 +2336,8 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     if (self.startup_deadline) |end| {
         if (self.mounted) self.startup_deadline = null else if (now >= end) return error.LayerNotReady;
     }
+    var needs_watch = if (self.overlay) |*live| live.panel.view.displays else false;
+    if (self.popup) |*live| needs_watch = needs_watch or live.active().view.snowman;
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         if (panel.surface.logical) |extent| {
             if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
@@ -2323,11 +2350,12 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
                 panel.refresh(self.vm);
             }
         }
-        if (!self.watch_attempted and panel.view.snowman) {
-            self.watch_attempted = true;
-            self.subscribe(env) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
-        }
+        needs_watch = needs_watch or panel.view.snowman;
     };
+    if (!self.watch_attempted and needs_watch) {
+        self.watch_attempted = true;
+        self.subscribe(env) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
+    }
     if (self.staging) {
         var ready = self.mounted;
         for (&self.panels) |*slot| if (slot.*) |*panel| {

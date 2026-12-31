@@ -368,9 +368,17 @@ It imports built-in modules by the capability they expose:
   Set `monospace_font` to an absolute font path on the surface (the clipboard
   forwards this from its theme) to select another face. If it cannot be loaded,
   Wayspot logs the failure and uses the bundled monospace face.
-- `snowman.workspaces` and `snowman.windows` expose `list()` for the
-  current output. When the Snowman feed is unavailable, the result is
-  `nil, "unavailable"`, not an empty list.
+- `snowman.workspaces.list()` lists human-owned workspaces, marking the one
+  on this output active. `snowman.windows.list()` lists its mapped windows.
+  Both return `nil, "unavailable"` without a feed, or a second result of
+  `"truncated"` if there are more than 32 matching entries.
+- `snowman.displays.get()` reads the entire monitor layout, independent of
+  the panel's output. It returns `{revision, monitors}` or `nil, "unavailable"`
+  for missing or incomplete data. Each monitor has `id`, `name` and `enabled`.
+  Enabled monitors also have `output_id`, full logical `bounds` (x, y, width,
+  height), `scale` (numerator, denominator), `width_px`, `height_px` and
+  `refresh_mhz` (zero if unknown). Disabled monitors have no active mode or
+  logical rectangle. The view follows layout changes on the same watch.
 - `snowman.focus` makes workspace and window focus actions. Wayspot only
   sends the action after a matching click.
 
@@ -385,12 +393,17 @@ even when the bar is not mounted. The example handles Meta+Space release
 while it has keyboard focus. The legacy `wayspot popup toggle` addresses
 a different role: an explicitly bar-anchored popup.
 
-The `layers` factory creates one bar per startup output using
+Try the [read-only display map](examples/displays.lua) instead of the usual
+resident in a private Snowman session: `./zig-out/bin/wayspot resident examples/displays.lua`.
+Tiles share a logical coordinate system, including negative origins. Scroll
+the list below them for physical modes and scale. No display settings change.
+
+The `layers` factory creates one bar per output using
 `wattle.outputs.list()`. Each output has a name and optional `logical` and
 `pixels` geometry. The configured height uses logical geometry when available;
 `width = "fill"` fits the bar between the side margins. The view uses the actual
-configured `wattle.layer.size()` to decide what fits. Restart the resident to
-enumerate newly attached outputs.
+configured `wattle.layer.size()` to decide what fits. Wayspot reconciles the
+layers when Wayland outputs are added or removed.
 
 Right-click a bar to acquire keyboard focus. Left/Right select a workspace,
 Enter focuses it, and Escape or another right-click leaves keyboard mode.
