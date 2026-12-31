@@ -38,12 +38,12 @@ local function taskbar(output)
     local selected, visible_workspaces = nil, {}
     local output_height = output.logical and output.logical.height
     local bar_height = output_height and math.max(32, math.min(56, output_height // 16)) or 44
-    local bar_gap = space.bar_gap(output_height)
+    local bar_gap = space.bar_gap
 
     return layer.new(theme.floating_options {
         output = output.name,
         edge = "bottom", width = "fill", height = bar_height, reserve = true,
-        margin = bar_gap, reserve_gap = bar_gap,
+        margin = bar_gap,
         radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         key_repeat = "navigation",
         popup = tray_menu(bar_gap),

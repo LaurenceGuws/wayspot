@@ -26,10 +26,7 @@ local palette = {
 }
 local space = {
     inset = 12, pane_gap = 12, gap = 8, rows = 4, compact_inset = 8,
-    -- One logical pixel per 360 logical rows, bounded to keep the bar tucked in.
-    bar_gap = function(height)
-        return math.max(2, math.min(5, ((height or 1080) + 180) // 360))
-    end,
+    bar_gap = 4,
     horizontal = { left = 10, right = 10 }, compact_horizontal = { left = 8, right = 8 },
 }
 
