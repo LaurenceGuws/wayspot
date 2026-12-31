@@ -491,7 +491,7 @@ latest_report: ?Snowman.Report = null,
 // Borrowed from latest_report; panel references point at this stable slot.
 displays: ?Snowman.Displays = null,
 receipt: i32 = -1,
-receipt_target: Snowman.Target = undefined,
+pending_command: Snowman.Command = undefined,
 paste: ?SearchPaste = null,
 clipboard_endpoint: ?[32]u8 = null,
 clipboard_images: ?*ImagePreview.Slot = null,
@@ -583,7 +583,7 @@ fn sameRole(before: Shell.Layer, after: Shell.Layer) bool {
         before.cover_output == after.cover_output and before.transparent == after.transparent and
         before.width == after.width and before.height == after.height and
         before.fill_width == after.fill_width and before.fill_height == after.fill_height and
-        before.margin == after.margin and before.reserve == after.reserve and
+        before.margin == after.margin and before.follow_output_gap == after.follow_output_gap and before.reserve == after.reserve and
         before.reserve_gap == after.reserve_gap and before.hasFrameFinish() == after.hasFrameFinish() and
         (before.on_key != null or before.popup != null) == (after.on_key != null or after.popup != null);
 }
@@ -1053,6 +1053,15 @@ fn turnWindows(self: *Self, now: u64) bool {
             break :failed false;
         };
         if (alive) {
+            if (window.gap_request) |change| {
+                window.gap_request = null;
+                if (layout) |inventory| for (inventory.rows()) |monitor| {
+                    const output = monitor.output orelse continue;
+                    if (output.id != change.output_id or output.gap == null) continue;
+                    self.submit(self.latest_report.?.incarnation(), .{ .output_gap = change }, now);
+                    break;
+                };
+            }
             needs_modes = needs_modes or window.view.displays;
         } else {
             window.close();
@@ -1278,12 +1287,15 @@ pub fn observe(self: *Self) !void {
             report.deinit();
             return error.DesktopIncarnationChanged;
         }
-        previous.deinit();
     }
-    const revision = if (self.displays) |layout| layout.revision else null;
+    const next = report.displays();
+    const changed = self.watch_modes_pending or Snowman.Displays.changed(
+        if (self.displays) |*layout| layout else null,
+        if (next) |*layout| layout else null,
+    );
+    if (self.latest_report) |previous| previous.deinit();
     self.latest_report = report;
-    self.displays = report.displays();
-    const changed = self.watch_modes_pending or revision != (if (self.displays) |layout| layout.revision else null);
+    self.displays = next;
     self.watch_modes_pending = false;
     if (changed) self.refreshDisplayWindows();
     for (&self.panels) |*slot| if (slot.*) |*panel| {
@@ -1609,8 +1621,8 @@ fn subscribe(self: *Self, env: *const std.process.Environ.Map, modes: bool) !voi
     self.watch_modes_pending = true;
 }
 
-/// Retire one focus receipt; only the watch changes highlights.
-pub fn receiveFocus(self: *Self) !void {
+/// Retire a command receipt; only the watch changes displayed state.
+pub fn receiveCommand(self: *Self) !void {
     var bytes: [2048]u8 = undefined;
     const receipt = (Snowman.receive(self.receipt, &bytes) catch |err| {
         Snowman.close(self.receipt);
@@ -1621,7 +1633,7 @@ pub fn receiveFocus(self: *Self) !void {
     Snowman.close(self.receipt);
     self.receipt = -1;
     self.deadline = null;
-    try Snowman.checkFocus(self.allocator, receipt, self.receipt_target);
+    try self.pending_command.check(self.allocator, receipt);
 }
 
 const Transient = struct { view: *Panel, keyboard: *Panel };
@@ -2146,15 +2158,50 @@ fn resolveLayers(self: *Self, plan: ?Shell.Plan, vm: *Shell.Runtime) !?Shell.Lay
         count += 1;
     }
     if (count == 0) return null;
-    return switch (plan orelse return .{ .count = 0 }) {
+    var layers: Shell.Layers = switch (plan orelse return .{ .count = 0 }) {
         .one => |spec| blk: {
             if (spec.output) |name| if (self.display.outputNamed(name) == null) return null;
-            var layers: Shell.Layers = .{ .count = 1 };
-            layers.items[0] = spec;
-            break :blk layers;
+            var single: Shell.Layers = .{ .count = 1 };
+            single.items[0] = spec;
+            break :blk single;
         },
         .outputs => |factory| try Shell.plan(vm, self.allocator, factory, outputs[0..count]),
     };
+    if (self.displays) |*layout| for (layers.items[0..layers.count]) |*spec| {
+        if (spec.follow_output_gap) spec.margin = outputGap(layout, spec.output orelse outputs[0].name, spec) orelse spec.margin;
+    };
+    return layers;
+}
+
+fn outputGap(layout: *const Snowman.Displays, name: []const u8, bar: *const Shell.Layer) ?u8 {
+    for (layout.rows()) |monitor| {
+        const output = monitor.output orelse continue;
+        if (!same(monitor.name, name)) continue;
+        const gap = output.gap orelse return null;
+        // Keep at least one logical pixel on a filled edge. A zero configure
+        // would instead invite the client to choose its own size.
+        const horizontal = bar.edge == .top or bar.edge == .bottom;
+        const length = if (horizontal) output.bounds.width else output.bounds.height;
+        const room = if (horizontal) output.bounds.height -| bar.height else output.bounds.width -| bar.width;
+        const limit = if (bar.fill_width or bar.fill_height) (length -| 1) / 2 else length;
+        return @intCast(@min(gap, limit, room));
+    }
+    return null;
+}
+
+// Commit just the anchored margins, never the reservation or the Lua plan.
+// The layer configure supplies its new size; existing popups keep their parent.
+fn followOutputGap(panel: *Panel, layout: *const Snowman.Displays) !void {
+    const gap = outputGap(layout, panel.output[0..panel.output_len], &panel.config) orelse return;
+    if (gap == panel.config.margin or panel.surface.closed) return;
+    const layer = panel.surface.layer orelse return error.RoleUnavailable;
+    var next = panel.config;
+    next.margin = gap;
+    const margins = layerRole(next, "wayspot-shell").margin;
+    const requests = panel.surface.display.conn.requests();
+    try layer.setMargin(requests, margins[0], margins[1], margins[2], margins[3]);
+    try panel.surface.surface.commit(requests);
+    panel.config.margin = gap;
 }
 
 fn firstOutput(self: *const Self) ?[]const u8 {
@@ -2335,7 +2382,7 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         Snowman.close(self.receipt);
         self.receipt = -1;
         self.deadline = null;
-        std.log.warn("layer focus receipt timed out", .{});
+        std.log.warn("desktop command receipt timed out", .{});
     };
     if (self.clipboard_deadline) |end| {
         if (now >= end) try self.finishClipboard(&.{}, 0, now);
@@ -2364,10 +2411,14 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         needs_modes = needs_modes or live.active().view.displays;
     }
     for (&self.panels) |*slot| if (slot.*) |*panel| {
+        if (panel.config.follow_output_gap) {
+            needs_watch = true;
+            if (self.displays) |*layout| try followOutputGap(panel, layout);
+        }
         if (panel.surface.logical) |extent| {
             if (!std.meta.eql(panel.extent, @as(?Window.Extent, extent))) {
                 panel.extent = extent;
-                if (self.popupPanel(panel) != null) {
+                if (!panel.config.follow_output_gap and self.popupPanel(panel) != null) {
                     panel.after_leave = null;
                     self.closePopup();
                     try self.leaveKeyboard(panel, null, now);
@@ -2440,15 +2491,19 @@ fn eligibleFocus(painted: *const Hits, snapshot: *const Snowman.Snapshot, target
 }
 
 fn sendFocus(self: *Self, panel: *const Panel, target: Snowman.Target, now: u64) void {
-    if (self.receipt >= 0) return;
-    const endpoint = self.endpoint orelse return;
     const snapshot = if (panel.snapshot) |*value| value else return;
     if (!eligibleFocus(&panel.presentation.painted, snapshot, target)) return;
-    self.receipt = endpoint.focus(self.allocator, snapshot.incarnation, target) catch |err| {
-        std.log.warn("layer focus not sent: {t}", .{err});
+    self.submit(snapshot.incarnation, .{ .focus = target }, now);
+}
+
+fn submit(self: *Self, incarnation: [32]u8, command: Snowman.Command, now: u64) void {
+    if (self.receipt >= 0) return;
+    const endpoint = self.endpoint orelse return;
+    self.receipt = endpoint.submit(self.allocator, incarnation, command) catch |err| {
+        std.log.warn("desktop command not sent: {t}", .{err});
         return;
     };
-    self.receipt_target = target;
+    self.pending_command = command;
     self.deadline = now + 1000;
 }
 
@@ -2544,7 +2599,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             const request = panel.portal_request orelse return;
             if (request.ticket == ticket and self.portal_intent == null) self.portal_intent = .{ .cancel = ticket };
         },
-        .keyboard_capture, .popup_toggle, .surface_toggle, .window_move, .window_resize, .window_close, .window_action, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
+        .output_gap, .keyboard_capture, .popup_toggle, .surface_toggle, .window_move, .window_resize, .window_close, .window_action, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
 
     }
 }
@@ -2805,7 +2860,14 @@ fn turnTrayMenu(self: *Self, live: *Popup) !void {
     const parent = live.parent;
     const anchor = paintedTrayAnchor(parent, item) orelse return error.TrayMenuUnavailable;
     if (feed.menuItem() != item or live.panel.surface.closed) return error.TrayMenuUnavailable;
-    if (live.depth != 0 and !std.meta.eql(anchor, live.anchor)) return error.TrayMenuUnavailable;
+    // Keep the root over its painted icon even while a submenu has focus.
+    if (live.depth != 0 and !std.meta.eql(anchor, live.anchor)) {
+        const root = live.panel.surface;
+        const extent = root.logical orelse return;
+        const placement = popupPlacement(parent.config.edge.?, parent.extent.?, anchor, true, parent.config.popup.?.gap != null);
+        try root.repositionPopup(extent, placement);
+        live.anchor = anchor;
+    }
     const spec = parent.config.popup.?;
     var panel = live.active();
     if (panel.surface.closed) return error.TrayMenuUnavailable;
@@ -3620,6 +3682,51 @@ test "layer projection honors authored placement and level independently of host
     const bar = layerRole(.{ .fill_width = true, .height = 50, .reserve = true, .reserve_gap = 4, .margin = 4, .view = undefined }, "test");
     try t.expect(bar.anchor.bottom and bar.anchor.left and bar.anchor.right and !bar.anchor.top);
     try t.expectEqual(@as(i32, 54), bar.exclusive_zone);
+}
+
+test "reserved bar follows only its own output margin, including zero" {
+    const t = std.testing;
+    var runtime: Shell.Runtime = undefined;
+    try runtime.init();
+    defer runtime.deinit();
+    const vm = &runtime.vm;
+    const options = "return {width='fill',height=48,margin=4,follow_output_gap=true,view=function() end,";
+    for ([_][]const u8{ options ++ "}", options ++ "reserve=true,reserve_gap=4}" }) |bad| {
+        const value = try vm.run(bad);
+        defer vm.discardResult();
+        try t.expectError(error.LayerConfig, Shell.Layer.parse(t.allocator, vm, value));
+    }
+    var bar = try Shell.Layer.parse(t.allocator, vm, try vm.run(options ++ "reserve=true}"));
+    vm.discardResult();
+    defer bar.release(t.allocator, vm);
+    try t.expect(bar.follow_output_gap and bar.margin == 4);
+    var layout: Snowman.Displays = .{ .revision = 1, .count = 2 };
+    for ([_][]const u8{ "DP-1", "HDMI-A-1" }, 0..) |name, i| {
+        layout.entries[i] = .{ .name = name, .id = i + 1, .output = .{
+            .id = i + 1,
+            .bounds = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
+            .scale = .{ .numerator = 1, .denominator = 1 },
+            .width_px = 800,
+            .height_px = 600,
+            .refresh_mhz = 60000,
+            .gap = 4,
+        } };
+    }
+    for ([_]?u8{ null, 7, 0, 4 }) |gap| {
+        layout.entries[1].output.?.gap = gap;
+        try t.expectEqual(@as(?u8, 4), outputGap(&layout, "DP-1", &bar));
+        bar.margin = outputGap(&layout, "HDMI-A-1", &bar) orelse bar.margin;
+        const role = layerRole(bar, "test");
+        const edge: i32 = gap orelse 4;
+        try t.expectEqual([4]i32{ 0, edge, edge, edge }, role.margin);
+        try t.expectEqual(48, role.exclusive_zone);
+    }
+    const narrow = &layout.entries[1].output.?;
+    narrow.gap = 255;
+    narrow.bounds.width = 480;
+    try t.expectEqual(@as(?u8, 239), outputGap(&layout, "HDMI-A-1", &bar));
+    narrow.bounds.height = 50;
+    try t.expectEqual(@as(?u8, 2), outputGap(&layout, "HDMI-A-1", &bar));
 }
 
 test "view reload preserves only identical mounted roles" {

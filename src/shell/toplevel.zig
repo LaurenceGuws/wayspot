@@ -20,6 +20,7 @@ view: Shell.Frame = .{},
 extent: ?Window.Extent = null,
 pointer: ?[2]f64 = null,
 pressed: ?Presentation.Hit = null,
+gap_request: ?Snowman.Gap = null,
 focused: bool = false,
 paint_pending: bool = true,
 refresh_requested: bool = false,
@@ -185,7 +186,7 @@ pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []
                             self.surface.requestMove(trigger) catch |err| std.log.info("window move declined: {t}", .{err}),
                         .window_resize => |edge| if (event.toplevelTrigger()) |trigger|
                             self.surface.requestResize(trigger, resizeEdge(edge)) catch |err| std.log.info("window resize declined: {t}", .{err}),
-                        .window_close, .window_action => self.pressed = hit,
+                        .window_close, .window_action, .output_gap => self.pressed = hit,
                         else => {},
                     }
                 } else {
@@ -194,6 +195,12 @@ pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []
                     if (!std.meta.eql(prior, hit orelse continue)) continue;
                     switch (prior.target) {
                         .window_close => return false,
+                        .output_gap => |change| {
+                            if (!self.view.displays) continue;
+                            self.gap_request = change;
+                            self.invalidateActions();
+                            dirty = true;
+                        },
                         .window_action => |token| {
                             const handler = self.spec.on_action orelse continue;
                             if (try Shell.onAction(vm, handler, token)) {

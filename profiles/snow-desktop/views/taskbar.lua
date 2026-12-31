@@ -43,7 +43,7 @@ local function taskbar(output)
     return layer.new(theme.floating_options {
         output = output.name,
         edge = "bottom", width = "fill", height = bar_height, reserve = true,
-        margin = bar_gap,
+        margin = bar_gap, follow_output_gap = true,
         radius = style.shell_pill.radius, corner_style = style.rounded.corner_style,
         key_repeat = "navigation",
         popup = tray_menu(bar_gap),

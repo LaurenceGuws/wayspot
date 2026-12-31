@@ -204,6 +204,7 @@ pub const Layer = struct {
     fill_width: bool = false,
     fill_height: bool = false,
     margin: u32 = 0,
+    follow_output_gap: bool = false,
     reserve: bool = false,
     reserve_gap: u32 = 0,
     radius: u32 = 0,
@@ -281,9 +282,12 @@ pub const Layer = struct {
                 }
             } else if (View.eq(key, "margin")) {
                 config.margin = try View.number(entry.value, 64);
+            } else if (View.eq(key, "follow_output_gap")) {
+                config.follow_output_gap = entry.value.boolean() orelse return error.ExpectedBoolean;
             } else return error.UnknownField;
         }
         if (config.cover_output and config.edge != null) return error.LayerConfig;
+        if (config.follow_output_gap and (!config.reserve or config.reserve_gap != 0)) return error.LayerConfig;
         if (config.transparent and config.hasFrameFinish()) return error.LayerConfig;
         const horizontal = config.edge == .top or config.edge == .bottom;
         if (config.edge == null and (config.reserve or config.margin != 0 or config.alignment != .center or
@@ -419,6 +423,7 @@ pub fn onAction(runtime: *Runtime, callback: Lua.Callback, token: WindowAction) 
 /// An action from a built-in module, never a raw destination or method.
 pub const Action = union(enum) {
     focus: Snowman.Target,
+    output_gap: Snowman.Gap,
     tray_activate: u32,
     tray_menu: u32,
     tray_invoke: MenuTarget,
@@ -819,7 +824,7 @@ fn menuRow(value: ?i32) !i32 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, recording_start, recording_cancel, recording_stop, screencast_stop, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_action, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, output_gap, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, recording_start, recording_cancel, recording_stop, screencast_stop, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_action, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
     var token: ?WindowAction = null;
     var kind: ?Kind = null;
     var id: ?u64 = null;
@@ -829,6 +834,7 @@ fn action(value: Lua.Value) !Action {
     var mode: ?Capture = null;
     var surface_name: ?SurfaceName = null;
     var resize: ?Resize = null;
+    var gap: ?u8 = null;
     var launcher_gap: ?u8 = null;
     var launcher_align: ?@FieldType(SurfaceAction, "launcher_align") = null;
     while (fields.next()) |entry| {
@@ -853,6 +859,8 @@ fn action(value: Lua.Value) !Action {
             token = try WindowAction.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (View.eq(key, "resize_edge")) {
             resize = std.meta.stringToEnum(Resize, entry.value.string() orelse return error.ExpectedString) orelse return error.ViewAction;
+        } else if (View.eq(key, "gap")) {
+            gap = @intCast(try View.number(entry.value, 255));
         } else if (View.eq(key, "launcher_gap")) {
             launcher_gap = @intCast(try View.number(entry.value, 64));
         } else if (View.eq(key, "launcher_align")) {
@@ -866,12 +874,14 @@ fn action(value: Lua.Value) !Action {
         } else return error.UnknownField;
     }
     const tag = kind orelse return error.ViewAction;
+    if ((gap != null) != (tag == .output_gap)) return error.ViewAction;
     if ((token != null) != (tag == .window_action)) return error.ViewAction;
     if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and tag != .surface_toggle and tag != .window_close and tag != .window_action and tag != .window_move and tag != .window_resize and id == null) return error.ViewAction;
     if (launcher_gap != null and tag != .surface_toggle or launcher_align != null and launcher_gap == null) return error.ViewAction;
     if ((resize != null) != (tag == .window_resize)) return error.ViewAction;
     const target = id orelse 0;
     return switch (tag) {
+        .output_gap => if (target == 0) error.ViewAction else .{ .output_gap = .{ .output_id = target, .gap = gap.? } },
         .workspace => .{ .focus = .{ .kind = .workspace, .id = target } },
         .window => .{ .focus = .{ .kind = .window, .id = target } },
         .tray_activate => .{ .tray_activate = std.math.cast(u32, target) orelse return error.ViewAction },

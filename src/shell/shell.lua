@@ -108,6 +108,7 @@ local function action_available(action)
        or action.kind == "clipboard_save" or action.kind == "clipboard_cancel" or action.kind == "clipboard_caret" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
+    if action.kind == "output_gap" then return in_window_view end
     if action.kind == "window_action" then return window_action_allowed end
     if action.kind == "window_close" or action.kind == "window_move" or action.kind == "window_resize" then
         return in_window_view
@@ -474,6 +475,7 @@ local modules = {
         end,
     },
     ["snowman.displays"] = {
+        set_gap = function(output_id, gap) return { kind = "output_gap", id = output_id, gap = gap } end,
         get = function()
             needs_snowman = true
             extent.needs_displays = true

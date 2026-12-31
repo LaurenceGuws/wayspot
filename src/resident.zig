@@ -50,7 +50,7 @@ const PollSet = std.enums.EnumArray(enum {
     layer_display,
     reload_display,
     layer_desktop,
-    layer_focus,
+    layer_command,
     layer_placement,
     layer_clipboard,
     search_paste,
@@ -971,7 +971,7 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             .layer_display = layer_display,
             .reload_display = reload_display,
             .layer_desktop = pollFd(if (layer) |panel| panel.watch else -1),
-            .layer_focus = pollFd(if (layer) |panel| panel.receipt else -1),
+            .layer_command = pollFd(if (layer) |panel| panel.receipt else -1),
             .layer_placement = pollFd(if (layer) |panel| panel.placementFd() else -1),
             .layer_clipboard = pollFd(if (layer) |panel| panel.clipboard_fd else -1),
             .search_paste = pollFd(if (layer) |panel| panel.searchPasteFd() else -1),
@@ -1012,8 +1012,8 @@ pub fn run(init: std.process.Init, path: ?[]const u8) !void {
             };
         if (layer) |panel| if (fds.get(.layer_clipboard).revents != 0 and panel.clipboard_fd == fds.get(.layer_clipboard).fd)
             panel.receiveClipboard(init.io, now(init.io)) catch |err| retireLayer(&layer, err);
-        if (layer) |panel| if (fds.get(.layer_focus).revents != 0)
-            panel.receiveFocus() catch |err| std.log.warn("layer focus: {t}", .{err});
+        if (layer) |panel| if (fds.get(.layer_command).revents != 0)
+            panel.receiveCommand() catch |err| std.log.warn("desktop command: {t}", .{err});
         if (layer) |panel| if (fds.get(.layer_placement).revents != 0)
             panel.receivePlacement(now(init.io));
         if (layer) |panel| panel.advanceRepeat(init.io) catch |err| retireLayer(&layer, err);
@@ -1445,7 +1445,7 @@ fn displayPickerReport() !@import("snowman.zig").Report {
         \\"modes":[{"width":1920,"height":1080,"refresh_mhz":59940,"preferred":false},
         \\{"width":1920,"height":1080,"refresh_mhz":60000,"preferred":true}],"modes_truncated":true},
         \\{"id":6,"name":"DP-2","enabled":false,"logical_output_id":null,"modes":[],"modes_truncated":false}],
-        \\"outputs":[{"id":7,"work_area":{"x":0,"y":0,"width":1920,"height":1018},
+        \\"outputs":[{"id":7,"gap":4,"work_area":{"x":0,"y":0,"width":1920,"height":1018},
         \\"bounds":{"x":0,"y":0,"width":1920,"height":1080},"scale":{"numerator":1,"denominator":1}}],
         \\"workspaces":[],"windows":[]}}
     ;
@@ -1873,7 +1873,7 @@ test "authored role handles are opaque and lifecycle fields do not select layer 
     ));
 }
 
-test "Settings window reads display modes without a panel and drops interest on Appearance" {
+test "Settings window previews modes and applies spacing to the observed logical output" {
     const t = std.testing;
     const io = t.io;
     var files = t.tmpDir(.{});
@@ -1923,8 +1923,49 @@ test "Settings window reads display modes without a panel and drops interest on 
     try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "appearance")));
     state = .{ .width = 520, .height = 440 };
     frame = try Shell.renderView(&vm, spec.view, state);
-    try t.expect(!frame.displays and !frame.snowman);
+    try t.expect(frame.displays and frame.snowman);
+    state = .{ .width = 900, .height = 620, .displays = &display };
+    frame = try Shell.renderView(&vm, spec.view, state);
     try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "accent:2")));
+    try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "gap-zero")));
+    frame = try Shell.renderView(&vm, spec.view, state);
+    for (frame.tree.nodes[0..frame.tree.count]) |node| {
+        const action = node.action orelse continue;
+        if (action != .output_gap) continue;
+        try t.expectEqual(7, action.output_gap.output_id);
+        try t.expectEqual(0, action.output_gap.gap);
+        break;
+    } else return error.MissingGapAction;
+    const before = display;
+    display.entries[0].output.?.gap = 0;
+    try t.expect(@TypeOf(display).changed(&before, &display));
+    try t.expect(!@TypeOf(display).changed(&display, &display));
+    frame = try Shell.renderView(&vm, spec.view, state);
+    for (frame.tree.nodes[0..frame.tree.count]) |node| {
+        if (node.action) |action| try t.expect(action != .output_gap);
+    }
+    display.entries[1].output = display.entries[0].output;
+    display.entries[1].output.?.id = 8;
+    display.entries[1].output.?.gap = 254;
+    frame = try Shell.renderView(&vm, spec.view, state);
+    try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "gap-next")));
+    for (0..2) |_| {
+        frame = try Shell.renderView(&vm, spec.view, state);
+        try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "gap-more")));
+    }
+    frame = try Shell.renderView(&vm, spec.view, state);
+    for (frame.tree.nodes[0..frame.tree.count]) |node| {
+        const action = node.action orelse continue;
+        if (action != .output_gap) continue;
+        try t.expectEqual(8, action.output_gap.output_id);
+        try t.expectEqual(255, action.output_gap.gap);
+        break;
+    } else return error.MissingGapAction;
+    display.entries[1].output = null;
+    frame = try Shell.renderView(&vm, spec.view, state);
+    for (frame.tree.nodes[0..frame.tree.count]) |node| {
+        if (node.action) |action| try t.expect(action != .output_gap);
+    }
     try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "displays")));
     state.displays = &display;
     frame = try Shell.renderView(&vm, spec.view, state);

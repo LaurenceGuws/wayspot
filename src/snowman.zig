@@ -1,4 +1,4 @@
-//! Read Snowman's joined view and send exact-ID focus requests on the same session.
+//! Read Snowman's joined view and send exact-ID requests on the same session.
 const std = @import("std");
 const linux = std.os.linux;
 
@@ -116,6 +116,7 @@ pub const Displays = struct {
         modes_truncated: bool = false,
         output: ?struct {
             id: u64,
+            gap: ?u8 = null,
             bounds: Rect,
             scale: desktop.Scale,
             width_px: i32,
@@ -123,6 +124,17 @@ pub const Displays = struct {
             refresh_mhz: i32,
         } = null,
     };
+
+    /// Spacing edits advance the desktop serial without changing the mode inventory.
+    pub fn changed(previous: ?*const Displays, current: ?*const Displays) bool {
+        const before = previous orelse return current != null;
+        const after = current orelse return true;
+        if (before.revision != after.revision or before.count != after.count) return true;
+        for (before.rows(), after.rows()) |a, b| {
+            if (!std.meta.eql(a.output, b.output)) return true;
+        }
+        return false;
+    }
 
     /// All connected monitors in reported order, including disabled ones.
     pub fn rows(self: *const Displays) []const Entry {
@@ -218,14 +230,18 @@ pub const Endpoint = struct {
         return self.send(allocator, .{ .schema = wire.schema, .operation = .desktop_get, .mapped = true });
     }
 
-    /// Send one sticky focus request for the exact incarnation.
-    pub fn focus(self: *const Endpoint, allocator: std.mem.Allocator, incarnation: [32]u8, target: Target) !i32 {
+    /// Submit only the typed request selected on this session.
+    pub fn submit(self: *const Endpoint, allocator: std.mem.Allocator, incarnation: [32]u8, command: Command) !i32 {
         return self.send(allocator, .{
             .schema = wire.schema,
-            .operation = focusOperation(target),
-            .id = target.id,
+            .operation = command.operation(),
+            .id = switch (command) {
+                .focus => |target| target.id,
+                .output_gap => |change| change.output_id,
+            },
             .expect_incarnation = &incarnation,
-            .policy = .sticky,
+            .policy = if (command == .focus) .sticky else null,
+            .gap = if (command == .output_gap) command.output_gap.gap else null,
         });
     }
 };
@@ -244,17 +260,29 @@ test "compact watch is compatible with servers predating the optional mode inven
     try t.expect(std.mem.indexOf(u8, detailed, "\"include_modes\":true") != null);
 }
 
-fn focusOperation(target: Target) wire.Operation {
-    return switch (target.kind) {
-        .workspace => .workspace_focus,
-        .window => .window_focus,
-    };
-}
+/// A logical output, not a connector or a Wayland registry name.
+pub const Gap = struct { output_id: u64, gap: u8 };
 
-/// A focus reply must match the operation actually sent.
-pub fn checkFocus(allocator: std.mem.Allocator, receipt: []const u8, target: Target) !void {
-    if (!try wire.inspectReply(allocator, receipt, focusOperation(target))) return error.PanelFocusRefused;
-}
+/// Resident commands share one nonblocking receipt slot.
+pub const Command = union(enum) {
+    focus: Target,
+    output_gap: Gap,
+
+    fn operation(self: Command) wire.Operation {
+        return switch (self) {
+            .focus => |target| switch (target.kind) {
+                .workspace => .workspace_focus,
+                .window => .window_focus,
+            },
+            .output_gap => .output_gap,
+        };
+    }
+
+    /// Check admission only. The joined watch owns the displayed state.
+    pub fn check(self: Command, allocator: std.mem.Allocator, receipt: []const u8) !void {
+        if (!try wire.inspectReply(allocator, receipt, self.operation())) return error.DesktopCommandRefused;
+    }
+};
 
 /// Retire an owned command descriptor; negative means absent.
 pub fn close(fd: i32) void {
@@ -371,6 +399,7 @@ pub const Report = struct {
                 if (output.id == 0 or bounds.width == 0 or bounds.height == 0) return null;
                 entry.output = .{
                     .id = output.id,
+                    .gap = output.gap,
                     .bounds = bounds,
                     .scale = output.scale orelse return null,
                     .width_px = monitor.width_px orelse return null,
@@ -550,6 +579,10 @@ test "focus receipts must match the exact request operation" {
     const testing = std.testing;
     const reply = try wire.reply(testing.allocator, 1, .workspace_focus, .{});
     defer testing.allocator.free(reply);
-    try checkFocus(testing.allocator, reply, .{ .kind = .workspace, .id = 2 });
-    try testing.expectError(error.InvalidReply, checkFocus(testing.allocator, reply, .{ .kind = .window, .id = 2 }));
+    const workspace: Command = .{ .focus = .{ .kind = .workspace, .id = 2 } };
+    const window: Command = .{ .focus = .{ .kind = .window, .id = 2 } };
+    const gap: Command = .{ .output_gap = .{ .output_id = 2, .gap = 0 } };
+    try workspace.check(testing.allocator, reply);
+    try testing.expectError(error.InvalidReply, window.check(testing.allocator, reply));
+    try testing.expectError(error.InvalidReply, gap.check(testing.allocator, reply));
 }

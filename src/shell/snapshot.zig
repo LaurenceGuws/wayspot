@@ -272,6 +272,7 @@ pub fn write(out: *std.Io.Writer, state: State, node_limit: usize) !void {
             }
             if (monitor.output) |output| {
                 const b = output.bounds;
+                if (output.gap) |gap| try out.print(",gap={d}", .{gap});
                 try out.print(",output_id={d},width_px={d},height_px={d},refresh_mhz={d}", .{
                     output.id, output.width_px, output.height_px, output.refresh_mhz,
                 });

@@ -144,9 +144,11 @@ per session, not a second one alongside an existing desktop:
 
 Open **Settings** from the taskbar or run `wayspot surface toggle settings`.
 This ordinary window shows logical output placement and advertised timings.
-Choose a connector below the diagram, then a timing. Appearance previews a
-taskbar accent and density. Neither page writes settings. Use the matching
-Snowman version with `desktop watch --include-modes`.
+Choose a connector below the diagram, then a timing to preview. In Appearance,
+choose an active output with the arrows, adjust its gap in logical pixels
+(0–255), then click **Apply**. The live value comes from Snowman, not the
+draft. This changes only the running session. Taskbar accent and density
+remain local previews.
 
 The [desktop profile](profiles/snow-desktop/wayspot.lua) composes the bottom bar and
 independent Apps, Clipboard, and Screenshot views. The bar's buttons do not
@@ -157,8 +159,10 @@ own the overlays. Apps and Clipboard can be toggled without clicking a bar:
 ./zig-out/bin/wayspot surface toggle clipboard
 ```
 
-The bar sits four logical pixels from the output edges. It reserves no
-extra gap above itself: Snowman owns spacing inside the work area.
+The bar follows each output’s Snowman gap, including zero. A reserved layer
+can set `follow_output_gap = true` with a numeric `margin` as its fallback
+(four logical pixels here). It cannot also reserve a gap above the bar:
+Snowman owns spacing inside the work area.
 When an output disconnects or returns, the resident reevaluates the output
 factory without reloading the profile. Unchanged layer roles stay mapped.
 
@@ -177,7 +181,7 @@ Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action and th
 same authored name. `surface.toggle("apps", { gap = 8, align = "start" })`
 uses the painted button's bar as a launch hint, with an inward logical-pixel
 gap. `"start"` and `"end"` align to the bar's outer edges; omitting `align`
-aligns to the button. This does not give the surface a parent. The profile uses its per-output bar margin for
+aligns to the button. This does not give the surface a parent. The profile uses a separate four-pixel gutter for
 Apps, Clipboard, and the root tray menu. The tray gap is transparent and
 outside its input region, so the XDG popup itself can stay attached.
 Nested tray menus keep their row anchor. Apps and Clipboard use the same
@@ -396,6 +400,10 @@ It imports built-in modules by the capability they expose:
   means unavailable; an empty list means no advertised alternatives. Views
   requesting the layout upgrade the resident's existing watch to include
   modes, and return to compact observation when no view requires them.
+- `snowman.displays.set_gap(output_id, gap)` creates a window button action.
+  Use the active monitor's `output_id` and its optional `gap` from
+  `snowman.displays.get()`. An absent gap is unavailable, not zero.
+  Only a matching click on the painted button submits the change.
 - `snowman.focus` makes workspace and window focus actions. Wayspot only
   sends the action after a matching click.
 

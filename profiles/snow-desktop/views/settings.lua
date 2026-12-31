@@ -217,7 +217,7 @@ return function()
             end
             local container = sidebar and layout.row or layout.column
             return container { grow = 1, gap = 8, children = { navigation, content } },
-                text.new { grow = 1, text = "Local preview · no changes applied", color = palette.muted, text_align = "left", overflow = "ellipsis" }
+                text.new { grow = 1, text = page == "appearance" and "Gaps apply to this session only" or "Local preview · no changes applied", color = palette.muted, text_align = "left", overflow = "ellipsis" }
         end,
     }
 end
