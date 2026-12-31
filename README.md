@@ -88,7 +88,8 @@ one.
 The config runs once at startup and returns a table with known keys.
 Lua has a restricted base library plus `string`, `table`, and `math`.
 There is no general filesystem or process API. Set `wallpaper` to an absolute image directory
-to enable it; omit it or use `nil` to leave it off. The old JSON-only
+or a direct child of the Lua profile directory such as `./wallpapers`. Omit it or use
+`nil` to leave it off. The old JSON-only
 `picker` and `shell` keys do not enable a UI.
 
 ### Split a profile into components
@@ -141,6 +142,10 @@ per session, not a second one alongside an existing desktop:
 ```sh
 ./zig-out/bin/wayspot resident ./zig-out/share/wayspot/snow-desktop/wayspot.lua
 ```
+
+Snow Desktop ships [Day and Midnight](profiles/snow-desktop/CREDITS.md) beside the profile.
+Run `wayspot wallpaper rotate` to switch between them. Copy the wallpapers and credits
+with the profile when using a custom prefix.
 
 Open **Settings** from the taskbar or run `wayspot surface toggle settings`.
 This ordinary window shows logical output placement and advertised timings.

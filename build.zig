@@ -70,7 +70,7 @@ pub fn build(b: *Build) void {
         .source_dir = b.path("profiles/snow-desktop"),
         .install_dir = .prefix,
         .install_subdir = "share/wayspot/snow-desktop",
-        .include_extensions = &.{".lua"},
+        .include_extensions = &.{ ".lua", ".png", "CREDITS.md" },
     });
     // The lock command runs the real locker directly with the shared UI.
     const locker = b.dependency("locker", .{ .target = target });

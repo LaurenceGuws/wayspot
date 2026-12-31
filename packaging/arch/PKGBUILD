@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc='Desktop services and exact application launch'
 arch=('x86_64')
 url='https://github.com/LaurenceGuws/wayspot'
-license=('MIT' 'ISC')
+license=('MIT' 'ISC' 'CC-BY-4.0')
 depends=('dbus' 'glibc' 'wayland' 'freetype2' 'harfbuzz' 'libxkbcommon' 'pam' 'sqlite' 'libcanberra' 'sound-theme-freedesktop')
 makedepends=('git' 'python')
 provides=('wayspot')
@@ -66,6 +66,8 @@ package() {
   install -Dm755 zig-out/bin/wayspot "$pkgdir/usr/bin/wayspot"
   install -Dm644 -t "$pkgdir/usr/share/wayspot/snow-desktop" zig-out/share/wayspot/snow-desktop/*.lua
   install -Dm644 -t "$pkgdir/usr/share/wayspot/snow-desktop/views" zig-out/share/wayspot/snow-desktop/views/*.lua
+  install -Dm644 -t "$pkgdir/usr/share/wayspot/snow-desktop/wallpapers" zig-out/share/wayspot/snow-desktop/wallpapers/*.png
+  install -Dm644 -t "$pkgdir/usr/share/wayspot/snow-desktop" zig-out/share/wayspot/snow-desktop/CREDITS.md
   install -Dm644 locker/LICENSE "$pkgdir/usr/share/licenses/wayspot/Snowman-lock-LICENSE"
   install -Dm644 assets/icons/wayspot.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/wayspot.svg"

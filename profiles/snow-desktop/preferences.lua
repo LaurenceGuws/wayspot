@@ -4,7 +4,7 @@ return {
     screenshot_portal = false,
     screenshot_regions = false,
     screencast = false,
-    wallpaper = nil, -- Absolute path to a wallpaper directory.
+    wallpaper = "./wallpapers", -- Profile directory, absolute override, or nil to disable.
     monospace_font = nil, -- Absolute path to a font file.
     clipboard = nil, -- { directory = "/absolute/owner-only/directory" }
 }

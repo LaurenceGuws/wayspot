@@ -144,11 +144,20 @@ fn readProfile(io: std.Io, allocator: std.mem.Allocator, vm: *Shell.Runtime, pat
     if (std.mem.endsWith(u8, path, ".lua")) {
         try vm.modules.open(io, path);
         defer vm.modules.close();
-        return parseLuaConfig(allocator, vm, bytes) catch |err| {
+        var config = parseLuaConfig(allocator, vm, bytes) catch |err| {
             const diagnostic = vm.vm.lastDiagnostic();
             if (diagnostic.len != 0) std.log.err("Wayspot profile {s}: {s}", .{ path, diagnostic });
             return err;
         };
+        if (config.wallpaper) |*policy| {
+            if (policy.directory) |directory| {
+                if (std.mem.startsWith(u8, directory, "./")) {
+                    const root = try std.Io.Dir.cwd().realPathFileAlloc(io, std.fs.path.dirname(path) orelse ".", allocator);
+                    policy.directory = try wallpaperPath(allocator, try std.fs.path.join(allocator, &.{ root, directory[2..] }));
+                }
+            }
+        }
+        return config;
     }
     const raw = try std.json.parseFromSliceLeaky(LegacyConfig, allocator, bytes, .{ .allocate = .alloc_always });
     return .{ .shell = raw.shell, .picker = raw.picker, .notifications = raw.notifications, .tray = raw.tray, .wallpaper = if (raw.wallpaper) |directory| .{ .directory = try wallpaperPath(allocator, directory) } else null, .clipboard = raw.clipboard };
@@ -261,7 +270,15 @@ fn wallpaperPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 }
 
 fn parseWallpaperConfig(allocator: std.mem.Allocator, value: Lua.Value) !wallpaper_service.Config {
-    if (value.string()) |directory| return .{ .directory = try wallpaperPath(allocator, directory) };
+    if (value.string()) |directory| {
+        if (std.mem.startsWith(u8, directory, "./")) {
+            const name = directory[2..];
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or
+                std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.WallpaperPathInvalid;
+            return .{ .directory = try allocator.dupe(u8, directory) };
+        }
+        return .{ .directory = try wallpaperPath(allocator, directory) };
+    }
     var fields = try value.table();
     defer fields.deinit();
     var config: wallpaper_service.Config = .{};
@@ -1102,6 +1119,25 @@ test "resident config admits only bounded regular file bytes" {
     try std.testing.expectEqualSlices(u8, padded[0 .. padded.len - 1], try @import("wayspot_view").profile.read(io, below, &bytes));
     const limit = try std.fmt.bufPrint(&path_buf, "{s}/limit", .{root});
     try std.testing.expectError(error.StreamTooLong, @import("wayspot_view").profile.read(io, limit, &bytes));
+}
+
+test "wallpaper directory follows the profile, never the launch directory" {
+    const t = std.testing;
+    var fixture = t.tmpDir(.{});
+    defer fixture.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    const root = try fixture.dir.realPathFileAlloc(t.io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "desktop.lua" });
+    try fixture.dir.writeFile(t.io, .{ .sub_path = "desktop.lua", .data = "return {wallpaper='./wallpapers'}" });
+    const config = try readProfile(t.io, a, &vm, path);
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "wallpapers" }), config.wallpaper.?.directory.?);
+    try t.expectError(error.WallpaperPathInvalid, parseLuaConfig(a, &vm, "return {wallpaper='./..'}"));
+    try t.expectError(error.WallpaperPathInvalid, parseLuaConfig(a, &vm, "return {wallpaper='./a/b'}"));
 }
 
 test "profile requires local modules explicitly, caches exports, and refuses escaped files" {
