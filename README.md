@@ -47,7 +47,7 @@ monitor without audio at 30 output frames per second, up to 4K and
 10 minutes. The pointer is included by default; use `--hide-cursor` to omit it. It needs GStreamer's PipeWire and Y4M elements and FFmpeg with
 libx264. Cancellation creates no file; an existing MP4 is never overwritten.
 
-Canary1 opts in with `recording = true`. Choose Capture → Record, pick a
+Snow Desktop opts in with `recording = true`. Choose Capture → Record, pick a
 monitor, then stop from the bar. The resident saves a new `wayspot-*.mp4`
 in your home directory and logs the exact path after finalization.
 
@@ -130,15 +130,25 @@ return {
 }
 ```
 
-## Canary playground
+## Snow Desktop
 
-From the checkout, use one resident in the current Wayland session:
+The Wayspot build installs this profile alongside its matching binary. Keep
+the entire Lua tree together when upgrading or rolling back. For local
+preferences, copy the installed directory and replace only `preferences.lua`.
+A profile is executable Lua; use only a trusted copy. Start one resident
+per session, not a second one alongside an existing desktop:
 
 ```sh
-./zig-out/bin/wayspot resident examples/canary1/wayspot.lua
+./zig-out/bin/wayspot resident ./zig-out/share/wayspot/snow-desktop/wayspot.lua
 ```
 
-The [canary](examples/canary1/wayspot.lua) composes the bottom bar and
+Open **Settings** from the taskbar or run `wayspot surface toggle settings`.
+This ordinary window shows logical output placement and advertised timings.
+Choose a connector below the diagram, then a timing. Appearance previews a
+taskbar accent and density. Neither page writes settings. Use the matching
+Snowman version with `desktop watch --include-modes`.
+
+The [desktop profile](profiles/snow-desktop/wayspot.lua) composes the bottom bar and
 independent Apps, Clipboard, and Screenshot views. The bar's buttons do not
 own the overlays. Apps and Clipboard can be toggled without clicking a bar:
 
@@ -168,21 +178,21 @@ Keep its `surfaces` table. The Lua `wattle.surface.toggle("apps")` action and th
 same authored name. `surface.toggle("apps", { gap = 8, align = "start" })`
 uses the painted button's bar as a launch hint, with an inward logical-pixel
 gap. `"start"` and `"end"` align to the bar's outer edges; omitting `align`
-aligns to the button. This does not give the surface a parent. The canary uses its per-output bar margin for
+aligns to the button. This does not give the surface a parent. The profile uses its per-output bar margin for
 Apps, Clipboard, and the root tray menu. The tray gap is transparent and
 outside its input region, so the XDG popup itself can stay attached.
 Nested tray menus keep their row anchor. Apps and Clipboard use the same
 continuous outer corners as the taskbar.
 Screenshot opens only for a portal request, including `wayspot screenshot`.
-It shares the canary's floating surface theme and does not require the bar.
+It shares the profile's floating surface theme and does not require the bar.
 
-Shortcuts and the CLI keep normal centered placement. The canary assumes
+Shortcuts and the CLI keep normal centered placement. The profile assumes
 its bar is the only panel on that output edge; where logical output geometry
 is missing or the bar is inset, placement falls back to centering.
 Only one overlay takes keyboard focus at a time. Escape closes it and
 returns focus.
 
-Set `history_directory` in the profile to an existing owner-only directory
+Set `clipboard.directory` in the profile’s `preferences.lua` to an existing owner-only directory
 to opt in to clipboard capture. Open Clipboard, choose a copy, then paste
 manually in the previous app. Each text row starts with a short excerpt of the copy;
 the selected row gets a longer multiline preview. Click a row or use **Copy**
@@ -218,12 +228,12 @@ arrows, Home/End, or Ctrl+Home/End to navigate; Tab and Enter edit the
 text. Click a shaped row to place the caret. **Ctrl+A** highlights the whole
 draft; Delete or Backspace clears the selection, and typing replaces it.
 Existing tabs and line endings remain intact unless selected and replaced. Image, binary-control
-and oversized entries aren’t editable. Search and PNG previews are available in the canary.
+and oversized entries aren’t editable. Search and PNG previews are available in the profile.
 
 ## Notification banners
 
 Enable the notification service with `notifications = true` and supply an optional
-`notification_banner` layer, as in `examples/canary1/views/notification.lua`.
+`notification_banner` layer, as in `profiles/snow-desktop/views/notification.lua`.
 The banner is independent of the taskbar. The profile owns layout, placement,
 and styling; the resident shows the newest notification, expires it, and
 validates dismiss clicks against the exact notification that was painted.
@@ -262,7 +272,7 @@ the icon theme still require a resident restart.
 
 ### Windows-inspired profile
 
-Run [this Lua profile](examples/windows/wayspot.lua) in place of Canary1, not alongside it:
+Run [this Lua profile](examples/windows/wayspot.lua) in place of Snow Desktop, not alongside it:
 
 ```sh
 ./zig-out/bin/wayspot resident examples/windows/wayspot.lua
@@ -280,7 +290,7 @@ part of this first profile.
 ### Lua composition
 
 Wayspot does not embed the bar, app picker, or clipboard layout.
-The canary includes all three as ordinary Lua components.
+The profile includes all three as ordinary Lua components.
 It imports built-in modules by the capability they expose:
 
 - `wattle.layer.new { ... }` declares a layer-shell surface, regardless of
@@ -302,9 +312,13 @@ It imports built-in modules by the capability they expose:
   `window.resize("bottom_right")` to painted drag targets. Wattle supplies
   the actual pointer press to the compositor for those grabs. Use
   `wattle.surface.size()` for the current logical size, not the starting size.
-  Try `wayspot surface toggle workbench` with Canary1.
+  A window can give a button `window.action("tab:1")` and handle it with
+  `on_action = function(token) ... end`. Return true to redraw. The token is
+  local to that window, not a command. The handler receives a matching press
+  and release on the same painted control. A model change cancels the press.
+  Try `wayspot surface toggle workbench` with Snow Desktop.
 
-  Canary1 also defines a Screenshot Preview toplevel when its Screenshot
+  Snow Desktop also defines a Screenshot Preview toplevel when its Screenshot
   backend is enabled. `wayspot screenshot --preview` prints the same URI,
   then opens the preview for that exact resident export. Ordinary portal
   callers and plain `wayspot screenshot` don't open a preview. The
@@ -313,7 +327,7 @@ It imports built-in modules by the capability they expose:
   original dimensions. It does not give Lua a filesystem path.
 
   Region needs a Snowman CLI that supports pixel crops for output capture.
-  Enable Canary1's `screenshot_regions` only when that CLI is available. Select
+  Enable Snow Desktop's `screenshot_regions` only when that CLI is available. Select
   the monitor, drag a rectangle, and press Enter or click Capture. Esc cancels.
   Only whole pixels inside the selection are saved, after the overlay has
   retired. Region composes with `--preview`.
@@ -446,7 +460,7 @@ The bar uses three resident modules:
   pixmaps win; a named icon can resolve to a PNG in the XDG hicolor theme or
   fallback locations. Missing icons still get a dot. Click an icon to activate
   its app, or right-click for its menu. A menu-only icon opens its menu on
-  either click. The canary uses a neutral heading when the app has no title.
+  either click. The profile uses a neutral heading when the app has no title.
   Menus grow to 12 visible rows where they fit. A faint thumb overlays the
   right edge only when they overflow. The wheel scrolls the list beneath a
   fixed highlight slot; arrow keys move the highlight instead. Submenus open
@@ -498,7 +512,7 @@ Importing a module does not start its service. Reads use resident snapshots
 and available-but-empty differs from unavailable. Views run on configure and
 watched data changes, not per paint.
 
-The canary's compact Apps and Clipboard buttons use
+The profile's compact Apps and Clipboard buttons use
 `require("wattle.icon").new { name = "lucide_layout_grid", width = 18, height = 18 }`
 or `lucide_clipboard`. A `lucide_bell` sits beside the active alert count,
 after the tray and Clipboard. These shipped Wattle Lucide masks
@@ -534,7 +548,7 @@ Nushell, and PowerShell.
 ### Experimental screenshot portal
 
 Set the local `screenshot_portal` switch to `true` in
-`examples/canary1/wayspot.lua` to opt in. To offer Area too, enable the
+`profiles/snow-desktop/preferences.lua` to opt in. To offer Area too, enable the
 local `screenshot_regions` switch and use a Snowman CLI that accepts
 `capture output --region X,Y,W,H --extent W,H`.
 Its screenshot view uses `require("wayspot.portal")` to display a pending request and author
@@ -568,7 +582,7 @@ Snowman executable (`WAYSPOT_SNOWMAN` or `/usr/local/bin/snowman`) lists
 portal's read-only `AvailableTargets` must include bit 4. These checks do
 not take a screenshot or prove the selector renders.
 
-The `examples/canary1/wayspot.portal` descriptor is not installed or selected
+The `profiles/snow-desktop/wayspot.portal` descriptor is not installed or selected
 by default. In a private portal session, route only
 `org.freedesktop.impl.portal.Screenshot=wayspot` and keep the existing
 Access, permissions and documents services. Do not replace the public
@@ -589,7 +603,7 @@ PipeWire cursor metadata, including a full bitmap in each visible buffer.
 A consumer that cannot negotiate sufficient metadata is refused rather than
 receiving a silently embedded cursor.
 
-Canary1's **Sharing · Stop** control appears for a published portal stream,
+Snow Desktop's **Sharing · Stop** control appears for a published portal stream,
 independently of the recorder tile. `require("wayspot.screencast")` lets a
 layer view read `active()` and author a `stop()` action for the exact live
 share. The portal retires the stream if the client stops it, the selected
@@ -598,7 +612,7 @@ another monitor.
 
 ### Private Clipboard accessibility witness
 
-The canary can give an icon-only `button.new` a semantic `name` without
+The profile can give an icon-only `button.new` a semantic `name` without
 printing a caption. Wattle supplies the name and role vocabulary; Wayspot
 records it on the same painted hit as the button's existing action. A settled
 hover over a named panel button displays that same label after 550 ms; the

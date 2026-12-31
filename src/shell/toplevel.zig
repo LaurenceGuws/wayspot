@@ -3,6 +3,8 @@ const std = @import("std");
 const wattle = @import("wattle_panel_window");
 const render = @import("wattle_render");
 const Shell = @import("runtime.zig");
+const Snowman = @import("../snowman.zig");
+const Snapshot = @import("snapshot.zig");
 const View = @import("wayspot_view").layout;
 const Presentation = @import("wayspot_view").presentation.Renderer(Shell.Action, Shell.Image);
 const Preview = @import("../portal/preview.zig");
@@ -49,22 +51,35 @@ pub fn close(self: *Self) void {
 pub fn setScreenshot(self: *Self, raster: Preview.Raster) void {
     if (self.screenshot) |previous| previous.deinit();
     self.screenshot = raster;
+    self.requestRefresh();
+}
+
+/// Retire actions from the old snapshot before dispatching any queued input.
+pub fn requestRefresh(self: *Self) void {
+    self.invalidateActions();
     self.refresh_requested = true;
 }
 
-fn compose(self: *Self, vm: *Shell.Runtime, names: []const Name) !void {
+fn compose(self: *Self, vm: *Shell.Runtime, names: []const Name, displays: ?*const Snowman.Displays) !void {
     const extent = self.extent orelse return;
-    const usable = Shell.renderView(vm, self.spec.view, .{
+    // Borrow the report only during composition. A page change may read
+    // displays for the first time while another view already has the modes.
+    var state: Snapshot.State = .{
+        .displays = if (self.view.displays or self.view.tree.count == 0) displays else null,
         .width = extent.width,
         .height = extent.height,
         .keyboard_focused = self.focused,
         .visible_windows = names,
         .screenshot_size = if (self.screenshot) |raster| raster.original else null,
-    }) catch |err| {
-        std.log.warn("Lua window view rejected: {t} {s}", .{ err, vm.vm.lastDiagnostic() });
-        return err;
     };
-    self.view = usable;
+    errdefer std.log.warn("Lua window view rejected: {s}", .{vm.vm.lastDiagnostic()});
+    var frame = try Shell.renderView(vm, self.spec.view, state);
+    if (frame.displays and state.displays == null and displays != null) {
+        state.displays = displays;
+        frame = try Shell.renderView(vm, self.spec.view, state);
+    }
+    self.paint_pending = true;
+    self.view = frame;
     self.surface.invalidate();
 }
 
@@ -91,16 +106,22 @@ fn hover(self: *Self, point: ?[2]f64) void {
     if (!std.meta.eql(previous, next)) self.surface.invalidate();
 }
 
+// A model edit invalidates the previous frame's actions, even if a control
+// reappears at identical coordinates. Hover-only repaints keep the press.
+fn invalidateActions(self: *Self) void {
+    self.pressed = null;
+    self.paint_pending = true;
+}
+
 /// Draw and dispatch only to the exact window; false means retire this window.
-pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []const Name, names_changed: bool, now: u64) !bool {
+pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []const Name, names_changed: bool, displays: ?*const Snowman.Displays, now: u64) !bool {
     if (self.surface.closed or (self.surface.presents == 0 and now >= self.ready_by)) return false;
     var dirty = names_changed or self.refresh_requested;
     self.refresh_requested = false;
     if (self.surface.logical) |extent| {
         if (!std.meta.eql(self.extent, @as(?Window.Extent, extent))) {
             self.extent = extent;
-            self.pressed = null;
-            self.paint_pending = true;
+            self.invalidateActions();
             dirty = true;
         }
     }
@@ -127,7 +148,10 @@ pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []
                     .logo = key.modifiers.logo,
                 });
                 switch (effect) {
-                    .redraw => dirty = true,
+                    .redraw => {
+                        dirty = true;
+                        self.invalidateActions();
+                    },
                     .activate => |action| if (!self.paint_pending and action == .window_close and self.presentation.painted.contains(action)) return false,
                     else => {},
                 }
@@ -140,11 +164,18 @@ pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []
             },
             .axis => |axis| if (axis.axis == .vertical_scroll) {
                 if (self.spec.on_scroll) |scroll| {
-                    if (try Shell.onScroll(vm, scroll, axis.value.toDouble())) dirty = true;
+                    if (try Shell.onScroll(vm, scroll, axis.value.toDouble())) {
+                        dirty = true;
+                        self.invalidateActions();
+                    }
                 }
             },
             .button => |button| {
-                if (button.code != 272 or self.paint_pending) continue;
+                if (button.code != 272) continue;
+                if (self.paint_pending) {
+                    self.pressed = null;
+                    continue;
+                }
                 const hit = self.presentation.painted.hitAt(button.at.x.toDouble(), button.at.y.toDouble());
                 if (button.pressed) {
                     self.pressed = null;
@@ -154,19 +185,30 @@ pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []
                             self.surface.requestMove(trigger) catch |err| std.log.info("window move declined: {t}", .{err}),
                         .window_resize => |edge| if (event.toplevelTrigger()) |trigger|
                             self.surface.requestResize(trigger, resizeEdge(edge)) catch |err| std.log.info("window resize declined: {t}", .{err}),
-                        .window_close => self.pressed = hit,
+                        .window_close, .window_action => self.pressed = hit,
                         else => {},
                     }
                 } else {
-                    const prior = self.pressed;
+                    const prior = self.pressed orelse continue;
                     self.pressed = null;
-                    if (prior != null and std.meta.eql(prior, hit)) return false;
+                    if (!std.meta.eql(prior, hit orelse continue)) continue;
+                    switch (prior.target) {
+                        .window_close => return false,
+                        .window_action => |token| {
+                            const handler = self.spec.on_action orelse continue;
+                            if (try Shell.onAction(vm, handler, token)) {
+                                dirty = true;
+                                self.invalidateActions();
+                            }
+                        },
+                        else => continue,
+                    }
                 }
             },
             else => {},
         }
     }
-    if (dirty) try self.compose(vm, names);
+    if (dirty) try self.compose(vm, names, displays);
     switch (try self.surface.draw(self, paint)) {
         .closed => return false,
         .presented => {

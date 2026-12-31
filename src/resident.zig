@@ -1436,8 +1436,7 @@ test "display map watches full logical bounds, including a negative origin and a
     try t.expect(report.displays() == null);
 }
 
-test "display picker preserves exact timings and resets a local mode choice on revision change" {
-    const t = std.testing;
+fn displayPickerReport() !@import("snowman.zig").Report {
     const Snowman = @import("snowman.zig");
     const bytes =
         \\{"schema":"snowman-command/v1","ok":true,"operation":"desktop_get","serial":1,"data":{
@@ -1450,7 +1449,12 @@ test "display picker preserves exact timings and resets a local mode choice on r
         \\"bounds":{"x":0,"y":0,"width":1920,"height":1080},"scale":{"numerator":1,"denominator":1}}],
         \\"workspaces":[],"windows":[]}}
     ;
-    const report = try Snowman.Report.init(t.allocator, bytes ++ "\n");
+    return Snowman.Report.init(std.testing.allocator, bytes ++ "\n");
+}
+
+test "display picker preserves exact timings and resets a local mode choice on revision change" {
+    const t = std.testing;
+    const report = try displayPickerReport();
     defer report.deinit();
     var display = report.displays().?;
     var vm: Shell.Runtime = undefined;
@@ -1867,6 +1871,68 @@ test "authored role handles are opaque and lifecycle fields do not select layer 
         &vm,
         "return { layer = require('wattle.layer').new { edge = 'center', reserve = true, view = function() end } }",
     ));
+}
+
+test "Settings window reads display modes without a panel and drops interest on Appearance" {
+    const t = std.testing;
+    const io = t.io;
+    var files = t.tmpDir(.{});
+    defer files.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var vm: Shell.Runtime = undefined;
+    try vm.init();
+    defer vm.deinit();
+    try files.dir.createDirPath(io, "views");
+    try files.dir.writeFile(io, .{ .sub_path = "views/settings.lua", .data = @embedFile("settings.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "views/appearance.lua", .data = @embedFile("appearance.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "views/framed_window.lua", .data = @embedFile("framed-window.lua") });
+    try files.dir.writeFile(io, .{ .sub_path = "theme.lua", .data = @embedFile("clipboard-theme.lua") });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try files.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(arena.allocator(), &.{ root, "snowman.lua" });
+    const config = try profileSource(io, files.dir, path, arena.allocator(), &vm, "return {surfaces={settings=require('views.settings')()}}");
+    const spec = config.surfaces[0].role.window;
+    const report = try displayPickerReport();
+    defer report.deinit();
+    var display = report.displays().?;
+    var state: Snapshot.State = .{ .width = spec.width, .height = spec.height };
+    var frame = try Shell.renderView(&vm, spec.view, state);
+    try t.expect(frame.displays and frame.snowman);
+
+    const Find = struct {
+        fn token(view: *const Shell.Frame, name: []const u8) !Shell.WindowAction {
+            for (view.tree.nodes[0..view.tree.count]) |*node| {
+                const action = node.action orelse continue;
+                if (action == .window_action and std.mem.eql(u8, action.window_action.text(), name)) return action.window_action;
+            }
+            return error.MissingWindowAction;
+        }
+    };
+    state.displays = &display;
+    frame = try Shell.renderView(&vm, spec.view, state);
+    const mode = try Find.token(&frame, "mode:31:5:1");
+    try t.expect(try Shell.onAction(&vm, spec.on_action.?, mode));
+    frame = try Shell.renderView(&vm, spec.view, state);
+    for (frame.tree.nodes[0..frame.tree.count]) |node| {
+        if (std.mem.indexOf(u8, node.bytes[0..node.len], "59.940 Hz  ·  Selected") != null) break;
+    } else return error.MissingModePreview;
+    display.revision += 1;
+    frame = try Shell.renderView(&vm, spec.view, state);
+    try t.expect(!try Shell.onAction(&vm, spec.on_action.?, mode));
+    try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "appearance")));
+    state = .{ .width = 520, .height = 440 };
+    frame = try Shell.renderView(&vm, spec.view, state);
+    try t.expect(!frame.displays and !frame.snowman);
+    try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "accent:2")));
+    try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "displays")));
+    state.displays = &display;
+    frame = try Shell.renderView(&vm, spec.view, state);
+    try t.expect(frame.displays);
+    try t.expect(try Shell.onAction(&vm, spec.on_action.?, try Find.token(&frame, "connector:32:6")));
+    state = .{ .width = 360, .height = 270, .displays = &display };
+    frame = try Shell.renderView(&vm, spec.view, state);
+    try t.expect(frame.displays);
 }
 
 test "named toplevel shares authored view and input without layer fields" {

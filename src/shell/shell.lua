@@ -1,6 +1,6 @@
 -- Built-in capabilities and the profile module loader are the authored shell boundary.
 local declarations, declaration_count
-local in_window_view = false
+local in_window_view, window_action_allowed = false, false
 local screenshot_source
 local max_declarations = 32
 
@@ -108,6 +108,7 @@ local function action_available(action)
        or action.kind == "clipboard_save" or action.kind == "clipboard_cancel" or action.kind == "clipboard_caret" then return clipboard_allowed end
     if action.kind == "keyboard_capture" then return keyboard_allowed end
     if action.kind == "popup_toggle" then return popup_allowed end
+    if action.kind == "window_action" then return window_action_allowed end
     if action.kind == "window_close" or action.kind == "window_move" or action.kind == "window_resize" then
         return in_window_view
     end
@@ -438,6 +439,7 @@ local modules = {
     },
     ["wattle.window"] = {
         new = function(spec) return declare("window", spec) end,
+        action = function(token) return { kind = "window_action", token = token } end,
         close = function() return { kind = "window_close" } end,
         move = function() return { kind = "window_move" } end,
         resize = function(edge) return { kind = "window_resize", resize_edge = edge } end,
@@ -498,6 +500,15 @@ local function wrap(spec, window_view)
     spec = copy(spec)
     assert(type(spec.view) == "function", "surface.view must be a function")
     local context, consent, clipboard = {}, {}, {}
+    if spec.on_action ~= nil then
+        local on_action = spec.on_action
+        assert(window_view and type(on_action) == "function", "window.on_action must be a function")
+        spec.on_action = function(token)
+            local redraw = on_action(token)
+            if redraw == nil then return false end
+            return redraw
+        end
+    end
     if spec.on_key ~= nil then
         local on_key = spec.on_key
         assert(type(on_key) == "function", "layer.on_key must be a function")
@@ -533,7 +544,9 @@ local function wrap(spec, window_view)
         local tree = view()
         input, extent = nil, nil
         in_window_view = window_view == true
+        window_action_allowed = spec.on_action ~= nil
         local nodes = compiler.compile(tree, frame.width, frame.height, frame.node_limit)
+        window_action_allowed = false
         screenshot_source, in_window_view = nil, false
         tray_context, portal_context = nil, nil
         return { nodes = nodes, snowman = needs_snowman, displays = frame.needs_displays or false, notifications = needs_notifications,

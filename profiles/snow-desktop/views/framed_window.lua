@@ -4,10 +4,11 @@ local layout = require("wattle.layout")
 local button = require("wattle.button")
 local theme = require("theme")
 
--- Canary chrome only. The caller supplies the body and footer, not the grabs.
+-- Shared window chrome. The caller supplies the body and footer, not the grabs.
 return function(spec)
     return window.new {
         title = spec.title, app_id = spec.app_id, width = spec.width, height = spec.height,
+        on_action = spec.on_action, on_scroll = spec.on_scroll,
         on_key = function(key)
             if key.name == "Escape" and not key.pressed then return window.close() end
         end,

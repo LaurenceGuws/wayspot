@@ -318,6 +318,7 @@ pub const Toplevel = struct {
     width: u32,
     height: u32,
     view: Lua.Callback,
+    on_action: ?Lua.Callback = null,
     on_key: ?Lua.Callback,
     on_scroll: ?Lua.Callback,
 
@@ -328,6 +329,7 @@ pub const Toplevel = struct {
         var width: u32 = 640;
         var height: u32 = 480;
         var view: ?Lua.Callback = null;
+        var on_action: ?Lua.Callback = null;
         var on_key: ?Lua.Callback = null;
         var on_scroll: ?Lua.Callback = null;
         var fields = try value.table();
@@ -345,6 +347,8 @@ pub const Toplevel = struct {
                 height = try View.number(entry.value, 4096);
             } else if (View.eq(key, "view")) {
                 view = try vm.retain(entry.value);
+            } else if (View.eq(key, "on_action")) {
+                on_action = try vm.retain(entry.value);
             } else if (View.eq(key, "on_key")) {
                 on_key = try vm.retain(entry.value);
             } else if (View.eq(key, "on_scroll")) {
@@ -358,6 +362,7 @@ pub const Toplevel = struct {
             .width = width,
             .height = height,
             .view = view orelse return error.WindowConfig,
+            .on_action = on_action,
             .on_key = on_key,
             .on_scroll = on_scroll,
         };
@@ -373,6 +378,43 @@ pub const SurfaceAction = struct {
     launcher_gap: ?u8 = null,
     launcher_align: enum { button, start, end } = .button,
 };
+
+/// An authored window-local token copied into the painted hit, never a command.
+pub const WindowAction = struct {
+    const capacity = 64;
+    bytes: [capacity]u8 = @splat(0),
+    len: u8,
+
+    fn parse(token: []const u8) !WindowAction {
+        if (token.len == 0 or token.len > capacity) return error.ViewAction;
+        for (token) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_-.:", byte) == null)
+                return error.ViewAction;
+        }
+        var result: WindowAction = .{ .len = @intCast(token.len) };
+        @memcpy(result.bytes[0..token.len], token);
+        return result;
+    }
+
+    /// Borrow the exact identifier supplied by the view.
+    pub fn text(self: *const WindowAction) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// Deliver a painted button to its window's callback. Only true requests redraw.
+pub fn onAction(runtime: *Runtime, callback: Lua.Callback, token: WindowAction) !bool {
+    const vm = &runtime.vm;
+    var storage: [9 + 4 * WindowAction.capacity]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&storage);
+    try out.writeAll("return ");
+    try View.literal(&out, token.text());
+    // zig-audit: acknowledge discard
+    // reason: The callback consumes this protected chunk's quoted string result.
+    _ = try vm.run(out.buffered());
+    defer vm.discardResult();
+    return (try vm.callWithResult(callback, 100_000)).boolean() orelse error.InvalidActionResult;
+}
 
 /// An action from a built-in module, never a raw destination or method.
 pub const Action = union(enum) {
@@ -393,6 +435,7 @@ pub const Action = union(enum) {
     keyboard_capture: Capture,
     popup_toggle,
     window_close,
+    window_action: WindowAction,
     window_move,
     window_resize: Resize,
     surface_toggle: SurfaceAction,
@@ -588,7 +631,7 @@ pub const Runtime = struct {
     pub fn init(self: *Runtime) !void {
         // A topology turn can own old and candidate layer declarations together.
         // One open popup may also borrow its parent's previous declaration.
-        const callback_limit = (2 * max_layers + 1) * 7 + max_surfaces * 3 + 3;
+        const callback_limit = (2 * max_layers + 1) * 7 + max_surfaces * 4 + 3;
         try self.vm.initWithLibraries(.{ .source_bytes = Snapshot.capacity, .callbacks = callback_limit }, .{
             .base = true,
             .string = true,
@@ -776,7 +819,8 @@ fn menuRow(value: ?i32) !i32 {
 fn action(value: Lua.Value) !Action {
     var fields = try value.table();
     defer fields.deinit();
-    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, recording_start, recording_cancel, recording_stop, screencast_stop, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    const Kind = enum { workspace, window, tray_activate, tray_menu, tray_invoke, tray_navigate, tray_back, notification_dismiss, recording_start, recording_cancel, recording_stop, screencast_stop, portal_approve, portal_screen, portal_region, portal_region_capture, portal_cancel, app_launch, keyboard_capture, popup_toggle, surface_toggle, window_close, window_action, window_move, window_resize, clipboard_restore, clipboard_pin, clipboard_unpin, clipboard_remove, clipboard_edit, clipboard_save, clipboard_cancel, clipboard_caret };
+    var token: ?WindowAction = null;
     var kind: ?Kind = null;
     var id: ?u64 = null;
     var generation: ?u64 = null;
@@ -805,6 +849,8 @@ fn action(value: Lua.Value) !Action {
             desktop_id = try appId(entry.value);
         } else if (View.eq(key, "surface_name")) {
             surface_name = try SurfaceName.parse(entry.value.string() orelse return error.ExpectedString);
+        } else if (View.eq(key, "token")) {
+            token = try WindowAction.parse(entry.value.string() orelse return error.ExpectedString);
         } else if (View.eq(key, "resize_edge")) {
             resize = std.meta.stringToEnum(Resize, entry.value.string() orelse return error.ExpectedString) orelse return error.ViewAction;
         } else if (View.eq(key, "launcher_gap")) {
@@ -820,7 +866,8 @@ fn action(value: Lua.Value) !Action {
         } else return error.UnknownField;
     }
     const tag = kind orelse return error.ViewAction;
-    if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and tag != .surface_toggle and tag != .window_close and tag != .window_move and tag != .window_resize and id == null) return error.ViewAction;
+    if ((token != null) != (tag == .window_action)) return error.ViewAction;
+    if (tag != .app_launch and tag != .keyboard_capture and tag != .popup_toggle and tag != .surface_toggle and tag != .window_close and tag != .window_action and tag != .window_move and tag != .window_resize and id == null) return error.ViewAction;
     if (launcher_gap != null and tag != .surface_toggle or launcher_align != null and launcher_gap == null) return error.ViewAction;
     if ((resize != null) != (tag == .window_resize)) return error.ViewAction;
     const target = id orelse 0;
@@ -853,6 +900,7 @@ fn action(value: Lua.Value) !Action {
         .keyboard_capture => .{ .keyboard_capture = mode orelse return error.ViewAction },
         .popup_toggle => .popup_toggle,
         .window_close => .window_close,
+        .window_action => .{ .window_action = token.? },
         .window_move => .window_move,
         .window_resize => .{ .window_resize = resize orelse return error.ViewAction },
         .surface_toggle => .{ .surface_toggle = .{ .name = surface_name orelse return error.ViewAction, .launcher_gap = launcher_gap, .launcher_align = launcher_align orelse .button } },
@@ -865,4 +913,22 @@ fn action(value: Lua.Value) !Action {
         .clipboard_cancel => .{ .clipboard_cancel = target },
         .clipboard_caret => .{ .clipboard_caret = target },
     };
+}
+
+test "window action tokens are bounded, literal and local to a retained callback" {
+    const t = std.testing;
+    var runtime: Runtime = undefined;
+    try runtime.init();
+    defer runtime.deinit();
+    const vm = &runtime.vm;
+    const callback = try vm.retain(try vm.run("return function(token) return token == 'mode:HDMI-A-1.0_2' end"));
+    vm.discardResult();
+    const token = try WindowAction.parse("mode:HDMI-A-1.0_2");
+    try t.expect(try onAction(&runtime, callback, token));
+    const long: [WindowAction.capacity + 1]u8 = @splat('a');
+    const full = try WindowAction.parse(long[0..WindowAction.capacity]);
+    try t.expect(!try onAction(&runtime, callback, full));
+    for ([_][]const u8{ "", &long, "a b", "a\x00", "'quoted'" }) |bad| {
+        try t.expectError(error.ViewAction, WindowAction.parse(bad));
+    }
 }

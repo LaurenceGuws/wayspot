@@ -170,6 +170,15 @@ local function taskbar(output)
                 }
             end
 
+            -- Preserve room for the active workspace on narrow outputs.
+            if left_width - used >= 84 + workspace_width + 2 * gap then
+                add(button.new {
+                    width = 84, style = style.shell_chip, text = "Settings",
+                    fill = surface.visible("settings") and palette.shell_active or palette.shell_action,
+                    hover = palette.shell_hover, color = palette.shell_text,
+                    action = surface.toggle("settings"),
+                })
+            end
             local workspace_list, workspace_status = workspaces.list()
             local workspace_room = left_width - used + (#children == 0 and gap or 0)
             visible_workspaces = {}

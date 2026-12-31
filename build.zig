@@ -53,16 +53,25 @@ pub fn build(b: *Build) void {
     b.getInstallStep().dependOn(&b.addInstallFile(wattle.namedLazyPath("wattle_feather_license"), "share/licenses/wayspot/Feather-LICENSE").step);
     const executable = b.addExecutable(.{ .name = "wayspot", .root_module = product, .use_llvm = optimize != .debug, .use_lld = false });
     tests.addAnonymousImport("displays.lua", .{ .root_source_file = b.path("examples/displays.lua") });
-    tests.addAnonymousImport("apps-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/apps.lua") });
-    tests.addAnonymousImport("app-label.lua", .{ .root_source_file = b.path("examples/canary1/views/app_label.lua") });
-    tests.addAnonymousImport("tray-menu-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/tray_menu.lua") });
-    tests.addAnonymousImport("clipboard-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/clipboard.lua") });
-    tests.addAnonymousImport("consent-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/screenshot.lua") });
-    tests.addAnonymousImport("notification-canary.lua", .{ .root_source_file = b.path("examples/canary1/views/notification.lua") });
-    tests.addAnonymousImport("scroll-thumb.lua", .{ .root_source_file = b.path("examples/canary1/views/scroll_thumb.lua") });
-    tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("examples/canary1/theme.lua") });
+    tests.addAnonymousImport("settings.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/settings.lua") });
+    tests.addAnonymousImport("appearance.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/appearance.lua") });
+    tests.addAnonymousImport("framed-window.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/framed_window.lua") });
+    tests.addAnonymousImport("apps-canary.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/apps.lua") });
+    tests.addAnonymousImport("app-label.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/app_label.lua") });
+    tests.addAnonymousImport("tray-menu-canary.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/tray_menu.lua") });
+    tests.addAnonymousImport("clipboard-canary.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/clipboard.lua") });
+    tests.addAnonymousImport("consent-canary.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/screenshot.lua") });
+    tests.addAnonymousImport("notification-canary.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/notification.lua") });
+    tests.addAnonymousImport("scroll-thumb.lua", .{ .root_source_file = b.path("profiles/snow-desktop/views/scroll_thumb.lua") });
+    tests.addAnonymousImport("clipboard-theme.lua", .{ .root_source_file = b.path("profiles/snow-desktop/theme.lua") });
     const source_tests = b.addTest(.{ .root_module = tests, .use_llvm = false, .use_lld = false });
     b.installArtifact(executable);
+    b.installDirectory(.{
+        .source_dir = b.path("profiles/snow-desktop"),
+        .install_dir = .prefix,
+        .install_subdir = "share/wayspot/snow-desktop",
+        .include_extensions = &.{".lua"},
+    });
     // The lock command runs the real locker directly with the shared UI.
     const locker = b.dependency("locker", .{ .target = target });
     product.addImport("locker", @import("locker").applicationModule(b, locker, target, optimize, wattle, view, lua.module("lua")));

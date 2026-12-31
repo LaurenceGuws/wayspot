@@ -20,6 +20,7 @@
         "build.zig.zon",
         "assets",
         "examples",
+        "profiles",
         "src",
         "locker",
         "view",

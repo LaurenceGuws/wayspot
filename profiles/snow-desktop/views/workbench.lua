@@ -5,7 +5,7 @@ local palette = require("theme").palette
 
 return function(title)
     return framed_window {
-        title = title or "Canary Workbench", app_id = "wayspot.workbench",
+        title = title or "Workbench", app_id = "wayspot.workbench",
         width = 520, height = 300, min_width = 140, min_height = 110,
         content = function(width, height)
             return text.new { grow = 1, color = palette.text,

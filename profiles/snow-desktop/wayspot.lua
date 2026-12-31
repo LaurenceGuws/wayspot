@@ -7,13 +7,12 @@ local screenshot_region = require("views.screenshot_region")
 local screenshot_preview = require("views.screenshot_preview")
 local capture = require("views.capture")
 local workbench = require("views.workbench")
+local settings = require("views.settings")
 
--- Set an absolute path to an existing owner-only directory to opt in.
-local history_directory = nil
--- Opt in only when this session routes Screenshot to Wayspot.
-local screenshot_portal = false
--- Enable only with Snowman's output crop command installed.
-local screenshot_regions = false
+local preferences = require("preferences")
+local screenshot_portal = preferences.screenshot_portal
+local screenshot_regions = preferences.screenshot_regions
+require("theme").monospace_font = preferences.monospace_font
 
 return {
     notifications = true,
@@ -24,7 +23,9 @@ return {
     portal = screenshot_portal and "screenshot" or nil,
     screenshot_region = screenshot_portal and screenshot_regions and "shot-region" or nil,
     screenshot_preview = screenshot_portal and "shot-preview" or nil,
-    clipboard = history_directory and { directory = history_directory } or nil,
+    clipboard = preferences.clipboard,
+    wallpaper = preferences.wallpaper,
+    screencast = preferences.screencast,
     layers = taskbar.layers,
     surfaces = {
         apps = apps(),
@@ -34,5 +35,6 @@ return {
         ["shot-region"] = screenshot_portal and screenshot_regions and screenshot_region() or nil,
         ["shot-preview"] = screenshot_portal and screenshot_preview() or nil,
         workbench = workbench(),
+        settings = settings(),
     },
 }

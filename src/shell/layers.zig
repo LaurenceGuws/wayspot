@@ -1028,7 +1028,15 @@ pub fn screenshotPresented(self: *const Self, frame: PreviewFrame) !bool {
     return error.ScreenshotPreviewClosed;
 }
 
-fn turnWindows(self: *Self, now: u64) void {
+fn refreshDisplayWindows(self: *Self) void {
+    for (&self.windows) |*slot| if (slot.*) |*window| {
+        if (window.view.displays) window.requestRefresh();
+    };
+}
+
+fn turnWindows(self: *Self, now: u64) bool {
+    var needs_modes = false;
+    const layout = if (self.displays) |*value| value else null;
     const previous = self.window_names;
     var observed: WindowNames = .{};
     for (&self.windows) |*slot| if (slot.*) |*window| {
@@ -1040,11 +1048,13 @@ fn turnWindows(self: *Self, now: u64) void {
     const changed = !previous.eql(&observed);
     self.window_names = observed;
     for (&self.windows) |*slot| if (slot.*) |*window| {
-        const alive = window.turn(self.display, self.vm, self.window_names.items[0..self.window_names.len], changed, now) catch |err| failed: {
+        const alive = window.turn(self.display, self.vm, self.window_names.items[0..self.window_names.len], changed, layout, now) catch |err| failed: {
             std.log.warn("authored window {s} retired: {t}", .{ window.name.slice(), err });
             break :failed false;
         };
-        if (!alive) {
+        if (alive) {
+            needs_modes = needs_modes or window.view.displays;
+        } else {
             window.close();
             slot.* = null;
         }
@@ -1053,6 +1063,7 @@ fn turnWindows(self: *Self, now: u64) void {
         panel.windows = self.window_names;
         panel.refresh(self.vm);
     };
+    return needs_modes;
 }
 
 fn toggleInvocation(self: *Self, invocation: Invocation, now: u64) !void {
@@ -1274,6 +1285,7 @@ pub fn observe(self: *Self) !void {
     self.displays = report.displays();
     const changed = self.watch_modes_pending or revision != (if (self.displays) |layout| layout.revision else null);
     self.watch_modes_pending = false;
+    if (changed) self.refreshDisplayWindows();
     for (&self.panels) |*slot| if (slot.*) |*panel| {
         const current = report.project(panel.output[0..panel.output_len]);
         if (panel.snapshot) |*previous| {
@@ -1571,6 +1583,7 @@ pub fn snowmanUnavailable(self: *Self) void {
     if (self.latest_report) |report| report.deinit();
     self.latest_report = null;
     self.displays = null;
+    self.refreshDisplayWindows();
     Snowman.close(self.receipt);
     self.watch = -1;
     self.receipt = -1;
@@ -2365,11 +2378,6 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
         needs_watch = needs_watch or panel.view.snowman;
         needs_modes = needs_modes or panel.view.displays;
     };
-    if ((!self.watch_attempted and needs_watch) or (self.watch >= 0 and needs_modes != self.watch_modes_requested)) {
-        self.watch_attempted = true;
-        self.watch_modes_requested = needs_modes;
-        self.subscribe(env, needs_modes) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
-    }
     if (self.staging) {
         var ready = self.mounted;
         for (&self.panels) |*slot| if (slot.*) |*panel| {
@@ -2398,7 +2406,16 @@ pub fn turn(self: *Self, env: *const std.process.Environ.Map, now: u64) !void {
     try self.turnPopup(now);
     self.openNextTrayPopup(now);
     try self.turnOverlay(now);
-    self.turnWindows(now);
+    // A window may be the only reader or switch to Displays on this turn.
+    if (self.turnWindows(now)) {
+        needs_modes = true;
+        needs_watch = true;
+    }
+    if ((!self.watch_attempted and needs_watch) or (self.watch >= 0 and needs_modes != self.watch_modes_requested)) {
+        self.watch_attempted = true;
+        self.watch_modes_requested = needs_modes;
+        self.subscribe(env, needs_modes) catch |err| std.log.info("layer Snowman data unavailable: {t}", .{err});
+    }
     if (self.activeTransient() == null) if (self.paste) |*paste| paste.cancel();
     // Input may change the query without invalidating the surface. Launch
     // that request in this turn, before the event loop can sleep.
@@ -2527,7 +2544,7 @@ fn sendAction(self: *Self, panel: *const Panel, intent: Shell.Action, now: u64) 
             const request = panel.portal_request orelse return;
             if (request.ticket == ticket and self.portal_intent == null) self.portal_intent = .{ .cancel = ticket };
         },
-        .keyboard_capture, .popup_toggle, .surface_toggle, .window_move, .window_resize, .window_close, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
+        .keyboard_capture, .popup_toggle, .surface_toggle, .window_move, .window_resize, .window_close, .window_action, .clipboard_restore, .clipboard_pin, .clipboard_unpin, .clipboard_remove, .clipboard_edit, .clipboard_save, .clipboard_cancel, .clipboard_caret, .search_caret => {}, // Surface actions are handled by their parent.
 
     }
 }
