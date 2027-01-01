@@ -11,8 +11,8 @@
             .hash = "wattle-0.1.0-LJ0dhM-LuwEic7joKRQyfratNMltPQeypJHaDbi-J0xT",
         },
         .wayland = .{
-            .url = "git+https://github.com/LaurenceGuws/zig-wayland-native.git#374e41d868e1369fa51287e405082d2084a123c6",
-            .hash = "wayland-0.2.0-cZMvVLCGCgC3vYqpVeYWTQMbrex3SBSuGCR1IcTdKC_6",
+            .url = "git+https://github.com/LaurenceGuws/zig-wayland-native.git#a7f9ec63b139edc53a18e78287233b9238ffa104",
+            .hash = "wayland-0.2.0-cZMvVNAqDACFfZnmqqU2khuo9arUAoI4NXQp3Q2oYytr",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", ".zigversion", "LICENSE", "src", "README.md" },
