@@ -12,6 +12,10 @@ zig build check install
 ./zig-out/bin/wayspot --help
 ```
 
+Run `zig build test` from the repository root for tests without installing.
+For changes in `view/`, `zig build test-view` runs just the shared view tests
+with the same Wattle and Lua modules as the full suite.
+
 Lua is pinned through `lua-mod`. The default, `-Dlua-link=auto`, uses compatible
 system Lua when available and the bundled source otherwise. Use
 `-Dlua-link=bundled` to select the bundled source explicitly.

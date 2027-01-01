@@ -297,19 +297,42 @@ pub fn call(
     };
     const fd = try beginCall(signature, packet);
     defer closeFd(fd);
-    const started = std.Io.Clock.awake.now(io);
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(receipt_timeout_ms));
     while (true) {
-        const elapsed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-        if (elapsed >= receipt_timeout_ms) return error.ControlTimedOut;
+        const timeout = try receiptWait(deadline, std.Io.Clock.awake.now(io));
         var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&fds, @intCast(receipt_timeout_ms - elapsed)) == 0) {
-            return error.ControlTimedOut;
-        }
+        // Unlike posix.poll, posix.ppoll returns on interruption so retries spend the original budget.
+        const ready = posix.ppoll(&fds, &timeout, null) catch |err| switch (err) {
+            error.SignalInterrupt => continue,
+            else => return err,
+        };
+        if (ready == 0) return error.ControlTimedOut;
         if (fds[0].revents & posix.POLL.IN == 0 and fds[0].revents & failure_events != 0) {
             return error.ControlDisconnected;
         }
         if (try receive(fd, buffer)) |response| return response;
     }
+}
+
+fn receiptWait(deadline: std.Io.Timestamp, now: std.Io.Timestamp) !posix.timespec {
+    const remaining = now.durationTo(deadline).toNanoseconds();
+    if (remaining <= 0) return error.ControlTimedOut;
+    return .{
+        .sec = @intCast(@divTrunc(remaining, std.time.ns_per_s)),
+        .nsec = @intCast(@rem(remaining, std.time.ns_per_s)),
+    };
+}
+
+test "interrupted receipt waits share a deadline down to the last nanosecond" {
+    const deadline = std.Io.Timestamp.fromNanoseconds(2 * std.time.ns_per_s);
+    const first = try receiptWait(deadline, .fromNanoseconds(1));
+    try std.testing.expectEqual(1, first.sec);
+    try std.testing.expectEqual(999_999_999, first.nsec);
+    const last = try receiptWait(deadline, deadline.subDuration(.fromNanoseconds(1)));
+    try std.testing.expectEqual(0, last.sec);
+    try std.testing.expectEqual(1, last.nsec);
+    try std.testing.expectError(error.ControlTimedOut, receiptWait(deadline, deadline));
+    try std.testing.expectError(error.ControlTimedOut, receiptWait(deadline, deadline.addDuration(.fromNanoseconds(1))));
 }
 
 test "one session control owner; unknown and oversized identities refused" {

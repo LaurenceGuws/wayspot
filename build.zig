@@ -90,7 +90,10 @@ pub fn build(b: *Build) void {
 
     const test_step = b.step("test", "Run Wayspot tests");
     test_step.dependOn(&b.addRunArtifact(source_tests).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = view, .use_llvm = false, .use_lld = false })).step);
+    const view_tests = b.addTest(.{ .root_module = view, .use_llvm = false, .use_lld = false });
+    const test_view = b.step("test-view", "Run only the shared view tests");
+    test_view.dependOn(&b.addRunArtifact(view_tests).step);
+    test_step.dependOn(test_view);
     // Keep tests for the Wattle packages still used by services.
     // Wattle's independent legacy comparison remains in its default graph.
     test_step.dependOn(&wattle.builder.top_level_steps.get("test").?.step);
