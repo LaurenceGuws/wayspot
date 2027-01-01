@@ -1488,9 +1488,7 @@ fn turnBanner(self: *Self, now: u64) !void {
                     panel.pressed = if (action != null and action.? == .notification_dismiss and
                         action.?.notification_dismiss == generation and currentAction(&panel.view, action.?)) hit else null;
                 } else {
-                    const pressed = panel.pressed;
-                    panel.pressed = null;
-                    if (pressed != null and std.meta.eql(pressed, hit) and action != null and
+                    if (Hit.release(&panel.pressed, hit) != null and action != null and
                         action.? == .notification_dismiss and action.?.notification_dismiss == generation and
                         currentAction(&panel.view, action.?))
                         self.dismiss_generation = generation;
@@ -3033,17 +3031,15 @@ fn turnPopup(self: *Self, now: u64) !void {
                     panel.pressed = hit;
                     continue;
                 }
-                const prior = panel.pressed;
-                panel.pressed = null;
-                if (hit == null or prior == null or !std.meta.eql(hit.?, prior.?)) continue;
-                const target = hit.?.target;
+                const clicked = Hit.release(&panel.pressed, hit) orelse continue;
+                const target = clicked.target;
                 if (!currentAction(&panel.view, target) or target == .keyboard_capture) continue;
                 if (target == .search_caret) {
-                    self.placeSearchCaret(panel, parent, hit.?, button.at.x.toDouble(), now);
+                    self.placeSearchCaret(panel, parent, clicked, button.at.x.toDouble(), now);
                     continue;
                 }
                 if (target == .clipboard_caret) {
-                    self.placeDraftCaret(panel, parent, hit.?, button.at.x.toDouble(), now);
+                    self.placeDraftCaret(panel, parent, clicked, button.at.x.toDouble(), now);
                     continue;
                 }
                 if (target == .tray_navigate) {
@@ -3336,10 +3332,9 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     if (button.pressed) {
                         panel.secondary_pressed = if (hit) |target| if (trayMenu(target) != null) target else null else null;
                         if (panel.secondary_pressed != null) continue;
-                    } else if (panel.secondary_pressed) |prior| {
-                        panel.secondary_pressed = null;
-                        if (hit != null and std.meta.eql(prior, hit.?)) {
-                            self.chooseTrayPopup(panel, trayMenu(prior).?, now) catch |err|
+                    } else if (panel.secondary_pressed != null) {
+                        if (Hit.release(&panel.secondary_pressed, hit)) |clicked| {
+                            self.chooseTrayPopup(panel, trayMenu(clicked).?, now) catch |err|
                                 std.log.info("tray menu not opened: {t}", .{err});
                         }
                         continue;
@@ -3384,16 +3379,15 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     panel.pressed = hit;
                     continue;
                 }
-                const pressed = panel.pressed;
-                panel.pressed = null;
+                const clicked = Hit.release(&panel.pressed, hit);
                 if (self.popup) |*live| if (live.tray_item != null) {
-                    if (hit == null or hit.?.target != .tray_menu or !std.meta.eql(hit, pressed)) {
+                    if (clicked == null or clicked.?.target != .tray_menu) {
                         try self.leaveKeyboard(live.parent, null, now);
                         continue;
                     }
                 };
-                if (hit == null or pressed == null or !std.meta.eql(hit.?, pressed.?)) continue;
-                const target = hit.?.target;
+                const action_hit = clicked orelse continue;
+                const target = action_hit.target;
                 if (!currentAction(&panel.view, target)) continue;
                 if (clipboardBusy(panel)) continue;
                 if (self.popupPanel(panel)) |child| if (clipboardBusy(child)) continue;
@@ -3403,20 +3397,20 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                 } else if (target == .surface_toggle) {
                     self.toggleInvocation(.{
                         .name = target.surface_toggle.name,
-                        .launcher = self.fromLauncher(panel, hit.?),
+                        .launcher = self.fromLauncher(panel, action_hit),
                     }, now) catch |err| std.log.warn("surface toggle refused: {t}", .{err});
                 } else if (target == .search_caret) {
                     if (panel.standalone and panel.keyboard == .focused)
-                        self.placeSearchCaret(panel, panel, hit.?, button.at.x.toDouble(), now);
+                        self.placeSearchCaret(panel, panel, action_hit, button.at.x.toDouble(), now);
                 } else if (target == .clipboard_caret) {
                     if (panel.standalone and panel.keyboard == .focused)
-                        self.placeDraftCaret(panel, panel, hit.?, button.at.x.toDouble(), now);
+                        self.placeDraftCaret(panel, panel, action_hit, button.at.x.toDouble(), now);
                 } else if (panel.standalone and panel.keyboard == .focused and self.activateClipboard(panel, panel, target, now, now)) {
                     continue;
                 } else if (target == .popup_toggle) {
                     if (self.popupPanel(panel) != null) {
                         try self.leaveKeyboard(panel, null, now);
-                    } else self.openPopup(panel, hit.?.bounds, now) catch |err| {
+                    } else self.openPopup(panel, action_hit.bounds, now) catch |err| {
                         std.log.warn("anchored popup unavailable: {t}", .{err});
                     };
                 } else if (target == .keyboard_capture) {

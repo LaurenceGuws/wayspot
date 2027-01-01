@@ -107,6 +107,15 @@ pub fn Renderer(comptime Action: type, comptime Image: type) type {
             field: ?FieldHit = null,
             secondary_id: ?u32 = null,
             semantic: ?ui.semantics.Control = null,
+
+            /// Consume a press exactly once. A release must match its painted
+            /// action, geometry and editable-field revision, not just its target.
+            pub fn release(pressed: *?Hit, current: ?Hit) ?Hit {
+                const prior = pressed.* orelse return null;
+                pressed.* = null;
+                const hit = current orelse return null;
+                return if (std.meta.eql(prior, hit)) hit else null;
+            }
         };
         /// Use half-open logical bounds for hover and pointer delivery.
         pub fn hitContains(b: render.Rect, x: f64, y: f64) bool {
@@ -526,6 +535,26 @@ test "painted task targets include only their actual logical geometry" {
     hits.append(.{ .bounds = .{ .x = 10, .y = 4, .width = 16, .height = 10 }, .target = .{ .focus = .{ .kind = .workspace, .id = 4 } } });
     try std.testing.expectEqual(@as(?TestAction, .{ .focus = .{ .kind = .workspace, .id = 4 } }), hits.at(10, 4));
     try std.testing.expect(hits.at(26, 4) == null and hits.at(12, 14) == null);
+}
+
+test "release consumes only the matching painted hit" {
+    const t = std.testing;
+    const Hit = TestPresentation.Hit;
+    const first: Hit = .{ .bounds = .{ .x = 10, .y = 4, .width = 16, .height = 10 }, .target = .search_caret, .field = .{ .revision = 11, .origin = 4, .font = .ui, .scale = 120 } };
+    var pressed: ?Hit = first;
+    try t.expectEqual(@as(?Hit, first), Hit.release(&pressed, first));
+    try t.expect(pressed == null and Hit.release(&pressed, first) == null);
+    var moved = first;
+    moved.bounds.x += 1;
+    var changed = first;
+    changed.field.?.revision += 1;
+    var different = first;
+    different.target = .submit;
+    for ([_]?Hit{ null, moved, changed, different }) |hit| {
+        pressed = first;
+        try t.expect(Hit.release(&pressed, hit) == null);
+        try t.expect(pressed == null and Hit.release(&pressed, first) == null);
+    }
 }
 
 test "the preview face advances one cell for letters, whitespace and punctuation" {

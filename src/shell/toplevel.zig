@@ -190,10 +190,8 @@ pub fn turn(self: *Self, display: *Window.Display, vm: *Shell.Runtime, names: []
                         else => {},
                     }
                 } else {
-                    const prior = self.pressed orelse continue;
-                    self.pressed = null;
-                    if (!std.meta.eql(prior, hit orelse continue)) continue;
-                    switch (prior.target) {
+                    const clicked = Presentation.Hit.release(&self.pressed, hit) orelse continue;
+                    switch (clicked.target) {
                         .window_close => return false,
                         .output_gap => |change| {
                             if (!self.view.displays) continue;
