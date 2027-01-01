@@ -2114,6 +2114,22 @@ fn finishClipboard(self: *Self, packet: []const u8, wall_time: i64, now: u64) !v
     self.refreshTransient(live.view);
 }
 
+fn translateKey(key: *const wattle.input.Key, expose_text: bool, in_draft: bool, storage: []u8) ?Shell.Key {
+    const text = if (key.pressed and expose_text) key.utf8() else "";
+    if (in_draft and key.compose_consumed and text.len == 0) return null;
+    const name = Window.InputOwner.keyName(key.symbol, storage) orelse if (in_draft or text.len != 0) "" else return null;
+    return .{
+        .name = name,
+        .text = text,
+        .pressed = key.pressed,
+        .repeated = !in_draft and key.repeated,
+        .shift = key.modifiers.shift,
+        .control = key.modifiers.control,
+        .alt = key.modifiers.alt,
+        .logo = key.modifiers.logo,
+    };
+}
+
 fn admitsRepeat(policy: Shell.Repeat, key: wattle.input.Key) bool {
     if (policy == .off or key.modifiers.control or key.modifiers.alt or key.modifiers.logo or key.compose_consumed) return false;
     const xkb = wattle.keysyms;
@@ -3240,38 +3256,20 @@ fn turnPanel(self: *Self, panel: *Panel, now: u64) !void {
                     self.display.input.cancelActiveRepeat();
                     continue;
                 }
-                const input = if (key.pressed and (panel.lease.mode != null or view != panel or panel.standalone or policy == .text)) key.utf8() else "";
+                const expose_text = panel.lease.mode != null or view != panel or panel.standalone or policy == .text;
+                var storage: [64]u8 = undefined;
+                const authored = translateKey(&key, expose_text, in_draft, &storage) orelse continue;
+                if (in_draft) {
+                    const status = view.clipboard.?.status;
+                    self.draftKey(view, panel, authored, now);
+                    if (key.pressed and !key.repeated and repeatable and status == .draft_ready)
+                        try self.armRepeat(event.input, now);
+                    continue;
+                }
+                const input = authored.text;
                 // A popup may recognize a modifier chord on press, but decide
                 // to release its lease only after the chord's key has gone up.
                 const shortcut_press = key.pressed and (view != panel or panel.standalone) and key.modifiers.logo;
-                if (view.clipboard) |clip| if (clip.draft != null) {
-                    if (key.compose_consumed and input.len == 0) continue;
-                    var key_name: [64]u8 = undefined;
-                    self.draftKey(view, panel, .{
-                        .name = @TypeOf(self.display.input).keyName(key.symbol, &key_name) orelse "",
-                        .text = input,
-                        .pressed = key.pressed,
-                        .shift = key.modifiers.shift,
-                        .control = key.modifiers.control,
-                        .alt = key.modifiers.alt,
-                        .logo = key.modifiers.logo,
-                    }, now);
-                    if (key.pressed and !key.repeated and repeatable and clip.status == .draft_ready)
-                        try self.armRepeat(event.input, now);
-                    continue;
-                };
-                var storage: [64]u8 = undefined;
-                const name = @TypeOf(self.display.input).keyName(key.symbol, &storage) orelse if (input.len != 0) "" else continue;
-                const authored: Shell.Key = .{
-                    .name = name,
-                    .text = input,
-                    .pressed = key.pressed,
-                    .repeated = key.repeated,
-                    .shift = key.modifiers.shift,
-                    .control = key.modifiers.control,
-                    .alt = key.modifiers.alt,
-                    .logo = key.modifiers.logo,
-                };
                 if (view.search_active and (!key.compose_consumed or input.len != 0)) {
                     const edit = view.search.input(authored);
                     if (edit == .handled) {
@@ -3842,6 +3840,56 @@ test "root popup touches the bar while its interactive content leaves a gap" {
 
     const legacy = popupPlacement(.bottom, panel, button, true, false);
     try t.expectEqual(button.y, legacy.y);
+}
+
+test "draft and authored keys preserve their distinct translation contracts" {
+    const t = std.testing;
+    var key: wattle.input.Key = .{
+        .code = 0,
+        .symbol = wattle.keysyms.XKB_KEY_s,
+        .serial = null,
+        .time = null,
+        .pressed = true,
+        .repeatable = true,
+        .repeated = true,
+        .modifiers = .{ .shift = true, .control = true, .alt = true, .logo = true },
+    };
+    key.text[0] = 's';
+    key.text_len = 1;
+    var storage: [64]u8 = undefined;
+    const authored = translateKey(&key, true, false, &storage).?;
+    try t.expectEqualStrings("s", authored.name);
+    try t.expectEqualStrings("s", authored.text);
+    try t.expect(authored.pressed and authored.repeated);
+    try t.expect(authored.shift and authored.control and authored.alt and authored.logo);
+    const draft = translateKey(&key, true, true, &storage).?;
+    try t.expectEqualStrings("s", draft.name);
+    try t.expectEqualStrings("s", draft.text);
+    try t.expect(draft.pressed and !draft.repeated);
+    try t.expect(draft.shift and draft.control and draft.alt and draft.logo);
+
+    try t.expectEqualStrings("", translateKey(&key, false, false, &storage).?.text);
+    key.pressed = false;
+    const released = translateKey(&key, true, false, &storage).?;
+    try t.expect(!released.pressed and released.text.len == 0);
+    try t.expect(released.logo and released.control);
+
+    // The draft accepts an otherwise unnamed transition; authored views only
+    // receive it when useful text survives. An empty buffer forces name lookup failure.
+    var no_name: [0]u8 = .{};
+    try t.expect(translateKey(&key, true, false, &no_name) == null);
+    try t.expectEqualStrings("", translateKey(&key, true, true, &no_name).?.name);
+    key.pressed = true;
+    try t.expectEqualStrings("s", translateKey(&key, true, false, &no_name).?.text);
+
+    // An absorbed compose transition must not reach the draft when no text
+    // survives. The authored path retains its separate downstream policy.
+    key.compose_consumed = true;
+    key.text_len = 0;
+    try t.expect(translateKey(&key, true, true, &storage) == null);
+    try t.expect(translateKey(&key, true, false, &storage) != null);
+    key.text_len = 1;
+    try t.expectEqualStrings("s", translateKey(&key, true, true, &storage).?.text);
 }
 
 test "repeat policy admits navigation and text without arming history mutation or shortcuts" {
