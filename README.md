@@ -1,6 +1,16 @@
 # Wayspot
 
-Your wayland swiss army knife.
+Wayspot is a Wayland desktop shell. Lua profiles describe what appears
+on screen. Zig owns presentation and the lifetime of desktop services.
+
+- **Desktop layout and defaults:** [Snow Desktop](profiles/snow-desktop/wayspot.lua)
+  composes the views. Change [preferences](profiles/snow-desktop/preferences.lua)
+  in a user-owned profile copy for local overrides.
+- **Shared rendering:** [view](view/root.zig) loads profiles and computes
+  layout. [Presentation](view/presentation.zig) paints the frame and records
+  its hit regions in the same pass.
+- **Runtime:** the [resident](src/resident.zig) coordinates events and service
+  lifetimes. Keep service state out of the shared view code.
 
 ## Build
 
@@ -14,7 +24,8 @@ zig build check install
 
 Run `zig build test` from the repository root for tests without installing.
 For changes in `view/`, `zig build test-view` runs just the shared view tests
-with the same Wattle and Lua modules as the full suite.
+with the same Wattle and Lua modules as the full suite. Before review, run
+`zig build check` for formatting, source audit and all regression tests.
 
 Lua is pinned through `lua-mod`. The default, `-Dlua-link=auto`, uses compatible
 system Lua when available and the bundled source otherwise. Use
@@ -561,7 +572,7 @@ wayspot completion bash
 This prints a registration script. The supported shells are Bash, Fish, Zsh,
 Nushell, and PowerShell.
 
-### Experimental screenshot portal
+## Experimental screenshot portal
 
 Set the local `screenshot_portal` switch to `true` in
 `profiles/snow-desktop/preferences.lua` to opt in. To offer Area too, enable the
@@ -604,7 +615,7 @@ by default. In a private portal session, route only
 Access, permissions and documents services. Do not replace the public
 `xdg-desktop-portal` service or change the ScreenCast route.
 
-### Monitor sharing
+## Monitor sharing
 
 The native ScreenCast owner is compiled in the ordinary build. A session
 can enable the service with `screencast = true` alongside
@@ -626,7 +637,7 @@ share. The portal retires the stream if the client stops it, the selected
 output is withdrawn, or the session locks. None of these enable sharing on
 another monitor.
 
-### Private Clipboard accessibility witness
+## Private Clipboard accessibility witness
 
 The profile can give an icon-only `button.new` a semantic `name` without
 printing a caption. Wattle supplies the name and role vocabulary; Wayspot
@@ -643,7 +654,7 @@ normal Clipboard toggle and painted anchor. A retired object path cannot
 activate a new button. This does not enable production, remote, speech, or
 complete screen reader support.
 
-### Session locker
+## Session locker
 
 Configure `wayspot lock` as Snowman's lock provider using the absolute
 Wayspot executable path and `lock` as its argument. Request a lock through
